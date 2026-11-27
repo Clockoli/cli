@@ -40,11 +40,19 @@ type turn struct {
 	ElapsedMS *int64 `json:"elapsed_ms,omitempty"`
 }
 
+type messageEvent struct {
+	SessionID string `json:"session_id"`
+	ID string `json:"id"`
+	Timestamp time.Time `json:"timestamp"`
+	Role string `json:"role"`
+}
+
 type sourceReport struct {
 	Harness string `json:"harness"`
 	State string `json:"state"`
 	Events []event `json:"events"`
 	Turns []turn `json:"turns,omitempty"`
+	Messages []messageEvent `json:"messages,omitempty"`
 	Warnings int `json:"warnings"`
 }
 
@@ -142,9 +150,20 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			if err != nil { source.State = "partial"; failed = true }
 			for _, t := range turns { source.Turns = append(source.Turns, projectTurn(key,t)) }
 		}
+		if name == "hermes" {
+			messages, err := ai.LocalHermesMessages(ctx, since)
+			if err != nil { source.State = "partial"; failed = true }
+			for _, m := range messages {
+				source.Messages = append(source.Messages, messageEvent{
+					SessionID: identifier(key, "hermes", m.SessionID),
+					ID: identifier(key, "hermes", m.SessionID, m.ID),
+					Timestamp: m.Timestamp.UTC(), Role: m.Role,
+				})
+			}
+		}
 		source.Warnings = warnings.count
 		if source.Warnings > 0 { source.State = "partial"; failed = true }
-		if source.State == "observed" && len(source.Events) == 0 && len(source.Turns) == 0 { source.State = "no_observations" }
+		if source.State == "observed" && len(source.Events) == 0 && len(source.Turns) == 0 && len(source.Messages) == 0 { source.State = "no_observations" }
 		report.Sources = append(report.Sources, source)
 	}
 	if err := json.NewEncoder(stdout).Encode(report); err != nil { fmt.Fprintln(stderr, "Cannot write scan report"); return 1 }

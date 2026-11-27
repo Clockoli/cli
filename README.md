@@ -17,7 +17,7 @@ go build -o clockoli .
 ./clockoli scan --harness hermes
 ```
 
-The scan outputs allowlisted JSON observations from Codex, Claude Code, Hermes and OpenCode. Codex also has explicit lifecycle turns; other sources currently expose observations only, not invented durations. Scans are snapshots with isolated temporary cursors and per-run pseudonymous IDs, not a durable daemon or synchronization format. No API key, network submission, WakaTime config changes, or raw prompt output is required. A partial scan exits nonzero while retaining its JSON report. Zero observations does not prove the agent is absent.
+The scan outputs allowlisted JSON observations from Codex, Claude Code, Hermes and OpenCode. Codex also has explicit lifecycle turns; Hermes also reads timestamped user, assistant and tool messages directly from its SQLite database (including committed WAL). These are evidence, not fabricated turn durations. Other sources currently expose observations only. Scans are snapshots with isolated temporary cursors and per-run pseudonymous IDs, not a durable daemon or synchronization format. No API key, network submission, WakaTime config changes, or raw prompt output is required. A partial scan exits nonzero while retaining its JSON report. Zero observations does not prove the agent is absent.
 
 GitHub sync, durable identities, matching, daemon lifecycle and non-Codex turn reconstruction are not implemented yet.
 

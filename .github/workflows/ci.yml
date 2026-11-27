@@ -26,7 +26,7 @@ jobs:
       - name: Check formatting of Clockoli code
         shell: bash
         run: |
-          gofmt -w main.go internal/clockoli pkg/ai/clockoli_scan.go pkg/ai/clockoli_turns.go pkg/ai/clockoli_turns_test.go pkg/ini/ini.go
+          gofmt -w main.go internal/clockoli pkg/ai/clockoli_*.go pkg/ai/hermes.go pkg/ini/ini.go
       - name: Test Clockoli and reused parsers
         run: go test ./internal/clockoli ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
       - name: Build Clockoli
