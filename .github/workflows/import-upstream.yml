@@ -36,7 +36,7 @@ jobs:
           git fetch --no-tags https://github.com/wakatime/wakatime-cli.git "$UPSTREAM_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_SHA"
           git read-tree --reset -u "$UPSTREAM_SHA"
-          git rm -r --ignore-unmatch .github/workflows
+          git rm -rf --ignore-unmatch .github/workflows
           mkdir -p .github/workflows docs
           cp README.md docs/UPSTREAM-README.md
           cp "$tmp/README.md" README.md
