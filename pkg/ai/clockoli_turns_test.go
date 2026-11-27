@@ -37,3 +37,17 @@ func TestLocalLifecycleExactAndIncomplete(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalLifecycleRetainsCompletedTurnOnPartialLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	data := `{"type":"event_msg","timestamp":"2026-11-25T17:00:00Z","payload":{"type":"task_started","turn_id":"one"}}
+{"type":"event_msg","timestamp":"2026-11-25T18:00:00Z","payload":{"type":"task_complete","turn_id":"one"}}
+{"type":"event_msg",`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := readLifecycle(context.Background(), path, codexSessionState{id: "session"}, time.Time{})
+	if err == nil || len(rows) != 1 || rows[0].Status != "completed" {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+}

@@ -42,13 +42,15 @@ func readLifecycle(ctx context.Context, path string, session codexSessionState, 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	turns := map[string]LocalTurn{}
+	var scanErr error
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var line lifecycleLine
 		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
-			return nil, err
+			scanErr = errors.Join(scanErr, err)
+			continue
 		}
 		if line.Type != "event_msg" || line.Payload.TurnID == "" || line.Timestamp.IsZero() {
 			continue
@@ -81,9 +83,7 @@ func readLifecycle(ctx context.Context, path string, session codexSessionState, 
 		}
 		turns[id] = turn
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
+	scanErr = errors.Join(scanErr, scanner.Err())
 	result := make([]LocalTurn, 0, len(turns))
 	for _, turn := range turns {
 		if turn.Status == "conflicting" || (!turn.Start.IsZero() && !turn.End.IsZero() && turn.End.Before(turn.Start)) {
@@ -96,7 +96,7 @@ func readLifecycle(ctx context.Context, path string, session codexSessionState, 
 		}
 		result = append(result, turn)
 	}
-	return result, nil
+	return result, scanErr
 }
 
 // LocalCodexTurns reuses WakaTime's root, archive and internal-session discovery.
@@ -130,7 +130,6 @@ func LocalCodexTurns(ctx context.Context, since time.Time) ([]LocalTurn, int, er
 		turns, err := readLifecycle(ctx, source.path, session, since)
 		if err != nil {
 			skipped++
-			continue
 		}
 		for _, turn := range turns {
 			key := [2]string{turn.SessionID, turn.TurnID}
