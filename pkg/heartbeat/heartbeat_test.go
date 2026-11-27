@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/version"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/version"
 
 	"github.com/matishsiao/goInfo"
 	"github.com/stretchr/testify/assert"

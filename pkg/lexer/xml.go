@@ -1,8 +1,8 @@
 package lexer
 
 import (
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/xml"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/xml"
 
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/lexers"

@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
 )
 
 // SendHeartbeats sends a bulk of heartbeats to the wakatime api and returns the result.

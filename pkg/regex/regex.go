@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/log"
 
 	"github.com/dlclark/regexp2"
 )

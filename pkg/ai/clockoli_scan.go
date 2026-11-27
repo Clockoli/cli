@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/wakatime/wakatime-cli/pkg/ini"
+	"github.com/Clockoli/cli/pkg/ini"
 )
 
 // LocalScan invokes the upstream parsers directly, not WithAISync or the

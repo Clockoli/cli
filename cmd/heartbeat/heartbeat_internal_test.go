@@ -9,9 +9,9 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	heartbeatpkg "github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	offlinepkg "github.com/wakatime/wakatime-cli/pkg/offline"
-	paramspkg "github.com/wakatime/wakatime-cli/pkg/params"
+	heartbeatpkg "github.com/Clockoli/cli/pkg/heartbeat"
+	offlinepkg "github.com/Clockoli/cli/pkg/offline"
+	paramspkg "github.com/Clockoli/cli/pkg/params"
 )
 
 func TestLoadParamsInternalBranches(t *testing.T) {

@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/wakatime/wakatime-cli/internal/clockoli"
+	"github.com/Clockoli/cli/internal/clockoli"
 )
 
 func main() {

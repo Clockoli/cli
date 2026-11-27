@@ -11,7 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/heartbeat"
 )
 
 func TestOpenCodeV2Tools(t *testing.T) {

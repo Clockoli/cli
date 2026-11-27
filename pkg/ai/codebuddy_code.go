@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
 )
 
 // CodeBuddyCode contains parameters for detecting heartbeats from Tencent CodeBuddy Code transcripts.

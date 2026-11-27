@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
-	"github.com/wakatime/wakatime-cli/pkg/ini"
-	"github.com/wakatime/wakatime-cli/pkg/vipertools"
+	"github.com/Clockoli/cli/pkg/exitcode"
+	"github.com/Clockoli/cli/pkg/ini"
+	"github.com/Clockoli/cli/pkg/vipertools"
 
 	"github.com/spf13/viper"
 )

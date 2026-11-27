@@ -16,15 +16,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/viper"
-	"github.com/wakatime/wakatime-cli/pkg/api"
-	"github.com/wakatime/wakatime-cli/pkg/diagnostic"
-	"github.com/wakatime/wakatime-cli/pkg/file"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/ini"
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/params"
-	"github.com/wakatime/wakatime-cli/pkg/regex"
-	"github.com/wakatime/wakatime-cli/pkg/vipertools"
+	"github.com/Clockoli/cli/pkg/api"
+	"github.com/Clockoli/cli/pkg/diagnostic"
+	"github.com/Clockoli/cli/pkg/file"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/ini"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/params"
+	"github.com/Clockoli/cli/pkg/regex"
+	"github.com/Clockoli/cli/pkg/vipertools"
 )
 
 // Config contains filtering configurations.

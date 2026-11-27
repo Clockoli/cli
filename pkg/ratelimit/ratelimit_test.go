@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wakatime/wakatime-cli/pkg/ini"
-	"github.com/wakatime/wakatime-cli/pkg/offline"
-	"github.com/wakatime/wakatime-cli/pkg/ratelimit"
+	"github.com/Clockoli/cli/pkg/ini"
+	"github.com/Clockoli/cli/pkg/offline"
+	"github.com/Clockoli/cli/pkg/ratelimit"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"

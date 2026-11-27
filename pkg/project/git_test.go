@@ -8,9 +8,9 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/wakatime/wakatime-cli/pkg/project"
-	"github.com/wakatime/wakatime-cli/pkg/regex"
-	"github.com/wakatime/wakatime-cli/pkg/windows"
+	"github.com/Clockoli/cli/pkg/project"
+	"github.com/Clockoli/cli/pkg/regex"
+	"github.com/Clockoli/cli/pkg/windows"
 
 	"github.com/gandarez/go-realpath"
 	"github.com/stretchr/testify/assert"

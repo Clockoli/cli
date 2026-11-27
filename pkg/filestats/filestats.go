@@ -4,9 +4,9 @@ import (
 	"context"
 	"os"
 
-	"github.com/wakatime/wakatime-cli/pkg/file"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/file"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
 )
 
 // WithDetection initializes and returns a heartbeat handle option, which

@@ -6,7 +6,7 @@ Local-first AI agent activity collector for Clockoli. GitHub remains the storage
 
 The repository was initialized from [WakaTime CLI](https://github.com/wakatime/wakatime-cli) at commit `7ab26b5db6fe233fd7ead543bf70ffae2dd7c188` (BSD-3-Clause). Preserve its original copyright, license and history.
 
-The upstream history and license are retained. Clockoli now has its own local-only entrypoint; the upstream packages remain in the tree for reuse. The module path is temporarily unchanged to minimize divergence from upstream tests. Do not use the inherited WakaTime installer or release scripts.
+The upstream history and license are retained. Clockoli now has its own local-only entrypoint; the upstream packages remain in the tree for reuse. The Go module is github.com/Clockoli/cli; upstream history and copyright notices are retained. Do not use the inherited WakaTime installer or release scripts.
 
 ## Development snapshot
 

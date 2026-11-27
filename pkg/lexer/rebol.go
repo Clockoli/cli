@@ -3,7 +3,7 @@ package lexer
 import (
 	"regexp"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/heartbeat"
 
 	"github.com/alecthomas/chroma/v2"
 )

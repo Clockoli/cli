@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/regex"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/regex"
 )
 
 type (

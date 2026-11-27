@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/vipertools"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/vipertools"
 
 	"github.com/juju/mutex"
 	"github.com/mitchellh/go-homedir"

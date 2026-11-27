@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 
-	cmdapi "github.com/wakatime/wakatime-cli/cmd/api"
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/params"
-	"github.com/wakatime/wakatime-cli/pkg/summary"
-	"github.com/wakatime/wakatime-cli/pkg/wakaerror"
+	cmdapi "github.com/Clockoli/cli/cmd/api"
+	"github.com/Clockoli/cli/pkg/exitcode"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/params"
+	"github.com/Clockoli/cli/pkg/summary"
+	"github.com/Clockoli/cli/pkg/wakaerror"
 
 	"github.com/spf13/viper"
 )

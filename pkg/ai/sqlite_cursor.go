@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wakatime/wakatime-cli/pkg/ini"
+	"github.com/Clockoli/cli/pkg/ini"
 )
 
 const aiSQLiteBatchSize = 128

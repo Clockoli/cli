@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/heartbeat"
 )
 
 type wslHomesKey struct{}

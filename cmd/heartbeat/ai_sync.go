@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/offline"
-	"github.com/wakatime/wakatime-cli/pkg/params"
-	"github.com/wakatime/wakatime-cli/pkg/wakaerror"
+	"github.com/Clockoli/cli/pkg/exitcode"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/offline"
+	"github.com/Clockoli/cli/pkg/params"
+	"github.com/Clockoli/cli/pkg/wakaerror"
 
 	"github.com/spf13/viper"
 )

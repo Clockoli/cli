@@ -1,17 +1,17 @@
 package handler
 
 import (
-	"github.com/wakatime/wakatime-cli/pkg/ai"
-	"github.com/wakatime/wakatime-cli/pkg/apikey"
-	"github.com/wakatime/wakatime-cli/pkg/deps"
-	"github.com/wakatime/wakatime-cli/pkg/fileexperts"
-	"github.com/wakatime/wakatime-cli/pkg/filestats"
-	"github.com/wakatime/wakatime-cli/pkg/filter"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/language"
-	"github.com/wakatime/wakatime-cli/pkg/params"
-	"github.com/wakatime/wakatime-cli/pkg/project"
-	"github.com/wakatime/wakatime-cli/pkg/remote"
+	"github.com/Clockoli/cli/pkg/ai"
+	"github.com/Clockoli/cli/pkg/apikey"
+	"github.com/Clockoli/cli/pkg/deps"
+	"github.com/Clockoli/cli/pkg/fileexperts"
+	"github.com/Clockoli/cli/pkg/filestats"
+	"github.com/Clockoli/cli/pkg/filter"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/language"
+	"github.com/Clockoli/cli/pkg/params"
+	"github.com/Clockoli/cli/pkg/project"
+	"github.com/Clockoli/cli/pkg/remote"
 )
 
 // Preprocessor is a function used to preprocess heartbeat parameters.

@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/wakatime/wakatime-cli/pkg/ini"
-	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/ini"
+	"github.com/Clockoli/cli/pkg/log"
 )
 
 type profilingDeps struct {

@@ -11,8 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/wakatime/wakatime-cli/pkg/ai"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/ai"
+	"github.com/Clockoli/cli/pkg/heartbeat"
 )
 
 func TestCopilotParseJSONSessionAndEditState(t *testing.T) {

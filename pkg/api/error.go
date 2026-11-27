@@ -3,8 +3,8 @@ package api
 import (
 	"fmt"
 
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
-	"github.com/wakatime/wakatime-cli/pkg/wakaerror"
+	"github.com/Clockoli/cli/pkg/exitcode"
+	"github.com/Clockoli/cli/pkg/wakaerror"
 
 	"go.uber.org/zap/zapcore"
 )

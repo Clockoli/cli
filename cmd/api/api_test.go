@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	cmdapi "github.com/wakatime/wakatime-cli/cmd/api"
-	"github.com/wakatime/wakatime-cli/pkg/params"
+	cmdapi "github.com/Clockoli/cli/cmd/api"
+	"github.com/Clockoli/cli/pkg/params"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

@@ -6,14 +6,14 @@ import (
 	"fmt"
 	"regexp"
 
-	cmdapi "github.com/wakatime/wakatime-cli/cmd/api"
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
-	"github.com/wakatime/wakatime-cli/pkg/goal"
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/output"
-	"github.com/wakatime/wakatime-cli/pkg/params"
-	"github.com/wakatime/wakatime-cli/pkg/vipertools"
-	"github.com/wakatime/wakatime-cli/pkg/wakaerror"
+	cmdapi "github.com/Clockoli/cli/cmd/api"
+	"github.com/Clockoli/cli/pkg/exitcode"
+	"github.com/Clockoli/cli/pkg/goal"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/output"
+	"github.com/Clockoli/cli/pkg/params"
+	"github.com/Clockoli/cli/pkg/vipertools"
+	"github.com/Clockoli/cli/pkg/wakaerror"
 
 	"github.com/spf13/viper"
 )

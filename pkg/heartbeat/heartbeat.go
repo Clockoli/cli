@@ -8,9 +8,9 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/wakatime/wakatime-cli/pkg/log"
-	"github.com/wakatime/wakatime-cli/pkg/system"
-	"github.com/wakatime/wakatime-cli/pkg/version"
+	"github.com/Clockoli/cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/system"
+	"github.com/Clockoli/cli/pkg/version"
 
 	"github.com/matishsiao/goInfo"
 )

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/wakatime/wakatime-cli/pkg/fileexperts"
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/fileexperts"
+	"github.com/Clockoli/cli/pkg/heartbeat"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

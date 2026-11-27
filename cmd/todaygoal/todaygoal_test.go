@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wakatime/wakatime-cli/cmd/todaygoal"
-	"github.com/wakatime/wakatime-cli/pkg/api"
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
+	"github.com/Clockoli/cli/cmd/todaygoal"
+	"github.com/Clockoli/cli/pkg/api"
+	"github.com/Clockoli/cli/pkg/exitcode"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"

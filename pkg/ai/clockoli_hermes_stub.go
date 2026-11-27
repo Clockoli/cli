@@ -9,12 +9,12 @@ import (
 )
 
 type LocalHermesMessage struct {
-	ID string
+	ID        string
 	SessionID string
-	Role string
+	Role      string
 	Timestamp time.Time
 }
 
-func LocalHermesMessages(context.Context,time.Time) ([]LocalHermesMessage,error) {
-	return nil,errors.New("Hermes SQLite is not supported on this platform")
+func LocalHermesMessages(context.Context, time.Time) ([]LocalHermesMessage, error) {
+	return nil, errors.New("Hermes SQLite is not supported on this platform")
 }

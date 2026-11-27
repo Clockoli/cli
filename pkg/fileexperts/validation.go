@@ -3,8 +3,8 @@ package fileexperts
 import (
 	"context"
 
-	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
-	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
 )
 
 // WithValidation initializes and returns a heartbeat handle option, which

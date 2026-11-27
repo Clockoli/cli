@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wakatime/wakatime-cli/pkg/api"
-	"github.com/wakatime/wakatime-cli/pkg/version"
+	"github.com/Clockoli/cli/pkg/api"
+	"github.com/Clockoli/cli/pkg/version"
 
 	"github.com/Azure/go-ntlmssp"
 	"github.com/matishsiao/goInfo"

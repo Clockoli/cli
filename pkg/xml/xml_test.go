@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wakatime/wakatime-cli/pkg/xml"
+	"github.com/Clockoli/cli/pkg/xml"
 
 	"github.com/stretchr/testify/assert"
 )

@@ -3,8 +3,8 @@ package offline
 import (
 	"fmt"
 
-	"github.com/wakatime/wakatime-cli/pkg/exitcode"
-	"github.com/wakatime/wakatime-cli/pkg/wakaerror"
+	"github.com/Clockoli/cli/pkg/exitcode"
+	"github.com/Clockoli/cli/pkg/wakaerror"
 )
 
 // ErrOpenDB is an error returned when the database cannot be opened.
