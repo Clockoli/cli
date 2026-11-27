@@ -1,0 +1,48 @@
+name: Clockoli module migration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/migrate-module.yml']
+permissions:
+  contents: write
+jobs:
+  migrate:
+    if: github.repository == 'Clockoli/cli' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Rename Go module and format Clockoli code
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, subprocess
+          old = 'github.com/wakatime/wakatime-cli'
+          new = 'github.com/Clockoli/cli'
+          mod = pathlib.Path('go.mod')
+          original = mod.read_text()
+          assert original.startswith('module ' + old + '\n')
+          mod.write_text(original.replace('module ' + old + '\n', 'module ' + new + '\n', 1))
+          # Restrict the rewrite to quoted Go import paths (not upstream HTTP URLs).
+          files = subprocess.check_output(['git', 'ls-files', '-z', '*.go']).decode().split('\0')
+          for filename in filter(None, files):
+              p = pathlib.Path(filename)
+              data = p.read_bytes()
+              changed = data.replace(b'"github.com/wakatime/wakatime-cli/', b'"github.com/Clockoli/cli/')
+              if changed != data:
+                  p.write_bytes(changed)
+          readme = pathlib.Path('README.md')
+          data = readme.read_text()
+          readme.write_text(data.replace('The module path is temporarily unchanged to minimize divergence from upstream tests.', 'The Go module is github.com/Clockoli/cli; upstream history and copyright notices are retained.'))
+          PY
+          gofmt -w main.go internal/clockoli pkg/ai/clockoli_*.go pkg/ai/hermes.go pkg/ini/ini.go
+          git config user.name 'Clockoli bootstrap'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'Rename Go module to Clockoli and format local collector'
+          git push origin HEAD:refs/heads/main
