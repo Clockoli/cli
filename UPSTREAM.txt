@@ -1,0 +1,4 @@
+Repository: https://github.com/wakatime/wakatime-cli
+Commit: 7ab26b5db6fe233fd7ead543bf70ffae2dd7c188
+License: BSD-3-Clause (see LICENSE)
+Original workflows excluded; upstream source is not yet a runnable Clockoli build.
