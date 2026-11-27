@@ -345,7 +345,17 @@ func UserHomeDir(ctx context.Context) (string, error) {
 }
 
 // WakaResourcesDir returns the ~/.wakatime/ folder.
+type resourcesOverrideKey struct{}
+
+// WithResourcesDir isolates inherited parser caches from WakaTime's own state.
+func WithResourcesDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, resourcesOverrideKey{}, dir)
+}
+
 func WakaResourcesDir(ctx context.Context) (string, error) {
+	if dir, ok := ctx.Value(resourcesOverrideKey{}).(string); ok && dir != "" {
+		return dir, nil
+	}
 	home, hometype, err := WakaHomeDir(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to get user's home directory: %s", err)

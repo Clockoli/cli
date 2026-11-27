@@ -6,7 +6,20 @@ Local-first AI agent activity collector for Clockoli. GitHub remains the storage
 
 The repository was initialized from [WakaTime CLI](https://github.com/wakatime/wakatime-cli) at commit `7ab26b5db6fe233fd7ead543bf70ffae2dd7c188` (BSD-3-Clause). Preserve its original copyright, license and history.
 
-The complete upstream source and Git history are retained. The inherited CI/CD workflows were removed from the active tree. This is a reference baseline, not a usable Clockoli executable. The Go module, entrypoint and WakaTime API implementation still belong to upstream: do not run or install the inherited binary or supply it with Clockoli credentials. Remove the upstream service integration, update module and executable names, and add Clockoli-specific tests before releasing or installing.
+The upstream history and license are retained. Clockoli now has its own local-only entrypoint; the upstream packages remain in the tree for reuse. The module path is temporarily unchanged to minimize divergence from upstream tests. Do not use the inherited WakaTime installer or release scripts.
+
+## Development snapshot
+
+```sh
+go build -o clockoli .
+./clockoli version
+./clockoli scan --since 2026-11-25T00:00:00Z
+./clockoli scan --harness hermes
+```
+
+The scan outputs allowlisted JSON observations from Codex, Claude Code, Hermes and OpenCode. Codex also has explicit lifecycle turns; other sources currently expose observations only, not invented durations. Scans are snapshots with isolated temporary cursors and per-run pseudonymous IDs, not a durable daemon or synchronization format. No API key, network submission, WakaTime config changes, or raw prompt output is required. A partial scan exits nonzero while retaining its JSON report. Zero observations does not prove the agent is absent.
+
+GitHub sync, durable identities, matching, daemon lifecycle and non-Codex turn reconstruction are not implemented yet.
 
 ## Scope
 

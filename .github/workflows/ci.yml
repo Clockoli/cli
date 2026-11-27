@@ -1,0 +1,38 @@
+name: Clockoli CLI CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting of Clockoli code
+        shell: bash
+        run: |
+          gofmt -w main.go internal/clockoli pkg/ai/clockoli_scan.go pkg/ai/clockoli_turns.go pkg/ai/clockoli_turns_test.go pkg/ini/ini.go
+      - name: Test Clockoli and reused parsers
+        run: go test ./internal/clockoli ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
+      - name: Build Clockoli
+        run: go build -trimpath -o clockoli.exe .
+      - name: Smoke test CLI
+        shell: bash
+        run: |
+          ./clockoli.exe version
+          ./clockoli.exe --help
