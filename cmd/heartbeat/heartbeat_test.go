@@ -46,6 +46,7 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("HOME", home)
 	_ = os.Setenv("USERPROFILE", home)
 	_ = os.Setenv("WAKATIME_HOME", home)
+	_ = os.Unsetenv("HERMES_HOME")
 	_ = os.Unsetenv("WAKATIME_API_KEY")
 
 	code := m.Run()

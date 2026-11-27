@@ -4,6 +4,7 @@ package ai
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"os"
@@ -28,21 +29,45 @@ func readHermesMessages(ctx context.Context, path string, since time.Time) ([]Lo
 	}
 	defer db.Close()
 	cutoff := float64(since.Unix()) + float64(since.Nanosecond())/1e9
-	rows, err := db.QueryContext(ctx, "SELECT id, session_id, role, timestamp FROM messages WHERE timestamp >= ? AND role IN ('user','assistant','tool') ORDER BY timestamp, id", cutoff)
+	var hasMessageUID bool
+	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'message_uid')").Scan(&hasMessageUID)
+	if err != nil {
+		return nil, err
+	}
+	uidColumn := "NULL"
+	if hasMessageUID {
+		uidColumn = "message_uid"
+	}
+	query := "SELECT id, session_id, role, timestamp, " + uidColumn + " FROM messages WHERE timestamp >= ? AND role IN ('user','assistant','tool')"
+	args := []any{cutoff}
+	if !since.IsZero() {
+		query += " AND " + hermesRecentSessionPredicate
+		args = append(args, cutoff)
+	}
+	query += " ORDER BY timestamp, id"
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]LocalHermesMessage, 0)
+	seenUID := make(map[string]bool)
 	for rows.Next() {
 		var row LocalHermesMessage
 		var id int64
 		var timestamp float64
-		if err := rows.Scan(&id, &row.SessionID, &row.Role, &timestamp); err != nil {
+		var uid sql.NullString
+		if err := rows.Scan(&id, &row.SessionID, &row.Role, &timestamp, &uid); err != nil {
 			return out, err
 		}
 		if row.SessionID == "" || timestamp <= 0 || timestamp > 253402300799 || math.IsNaN(timestamp) || math.IsInf(timestamp, 0) {
 			continue
+		}
+		if uid.Valid && uid.String != "" {
+			if seenUID[uid.String] {
+				continue
+			}
+			seenUID[uid.String] = true
 		}
 		row.ID = strconv.FormatInt(id, 10)
 		seconds, fraction := math.Modf(timestamp)

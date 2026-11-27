@@ -3,10 +3,13 @@ package ai
 import (
 	"context"
 	"path/filepath"
+	"time"
 )
 
 // Hermes contains parameters for detecting heartbeats from Hermes logs.
 type Hermes ParserConfig
+
+const hermesRecentSessionPredicate = "session_id IN (SELECT DISTINCT session_id FROM messages WHERE timestamp >= ? ORDER BY session_id)"
 
 // Parse parses Hermes logs for AI heartbeats.
 func (g Hermes) Parse(ctx context.Context) (Heartbeats, error) {
@@ -16,8 +19,27 @@ func (g Hermes) Parse(ctx context.Context) (Heartbeats, error) {
 	}
 	return parseGenericAIProvider(ctx, genericAIProvider{
 		parser: g, config: ParserConfig(g), sqliteRoots: stores,
-		sqliteTables: []string{"sessions", "messages"}, sqliteEvents: hermesSQLiteEvents, sqliteParserVersion: 1,
+		sqliteTables: []string{"sessions", "messages"}, sqliteEvents: hermesSQLiteEvents,
+		sqliteQuery: hermesSQLiteQuery, sqliteParserVersion: 2,
 	})
+}
+
+func hermesSQLiteQuery(table, projection string, after time.Time) (string, []any) {
+	if table != "messages" {
+		return "SELECT " + projection + " FROM sessions WHERE 1=1", nil
+	}
+	if after.IsZero() {
+		return "SELECT " + projection + " FROM messages WHERE 1=1", nil
+	}
+	cutoff := float64(after.Unix()) + float64(after.Nanosecond())/1e9
+	// Do not read assistant replies, reasoning, or large tool results merely to
+	// locate recent activity. User prompts and tool calls still drive heartbeats.
+	query := "SELECT rowid, id, session_id, role, timestamp, CASE WHEN role = 'user' THEN content END AS content, tool_name, tool_calls FROM messages WHERE 1=1"
+	// Session activity fields may lag behind messages. Scan the small
+	// (session_id, timestamp) index to find every session with a recent message,
+	// then fetch only its recent rows instead of scanning large message bodies.
+	query += " AND " + hermesRecentSessionPredicate + " AND timestamp >= ?"
+	return query, []any{cutoff, cutoff}
 }
 
 func hermesStorePaths(ctx context.Context) ([]string, error) {

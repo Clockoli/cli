@@ -15,7 +15,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/spf13/viper"
 	"github.com/Clockoli/cli/pkg/api"
 	"github.com/Clockoli/cli/pkg/diagnostic"
 	"github.com/Clockoli/cli/pkg/file"
@@ -25,6 +24,7 @@ import (
 	"github.com/Clockoli/cli/pkg/params"
 	"github.com/Clockoli/cli/pkg/regex"
 	"github.com/Clockoli/cli/pkg/vipertools"
+	"github.com/spf13/viper"
 )
 
 // Config contains filtering configurations.
@@ -50,6 +50,7 @@ type ParserConfig struct {
 	FallbackUserAgent string
 	UserAgents        map[string]string
 	ProjectInfo       ProjectInfo
+	fullTranscript    bool // Local snapshots must include old sessions in large Claude logs.
 	checkpoint        *parserCheckpoint
 }
 

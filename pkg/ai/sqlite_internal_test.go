@@ -316,6 +316,18 @@ func TestAISQLiteTimeBudgetDoesNotCancelOtherParsers(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
+func TestAISQLiteLocalTimeoutPreservesDefaultBudget(t *testing.T) {
+	ctx := aiSQLiteBudgetWithTimeout(aiSQLiteBudgetContext(t.Context()), 15*time.Second)
+	ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).spent = aiSQLiteTimeout
+	parseCtx, cancel := aiSQLiteContext(ctx)
+	defer cancel()
+	deadline, ok := parseCtx.Deadline()
+	require.True(t, ok)
+	require.Greater(t, time.Until(deadline), 8*time.Second)
+	require.NoError(t, parseCtx.Err())
+	require.NoError(t, ctx.Err())
+}
+
 func BenchmarkGenericAISQLiteUnchanged(b *testing.B) {
 	b.Setenv("WAKATIME_HOME", b.TempDir())
 	path := filepath.Join(b.TempDir(), "agent.sqlite")
