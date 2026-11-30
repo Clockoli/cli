@@ -59,7 +59,7 @@ jobs:
       - name: Package exact committed modified SQLite source
         shell: bash
         run: |
-          git archive --format=tar.gz --output=SQLITE_FORK_SOURCE.tar.gz HEAD third_party/modernc-sqlite
+          git -c core.autocrlf=false archive --format=tar.gz --output=SQLITE_FORK_SOURCE.tar.gz HEAD third_party/modernc-sqlite
           test -s SQLITE_FORK_SOURCE.tar.gz
           tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/LICENSE'
           tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/LICENSE-3RD-PARTY.md'

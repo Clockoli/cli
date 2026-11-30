@@ -104,14 +104,14 @@ class NoticeTests(unittest.TestCase):
         self.assertIn('test -s COMPILED_DEPENDENCIES.json', workflow)
         self.assertIn('go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock', workflow)
         self.assertIn('go test modernc.org/sqlite', workflow)
-        self.assertIn('git archive --format=tar.gz --output=SQLITE_FORK_SOURCE.tar.gz HEAD third_party/modernc-sqlite', workflow)
+        self.assertIn('git -c core.autocrlf=false archive --format=tar.gz --output=SQLITE_FORK_SOURCE.tar.gz HEAD third_party/modernc-sqlite', workflow)
         self.assertNotIn('licenses/GPL-3.0.txt\n', upload)
 
     def test_committed_fork_archive_contains_exact_source_and_notices(self):
         """Check the same git archive operation CI uses, including file content."""
         with tempfile.TemporaryDirectory() as tmp:
             fork_archive = Path(tmp) / 'SQLITE_FORK_SOURCE.tar.gz'
-            result = subprocess.run(['git', 'archive', '--format=tar.gz', f'--output={fork_archive}',
+            result = subprocess.run(['git', '-c', 'core.autocrlf=false', 'archive', '--format=tar.gz', f'--output={fork_archive}',
                                      'HEAD', 'third_party/modernc-sqlite'], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             tree = subprocess.run(['git', 'ls-tree', '-r', '-z', 'HEAD', '--', 'third_party/modernc-sqlite'],
@@ -170,7 +170,7 @@ class NoticeTests(unittest.TestCase):
             sqlite = next(module for module in manifest['compiled_modules'] if module['path'] == 'modernc.org/sqlite')
             self.assertEqual(sqlite['replacement']['path'], './third_party/modernc-sqlite')
             fork_archive = root / 'SQLITE_FORK_SOURCE.tar.gz'
-            archived = subprocess.run(['git', 'archive', '--format=tar.gz', f'--output={fork_archive}',
+            archived = subprocess.run(['git', '-c', 'core.autocrlf=false', 'archive', '--format=tar.gz', f'--output={fork_archive}',
                                        'HEAD', 'third_party/modernc-sqlite'], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(archived.returncode, 0, archived.stderr)
             members = {binary.name: binary.read_bytes(), 'LICENSE': (ROOT / 'LICENSE').read_bytes(),
