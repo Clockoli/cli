@@ -4,17 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
-	"strconv"
+
 	"time"
 
-	"github.com/juju/mutex"
-	"github.com/spf13/viper"
+	"github.com/Clockoli/cli/internal/processlock"
 	"github.com/Clockoli/cli/pkg/ini"
+	"github.com/spf13/viper"
 )
 
 const (
-	syncLockNamePrefix = "wakatime-ai-sync"
+	syncLockNamePrefix = "ai-sync"
 
 	// SyncLockTimeout is intentionally short so editor-triggered heartbeats do
 	// not stall when another wakatime-cli process is already syncing AI logs.
@@ -22,49 +21,21 @@ const (
 )
 
 // AcquireSyncLock acquires the process-wide AI sync mutex.
-func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration) (mutex.Releaser, error) {
+func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration) (*processlock.Lock, error) {
 	if v == nil {
 		return nil, fmt.Errorf("missing viper instance")
 	}
 
-	name, err := syncLockName(ctx, v)
+	internalFilepath, err := ini.InternalFilePath(ctx, v)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to load internal config path for ai sync lock: %w", err)
 	}
 
-	return mutex.Acquire(mutex.Spec{
-		Name:    name,
-		Delay:   time.Millisecond,
-		Timeout: timeout,
-		Cancel:  ctx.Done(),
-		Clock:   syncLockClock{},
-	})
+	return processlock.AcquireForFile(ctx, internalFilepath, syncLockNamePrefix, timeout)
 }
 
 // IsSyncLockBusy reports whether lock acquisition failed because another
 // process is already syncing AI activity.
 func IsSyncLockBusy(err error) bool {
-	return errors.Is(err, mutex.ErrTimeout) || errors.Is(err, mutex.ErrCancelled)
-}
-
-func syncLockName(ctx context.Context, v *viper.Viper) (string, error) {
-	internalFilepath, err := ini.InternalFilePath(ctx, v)
-	if err != nil {
-		return "", fmt.Errorf("failed to load internal config path for ai sync lock: %w", err)
-	}
-
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(internalFilepath))
-
-	return syncLockNamePrefix + "-" + strconv.FormatUint(uint64(hash.Sum32()), 16), nil
-}
-
-type syncLockClock struct{}
-
-func (syncLockClock) After(delay time.Duration) <-chan time.Time {
-	return time.After(delay)
-}
-
-func (syncLockClock) Now() time.Time {
-	return time.Now()
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }

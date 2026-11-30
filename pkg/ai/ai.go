@@ -1651,7 +1651,7 @@ func (f *entityExclusions) loadParams(ctx context.Context, h heartbeat.Heartbeat
 		return base, err
 	}
 
-	if err := ini.ReadInConfig(v, fp); err != nil {
+	if err := ini.ReadInConfigContext(ctx, v, fp); err != nil {
 		return base, fmt.Errorf("failed to read AI project settings %q: %w", fp, err)
 	}
 	// Use the same effective settings as the heartbeat and offline pipelines.

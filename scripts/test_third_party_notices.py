@@ -1,0 +1,131 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+import scripts.third_party_notices as notices
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class NoticeTests(unittest.TestCase):
+    def test_graph_and_binary_must_match_exactly(self):
+        resolved = {'example.org/dep': {'Path': 'example.org/dep', 'Version': 'v1', 'Sum': 'h1:abc'}}
+        packages = [{'ImportPath': 'example.org/dep/pkg', 'Module': resolved['example.org/dep']}]
+        info = '\tpath\texample.org/main\n\tmod\texample.org/main\t(devel)\t\n\tdep\texample.org/dep\tv1\th1:abc\n\tbuild\tGOOS=darwin\n\tbuild\tGOARCH=arm64\n'
+        self.assertEqual(notices.verify_graph(resolved, packages, info, 'example.org/main', 'darwin', 'arm64'), {'example.org/dep'})
+        for altered in (info.replace('v1', 'v2'), info.replace('h1:abc', 'h1:wrong'), info.replace('GOOS=darwin', 'GOOS=linux'), info.replace('\tdep\texample.org/dep\tv1\th1:abc\n', '')):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                notices.verify_graph(resolved, packages, altered, 'example.org/main', 'darwin', 'arm64')
+        with self.assertRaises(ValueError):
+            notices.verify_graph(resolved, packages + [{'ImportPath': 'example.org/other/pkg', 'Module': {'Path': 'example.org/other', 'Version': 'v1'}}], info, 'example.org/main', 'darwin', 'arm64')
+
+    def test_replacements_require_matching_build_metadata(self):
+        replacement = {'Path': 'example.org/fork', 'Version': 'v2', 'Sum': 'h1:fork'}
+        module = {'Path': 'example.org/dep', 'Version': 'v1', 'Replace': replacement}
+        info = '\tpath\texample.org/main\n\tmod\texample.org/main\t(devel)\t\n\tdep\texample.org/dep\tv1\n\t=>\texample.org/fork\tv2\th1:fork\n\tbuild\tGOOS=darwin\n\tbuild\tGOARCH=arm64\n'
+        packages = [{'ImportPath': 'example.org/dep/pkg', 'Module': module}]
+        self.assertEqual(notices.verify_graph({'example.org/dep': module}, packages, info, 'example.org/main', 'darwin', 'arm64'), {'example.org/dep'})
+        with self.assertRaises(ValueError):
+            notices.verify_graph({'example.org/dep': module}, packages, info.replace('h1:fork', 'h1:wrong'), 'example.org/main', 'darwin', 'arm64')
+        local = {'Path': 'example.org/dep', 'Version': 'v1', 'Replace': {'Path': './third_party/dep'}}
+        local_info = info.replace('example.org/fork\tv2\th1:fork', './third_party/dep\t(devel)')
+        self.assertEqual(notices.verify_graph({'example.org/dep': local}, [{'ImportPath': 'example.org/dep/pkg', 'Module': local}], local_info, 'example.org/main', 'darwin', 'arm64'), {'example.org/dep'})
+
+    def test_juju_is_rejected_even_when_not_compiled_or_replaced(self):
+        for module in ({'Path': 'github.com/juju/mutex', 'Version': 'v1'}, {'Path': 'example.org/mutex', 'Version': 'v1', 'Replace': {'Path': 'github.com/juju/mutex', 'Version': 'v1'}}):
+            with self.subTest(module=module), self.assertRaisesRegex(ValueError, 'Juju'):
+                notices.reject_juju([module])
+
+    def test_missing_notice_fails_and_deletes_stale_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module_dir = root / 'module'
+            module_dir.mkdir()
+            output = root / 'THIRD_PARTY_NOTICES.txt'
+            graph = root / 'COMPILED_DEPENDENCIES.json'
+            output.write_text('stale')
+            graph.write_text('stale')
+            with self.assertRaisesRegex(ValueError, 'no license/notice'):
+                notices.render_notices([{'Path': 'example.org/dep', 'Version': 'v1', 'Dir': str(module_dir)}], {'example.org/dep'})
+            with mock.patch.object(notices, 'generate', side_effect=ValueError('no license/notice')), mock.patch.object(sys, 'argv', ['notices', '--binary', 'missing', '--output', str(output), '--graph-output', str(graph)]):
+                self.assertEqual(notices.main(), 1)
+            self.assertFalse(output.exists())
+            self.assertFalse(graph.exists())
+
+    def test_nested_notices_are_deterministic_and_skip_fixtures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'sub').mkdir()
+            (root / 'testdata').mkdir()
+            (root / 'LICENSE').write_text('ROOT NOTICE\n')
+            (root / 'sub' / 'COPYING').write_text('NESTED NOTICE\n')
+            (root / 'sub' / 'COPYRIGHT').write_text('Copyright fixture author\n')
+            (root / 'testdata' / 'LICENSE').write_text('FIXTURE\n')
+            modules = [{'Path': 'example.org/dep', 'Version': 'v1', 'Dir': str(root)}]
+            first = notices.render_notices(modules, {'example.org/dep'})
+            self.assertEqual(first, notices.render_notices(modules, {'example.org/dep'}))
+            self.assertIn('NESTED NOTICE', first)
+            self.assertIn('Copyright fixture author', first)
+            self.assertNotIn('FIXTURE', first)
+
+    def test_ci_artifact_inventory_and_native_matrix(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        for os_name in ('ubuntu-latest', 'macos-latest', 'windows-latest'):
+            self.assertIn('os: ' + os_name, workflow)
+        upload = workflow.split('actions/upload-artifact@')[1].split('if-no-files-found:')[0]
+        paths = upload.split('path: |')[1].splitlines()
+        expected = {'${{ matrix.binary }}', 'LICENSE', 'UPSTREAM.txt', 'THIRD_PARTY_NOTICES.txt', 'COMPILED_DEPENDENCIES.json', 'SOURCE_AVAILABILITY.txt'}
+        self.assertEqual({path.strip() for path in paths if path.strip()}, expected)
+        source_help = (ROOT / 'SOURCE_AVAILABILITY.txt').read_text()
+        self.assertIn('github.com/hashicorp/golang-lru/tree/v2.0.7', source_help)
+        self.assertIn('MPL-2.0', source_help)
+        self.assertIn('--binary ${{ matrix.binary }}', workflow)
+        self.assertIn('go test ./internal/clockoli', workflow)
+        self.assertIn('test -s COMPILED_DEPENDENCIES.json', workflow)
+
+    def test_real_native_build_and_repeatable_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'clockoli'
+            build = subprocess.run(['go', 'build', '-trimpath', '-o', str(binary), '.'], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            notice = root / 'THIRD_PARTY_NOTICES.txt'
+            graph = root / 'COMPILED_DEPENDENCIES.json'
+            command = [sys.executable, str(ROOT / 'scripts/third_party_notices.py'), '--binary', str(binary), '--output', str(notice), '--graph-output', str(graph)]
+            for attempt in range(2):
+                run = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                if attempt == 0:
+                    originals = (notice.read_bytes(), graph.read_bytes())
+                else:
+                    self.assertEqual(originals, (notice.read_bytes(), graph.read_bytes()))
+            self.assertNotIn(b'github.com/juju/', notice.read_bytes())
+            manifest = json.loads(graph.read_text())
+            self.assertTrue(manifest['compiled_modules'])
+            self.assertEqual(manifest['binary_sha256'], notices.hashlib.sha256(binary.read_bytes()).hexdigest())
+            self.assertEqual(manifest['main_module'], 'github.com/Clockoli/cli')
+            self.assertEqual(manifest['compiled_module_count'], len(manifest['compiled_modules']))
+            members = {binary.name: binary.read_bytes(), 'LICENSE': (ROOT / 'LICENSE').read_bytes(),
+                       'UPSTREAM.txt': (ROOT / 'UPSTREAM.txt').read_bytes(),
+                       'THIRD_PARTY_NOTICES.txt': notice.read_bytes(),
+                       'COMPILED_DEPENDENCIES.json': graph.read_bytes(),
+                       'SOURCE_AVAILABILITY.txt': (ROOT / 'SOURCE_AVAILABILITY.txt').read_bytes()}
+            archive = root / 'artifact.zip'
+            with zipfile.ZipFile(archive, 'w') as zipped:
+                for name, data in members.items():
+                    zipped.writestr(name, data)
+            with zipfile.ZipFile(archive) as zipped:
+                self.assertEqual(set(zipped.namelist()), set(members))
+                for name, data in members.items():
+                    self.assertEqual(zipped.read(name), data)
+            self.assertTrue((ROOT / 'LICENSE').read_text().startswith('BSD 3-Clause License'))
+            self.assertIn('wakatime/wakatime-cli', (ROOT / 'UPSTREAM.txt').read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()
