@@ -17,10 +17,10 @@ NAMES = re.compile(r'^(?:LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|PATENTS)(?:[._-].*)
 
 
 def go(*args):
-    result = subprocess.run(['go', *map(str, args)], cwd=ROOT, capture_output=True, text=True)
+    result = subprocess.run(['go', *map(str, args)], cwd=ROOT, capture_output=True)
     if result.returncode:
-        raise ValueError(f"go {' '.join(map(str, args))} failed: {result.stderr.strip()}")
-    return result.stdout
+        raise ValueError(f"go {' '.join(map(str, args))} failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
+    return result.stdout.decode('utf-8')
 
 
 def objects(text):

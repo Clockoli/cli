@@ -13,6 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NoticeTests(unittest.TestCase):
+    def test_go_output_is_decoded_as_utf8_independent_of_host_locale(self):
+        output = 'module name: café\n'
+        with mock.patch.object(notices.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            ['go'], 0, output.encode('utf-8'), b'',
+        )):
+            self.assertEqual(notices.go('version'), output)
+        with mock.patch.object(notices.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            ['go'], 0, b'\xff', b'',
+        )):
+            with self.assertRaises(UnicodeDecodeError):
+                notices.go('version')
+
     def test_graph_and_binary_must_match_exactly(self):
         resolved = {'example.org/dep': {'Path': 'example.org/dep', 'Version': 'v1', 'Sum': 'h1:abc'}}
         packages = [{'ImportPath': 'example.org/dep/pkg', 'Module': resolved['example.org/dep']}]
