@@ -36,7 +36,7 @@ func localCodexSourcesFromRoots(ctx context.Context, roots []string) ([]LocalAct
 			}
 			base := filepath.Join(root, dir)
 			info, err := os.Lstat(base)
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) && aiDiscoveryPathAbsent(base) {
 				continue
 			}
 			if err != nil {

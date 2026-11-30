@@ -174,7 +174,7 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
 
 		info, err := os.Stat(root)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) && aiDiscoveryPathAbsent(root) {
 				continue
 			}
 

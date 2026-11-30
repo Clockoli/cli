@@ -127,12 +127,12 @@ func stringSet(values ...string) map[string]bool {
 // immediateChildPaths selects known stores without traversing unrelated caches or backups.
 func immediateChildPaths(root, name string) ([]string, error) {
 	entries, err := os.ReadDir(root)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) && aiDiscoveryPathAbsent(root) {
 		return nil, nil
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, genericAIPrivatePathError(err)
 	}
 
 	var paths []string

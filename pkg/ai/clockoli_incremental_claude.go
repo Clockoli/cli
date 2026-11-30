@@ -35,7 +35,7 @@ func localClaudeSourcesFromDirs(ctx context.Context, dirs []string, entryInfo fu
 			return nil, failed
 		}
 		root, err := os.Lstat(dir)
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) && aiDiscoveryPathAbsent(dir) {
 			continue // an absent configured root is unavailable, not incomplete
 		}
 		if err != nil {
@@ -56,7 +56,7 @@ func localClaudeSourcesFromDirs(ctx context.Context, dirs []string, entryInfo fu
 		}
 		base := filepath.Join(dir, "projects")
 		info, err := os.Lstat(base)
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) && aiDiscoveryPathAbsent(base) {
 			continue // no projects root is a normal unavailable source
 		}
 		if err != nil {

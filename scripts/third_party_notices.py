@@ -33,10 +33,10 @@ def notice_files(directory):
 
 
 def go(*args):
-    result = subprocess.run(['go', *args], cwd=ROOT, capture_output=True, text=True)
+    result = subprocess.run(['go', *args], cwd=ROOT, capture_output=True)
     if result.returncode:
-        raise RuntimeError(f"go {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout
+        raise RuntimeError(f"go {' '.join(args)} failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
+    return result.stdout.decode('utf-8')
 
 
 def objects(text):

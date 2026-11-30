@@ -17,6 +17,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestImmediateChildPathsRejectsNonDirectoryAncestor(t *testing.T) {
+	root := t.TempDir()
+	blocked := filepath.Join(root, "file-parent")
+	if err := os.WriteFile(blocked, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := immediateChildPaths(filepath.Join(blocked, "nested"), "history.db")
+	if err == nil || len(paths) != 0 || strings.Contains(err.Error(), root) {
+		t.Fatalf("malformed root treated as absent or exposed: %d %v", len(paths), err)
+	}
+	paths, err = immediateChildPaths(filepath.Join(root, "absent", "nested"), "history.db")
+	if err != nil || len(paths) != 0 {
+		t.Fatalf("absent optional root rejected: %d %v", len(paths), err)
+	}
+}
+
 func TestGenericAIKeyMatches(t *testing.T) {
 	keys := []string{
 		"", "_ -", "input_tokens", "InputTokens", "INPUT-TOKENS", "input tokens",
@@ -283,6 +299,19 @@ func TestGenericAIPrivatePathsAbsentFromErrors(t *testing.T) {
 	_, err = parseGenericAISQLiteDB(t.Context(), provider, filepath.Join(blocking, "state.db"))
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), root)
+}
+
+func TestGenericAITranscriptPathsRejectNonDirectoryAncestorWithoutDroppingIndependentFile(t *testing.T) {
+	root := t.TempDir()
+	blocked := filepath.Join(root, "blocked")
+	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+	good := filepath.Join(root, "good.json")
+	require.NoError(t, os.WriteFile(good, []byte(`{"timestamp":"2026-09-06T12:00:00Z","input_tokens":11}`), 0o600))
+	provider := genericAIProvider{parser: QuickDesk{}, roots: []string{filepath.Join(blocked, "nested", "bad.json"), good}, extensions: map[string]bool{".json": true}}
+	paths, err := provider.transcriptPaths()
+	require.ErrorContains(t, err, "failed to stat")
+	assert.NotContains(t, err.Error(), root)
+	assert.Equal(t, []string{good}, paths)
 }
 
 func TestGenericAIJSONLinesContinueAfterMalformedRecordAndDiffCumulativeCounters(t *testing.T) {

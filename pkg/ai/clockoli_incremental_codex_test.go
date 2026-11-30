@@ -221,12 +221,22 @@ func TestLocalCodexRejectsReplacementBetweenPeekAndReader(t *testing.T) {
 		`{"type":"session_meta","timestamp":"2026-11-25T10:00:00Z","payload":{"id":"new"}}`,
 		`{"type":"event_msg","timestamp":"2026-11-25T10:00:01Z","payload":{"type":"task_started","turn_id":"new-turn"}}`,
 	)
+	blocked := false
 	got, err := readLocalCodexSourceWithReader(context.Background(), source, ClockoliJSONLCursor{}, func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
 		if renameErr := os.Rename(replacement.Path, path); renameErr != nil {
-			t.Fatal(renameErr)
+			blocked = windowsLockedRename(t, renameErr)
+			if !blocked {
+				t.Fatal(renameErr)
+			}
 		}
 		return ReadClockoliJSONLSource(ctx, path, cursor, onLine)
 	})
+	if blocked {
+		if err != nil || got.Partial || got.Reset || got.Cursor.Offset == 0 || got.Cursor.Offset != got.Cursor.SourceSize || len(got.Records) != 1 || got.Records[0].SessionID != "old" {
+			t.Fatalf("locked source changed attribution: %+v %v", got, err)
+		}
+		return
+	}
 	if err == nil || got.Cursor != (ClockoliJSONLCursor{}) || len(got.Records) != 0 || !got.Partial || strings.Contains(err.Error(), source.Path) || strings.Contains(err.Error(), "new-turn") {
 		t.Fatal("cross-source metadata attribution not rejected safely")
 	}

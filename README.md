@@ -27,7 +27,7 @@ OpenCode SQLite collection has synthetic test coverage only, not validation agai
 
 `clockoli collect --harness codex` reports `state` for the selected harness run, while `summary` describes every source already stored in the database. Thus a complete Codex run may have `summary.partial: true` because a different harness remains partial. Per-harness `observations` and `usage_events` count rows committed by this run; a replacement staged across several runs reports all staged rows only after successful promotion, and partial staging reports zero. These are row counts, not token totals.
 
-With `--db PATH`, the database's parent is also the private identity-key directory and must already have `0700` permissions (or be created by the CLI). Collection refuses an existing non-private parent rather than changing its permissions. Read commands do not create or change storage.
+With `--db PATH`, the database's parent is also the private identity-key directory. On Unix, it must have `0700` permissions; on Windows, it must have a protected, token-user-owned ACL granting access only to that user, SYSTEM and Administrators. The CLI creates missing private directories and files with these protections, but refuses an existing unsafe parent rather than changing its permissions or ACL. On Windows, the database parent must also grant inheritable full access to the token user even when the identity key is stored elsewhere, because SQLite sidecars inherit its ACL. Existing SQLite WAL, SHM and journal files must be private regular files; unsafe sidecars are refused before the key is created or SQLite is opened. Read commands do not create or change storage.
 
 ## Clockoli-first issue attribution design
 

@@ -278,6 +278,11 @@ func TestLocalClaudeDiscoveryFailsClosedOnEntryInfoAndInvalidRoots(t *testing.T)
 		t.Fatal(err)
 	}
 	failed(localClaudeSourcesFromDirs(context.Background(), []string{valid, fileRoot}, func(entry os.DirEntry) (os.FileInfo, error) { return entry.Info() }))
+	blocked := filepath.Join(home, "blocked-config")
+	if err := os.WriteFile(blocked, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	failed(localClaudeSourcesFromDirs(context.Background(), []string{valid, filepath.Join(blocked, "nested")}, func(entry os.DirEntry) (os.FileInfo, error) { return entry.Info() }))
 	brokenRoot := filepath.Join(home, "broken-root")
 	if err := os.MkdirAll(brokenRoot, 0700); err != nil {
 		t.Fatal(err)
@@ -495,16 +500,26 @@ func TestLocalClaudeMixedUserAndToolResultEvidence(t *testing.T) {
 
 func TestLocalClaudePeekRejectsReplacement(t *testing.T) {
 	source := localClaudeFixture(t, `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"old"}`+"\n")
+	blocked := false
 	read, err := readLocalClaudeSourceWithReader(context.Background(), source, ClockoliJSONLCursor{}, func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
 		replacement := path + ".replacement"
 		if err := os.WriteFile(replacement, []byte(`{"type":"assistant","timestamp":"2026-11-25T10:00:01Z","message":{"id":"m","usage":{"output_tokens":7}}}`+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(replacement, path); err != nil {
-			t.Fatal(err)
+			blocked = windowsLockedRename(t, err)
+			if !blocked {
+				t.Fatal(err)
+			}
 		}
 		return ReadClockoliJSONLSource(ctx, path, cursor, onLine)
 	})
+	if blocked {
+		if err != nil || read.Partial || read.Reset || read.Cursor.Offset == 0 || read.Cursor.Offset != read.Cursor.SourceSize || len(read.Records) != 1 || read.Records[0].SessionID != "old" {
+			t.Fatalf("locked source changed attribution: %+v %v", read, err)
+		}
+		return
+	}
 	if err == nil || !read.Partial || len(read.Records) != 0 || read.Cursor != (ClockoliJSONLCursor{}) || strings.Contains(err.Error(), source.Path) {
 		t.Fatal("replaced source inherited an unrelated session or returned a committable cursor")
 	}

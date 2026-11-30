@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func openCodeFileFixture(t *testing.T, body string) LocalActivitySource {
@@ -136,6 +137,24 @@ func TestLocalOpenCodeDiscovery(t *testing.T) {
 	}
 }
 
+func TestLocalOpenCodeDiscoveryRejectsNonDirectoryMessageAncestor(t *testing.T) {
+	root := t.TempDir()
+	sessions := filepath.Join(root, "storage", "session")
+	if err := os.MkdirAll(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "ses_test.json"), []byte(`{"id":"ses_test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "storage", "message"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	found, err := localOpenCodeFileSources(context.Background(), []string{root})
+	if err == nil || len(found) != 0 || strings.Contains(err.Error(), root) {
+		t.Fatalf("malformed message ancestor accepted or disclosed: %+v %v", found, err)
+	}
+}
+
 func TestLocalOpenCodeOversizeAndNullableUsage(t *testing.T) {
 	source := openCodeFileFixture(t, `{"id":"msg_test","sessionID":"ses_test","role":"assistant","time":{"created":1795600000000},"tokens":{"input":null,"output":2}}`)
 	read, err := ReadLocalOpenCodeFile(context.Background(), source, ClockoliJSONLCursor{})
@@ -177,6 +196,21 @@ func TestLocalOpenCodeEmptyFileIdentityFailsClosed(t *testing.T) {
 	read, err := readLocalOpenCodeFile(context.Background(), source, prior, func(*os.File, os.FileInfo) (string, error) { return "", nil })
 	if err == nil || !read.Partial || read.Reset || read.Cursor != prior || len(read.Records) != 0 || strings.Contains(err.Error(), source.Path) {
 		t.Fatalf("unsupported identity accepted: %+v %v", read, err)
+	}
+}
+
+func TestLocalOpenCodeFileInjectedMetadataTransitionFailsClosed(t *testing.T) {
+	source := openCodeFileFixture(t, `{"id":"msg_test","sessionID":"ses_test","role":"user","time":{"created":1795600000000}}`)
+	prior := ClockoliJSONLCursor{Offset: 1, SourceSize: 1, SourceID: "prior"}
+	read, err := readLocalOpenCodeFile(context.Background(), source, prior, func(fh *os.File, info os.FileInfo) (string, error) {
+		changed := info.ModTime().Add(time.Minute)
+		if err := os.Chtimes(source.Path, changed, changed); err != nil {
+			t.Fatal(err)
+		}
+		return clockoliJSONLFileID(fh, info)
+	})
+	if err == nil || !read.Partial || read.Reset || read.Cursor != prior || len(read.Records) != 0 || strings.Contains(err.Error(), source.Path) {
+		t.Fatalf("metadata transition published: %+v %v", read, err)
 	}
 }
 

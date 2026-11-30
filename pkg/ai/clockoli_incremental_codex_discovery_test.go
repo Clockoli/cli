@@ -81,7 +81,7 @@ func TestLocalCodexSourcesPreservesEveryPathWithSameSessionID(t *testing.T) {
 }
 
 func TestLocalCodexSourcesFailsClosedOnDiscoveryFailure(t *testing.T) {
-	for _, scenario := range []string{"not-directory", "unwalked-symlink"} {
+	for _, scenario := range []string{"not-directory", "non-directory-ancestor", "unwalked-symlink"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "sessions")
@@ -89,6 +89,12 @@ func TestLocalCodexSourcesFailsClosedOnDiscoveryFailure(t *testing.T) {
 				if err := os.WriteFile(path, []byte("not a directory"), 0600); err != nil {
 					t.Fatal(err)
 				}
+			} else if scenario == "non-directory-ancestor" {
+				blocked := filepath.Join(root, "blocked")
+				if err := os.WriteFile(blocked, []byte("not a directory"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				root = filepath.Join(blocked, "nested")
 			} else {
 				if err := os.Mkdir(path, 0700); err != nil {
 					t.Fatal(err)

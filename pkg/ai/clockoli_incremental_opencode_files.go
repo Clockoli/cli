@@ -33,7 +33,7 @@ func localOpenCodeFileSources(ctx context.Context, roots []string) ([]LocalActiv
 		}
 		sessions := filepath.Join(root, "storage", "session")
 		info, err := os.Stat(sessions)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && aiDiscoveryPathAbsent(sessions) {
 			continue
 		}
 		if err != nil || !info.IsDir() {
@@ -61,7 +61,7 @@ func localOpenCodeFileSources(ctx context.Context, roots []string) ([]LocalActiv
 			}
 			dir := filepath.Join(root, "storage", "message", sessionID)
 			messages, err := os.ReadDir(dir)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) && aiDiscoveryPathAbsent(dir) {
 				return nil
 			} // a session may not yet have messages
 			if err != nil {

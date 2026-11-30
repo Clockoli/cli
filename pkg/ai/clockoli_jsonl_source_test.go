@@ -311,6 +311,7 @@ func TestClockoliJSONLSourceRejectsAtomicReplaceDuringSuccessfulRead(t *testing.
 		t.Fatal(err)
 	}
 	called := 0
+	blocked := false
 	r, err := ReadClockoliJSONLSource(context.Background(), path, ClockoliJSONLCursor{}, func(int64, bool, []byte) error {
 		called++
 		if called == 1 {
@@ -319,11 +320,21 @@ func TestClockoliJSONLSourceRejectsAtomicReplaceDuringSuccessfulRead(t *testing.
 				t.Fatal(writeErr)
 			}
 			if renameErr := os.Rename(replacement, path); renameErr != nil {
-				t.Fatal(renameErr)
+				blocked = windowsLockedRename(t, renameErr)
+				if !blocked {
+					t.Fatal(renameErr)
+				}
 			}
 		}
 		return nil
 	})
+	if blocked {
+		atPath, readErr := os.ReadFile(path)
+		if err != nil || readErr != nil || called != 2 || r.Cursor.Offset != int64(len(data)) || string(atPath) != string(data) {
+			t.Fatalf("locked source did not retain original complete read: %+v %v %v", r, err, readErr)
+		}
+		return
+	}
 	if err == nil || r.Cursor != (ClockoliJSONLCursor{}) || strings.Contains(err.Error(), path) {
 		t.Fatalf("detached file cannot return a commit cursor: %+v err=%v", r, err)
 	}

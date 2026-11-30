@@ -28,16 +28,31 @@ func TestStreamLocalHermesSnapshotRejectsABASQLiteOpen(t *testing.T) {
 			_ = os.Rename(savedA, path)
 		}
 	}()
+	blocked := false
+	rows := 0
 	err := streamLocalHermesSnapshot(context.Background(), path,
-		func([]LocalHermesRow) error { t.Fatal("row escaped from wrong physical main file"); return nil }, nil,
+		func(page []LocalHermesRow) error {
+			if !blocked {
+				t.Fatal("row escaped from wrong physical main file")
+			}
+			rows += len(page)
+			return nil
+		}, nil,
 		func() {
 			if err := os.Rename(path, savedA); err != nil {
-				t.Fatal(err)
+				blocked = windowsLockedRename(t, err)
+				if !blocked {
+					t.Fatal(err)
+				}
+				return
 			}
 			if err := os.Rename(savedB, path); err != nil {
 				t.Fatal(err)
 			}
 		}, func() {
+			if blocked {
+				return
+			}
 			if err := os.Rename(path, savedB); err != nil {
 				t.Fatal(err)
 			}
@@ -45,6 +60,12 @@ func TestStreamLocalHermesSnapshotRejectsABASQLiteOpen(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	if blocked {
+		if err != nil || rows != 1 {
+			t.Fatalf("locked Hermes file changed snapshot: rows=%d err=%v", rows, err)
+		}
+		return
+	}
 	if err == nil {
 		t.Fatal("A to B to A opened-file swap accepted")
 	}
@@ -62,11 +83,22 @@ func TestStreamLocalHermesSnapshotRejectsOversizedPageAndChangedPath(t *testing.
 	if _, err := db.Exec("UPDATE messages SET session_id='a'"); err != nil {
 		t.Fatal(err)
 	}
+	blocked := false
 	err := StreamLocalHermesSnapshot(context.Background(), path, func([]LocalHermesRow) error {
-		return os.Rename(path, path+".moved")
+		renameErr := os.Rename(path, path+".moved")
+		if renameErr != nil {
+			blocked = windowsLockedRename(t, renameErr)
+		}
+		return renameErr
 	}, nil)
 	if err == nil {
 		t.Fatal("removed path accepted")
+	}
+	if blocked {
+		if _, statErr := os.Stat(path); statErr != nil {
+			t.Fatalf("locked path disappeared: %v", statErr)
+		}
+		return
 	}
 	if renameErr := os.Rename(path+".moved", path); renameErr != nil {
 		t.Fatal(renameErr)

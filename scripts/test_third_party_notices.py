@@ -16,6 +16,18 @@ SCRIPT = ROOT / 'scripts' / 'third_party_notices.py'
 
 
 class NoticePackagingTest(unittest.TestCase):
+    def test_go_output_uses_utf8_on_windows_and_rejects_invalid_bytes(self):
+        output = 'module: café\n'
+        with mock.patch.object(notices.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            ['go'], 0, output.encode('utf-8'), b'',
+        )):
+            self.assertEqual(notices.go('version'), output)
+        with mock.patch.object(notices.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            ['go'], 0, b'\xff', b'',
+        )):
+            with self.assertRaises(UnicodeDecodeError):
+                notices.go('version')
+
     def test_ci_uploads_notices_and_checks_them_before_upload(self):
         workflow = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text()
         self.assertIn('scripts/third_party_notices.py', workflow)

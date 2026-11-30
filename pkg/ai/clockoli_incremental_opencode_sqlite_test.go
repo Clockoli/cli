@@ -211,9 +211,14 @@ func TestOpenCodeSQLiteRejectsReplacedSource(t *testing.T) {
 			if err != nil || again.Cursor != original.Cursor {
 				t.Fatalf("unchanged source identity: %+v / %+v %v", original.Cursor, again.Cursor, err)
 			}
+			blocked := false
 			replace := func() {
 				if err := os.Rename(source.Path, source.Path+".detached"); err != nil {
-					t.Fatal(err)
+					blocked = windowsLockedRename(t, err)
+					if !blocked {
+						t.Fatal(err)
+					}
+					return
 				}
 				// Identical bytes and mtime must not pass physical identity validation.
 				data, err := os.ReadFile(source.Path + ".detached")
@@ -238,6 +243,12 @@ func TestOpenCodeSQLiteRejectsReplacedSource(t *testing.T) {
 				afterRead = replace
 			}
 			got, err := readLocalOpenCodeSQLiteWithHooks(context.Background(), source, afterSchema, afterRead)
+			if blocked {
+				if err != nil || len(got.Records) != 1 || got.Cursor != original.Cursor {
+					t.Fatalf("locked source changed snapshot: %+v %v", got, err)
+				}
+				return
+			}
 			if err == nil || got.Reset || got.Partial || len(got.Records) != 0 || got.Cursor != (ClockoliJSONLCursor{}) || strings.Contains(err.Error(), source.Path) {
 				t.Fatalf("replacement published: %+v %v", got, err)
 			}
@@ -281,16 +292,21 @@ func TestOpenCodeSQLiteRejectsOpeningWindowReplacement(t *testing.T) {
 					t.Fatal(err)
 				}
 				detached := source.Path + ".detached"
+				blocked := false
 				beforeOpen := func() {
 					if err := os.Rename(source.Path, detached); err != nil {
-						t.Fatal(err)
+						blocked = windowsLockedRename(t, err)
+						if !blocked {
+							t.Fatal(err)
+						}
+						return
 					}
 					if err := os.Rename(replacement, source.Path); err != nil {
 						t.Fatal(err)
 					}
 				}
 				afterOpen := func() {
-					if !restore {
+					if !restore || blocked {
 						return
 					}
 					if err := os.Rename(source.Path, replacement); err != nil {
@@ -301,6 +317,13 @@ func TestOpenCodeSQLiteRejectsOpeningWindowReplacement(t *testing.T) {
 					}
 				}
 				read, err := readLocalOpenCodeSQLiteWithOpeningHooks(context.Background(), source, beforeOpen, afterOpen, nil, nil)
+				if blocked {
+					atPath, statErr := os.Stat(source.Path)
+					if err != nil || statErr != nil || !os.SameFile(original, atPath) || !read.Reset || read.Partial || read.Cursor.Offset != 0 || read.Cursor.SourceSize == 0 || read.Cursor.SourceID == "" || len(read.Records) != 1 || read.Records[0].NativeKey != "first" {
+						t.Fatalf("locked opening source changed: %+v %v %v", read, err, statErr)
+					}
+					return
+				}
 				if err == nil || read.Reset || read.Partial || len(read.Records) != 0 || read.Cursor != (ClockoliJSONLCursor{}) || strings.Contains(err.Error(), source.Path) {
 					t.Fatalf("opening-window substitution published: %+v %v", read, err)
 				}
@@ -315,6 +338,7 @@ func TestOpenCodeSQLiteRejectsTruncatedOrDetachedSource(t *testing.T) {
 			db, source := openCodeMetadataFixture(t, ocV1)
 			insertOpenCode(t, db, `INSERT INTO session VALUES('ses','','')`)
 			insertOpenCode(t, db, `INSERT INTO message VALUES('first','ses',1000,'{"role":"user"}')`)
+			blocked := false
 			got, err := readLocalOpenCodeSQLiteWithHooks(context.Background(), source, nil, func() {
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
@@ -324,9 +348,18 @@ func TestOpenCodeSQLiteRejectsTruncatedOrDetachedSource(t *testing.T) {
 						t.Fatal(err)
 					}
 				} else if err := os.Rename(source.Path, source.Path+".detached"); err != nil {
-					t.Fatal(err)
+					blocked = windowsLockedRename(t, err)
+					if !blocked {
+						t.Fatal(err)
+					}
 				}
 			})
+			if blocked {
+				if err != nil || !got.Reset || got.Partial || got.Cursor.Offset != 0 || got.Cursor.SourceSize == 0 || got.Cursor.SourceID == "" || len(got.Records) != 1 || got.Records[0].NativeKey != "first" {
+					t.Fatalf("locked source changed snapshot: %+v %v", got, err)
+				}
+				return
+			}
 			if err == nil || got.Reset || got.Partial || len(got.Records) != 0 || got.Cursor != (ClockoliJSONLCursor{}) || strings.Contains(err.Error(), source.Path) {
 				t.Fatalf("source change published: %+v %v", got, err)
 			}

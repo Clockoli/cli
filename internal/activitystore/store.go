@@ -188,9 +188,15 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if e = databaseDir(filepath.Dir(path)); e != nil {
 		return nil, e
 	}
+	if e = checkExistingSidecars(path); e != nil {
+		return nil, e
+	}
 	dbExists, e := regularFile(path)
 	if e != nil {
 		return nil, e
+	}
+	if dbExists && checkPrivateFile(path) != nil {
+		return nil, errors.New("activitystore: unsafe database file")
 	}
 	keyPath := filepath.Join(dir, "identity.key")
 	keyExists, e := regularFile(keyPath)
@@ -205,7 +211,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		if _, e = io.ReadFull(rand.Reader, key[:]); e != nil {
 			return nil, errors.New("activitystore: random key unavailable")
 		}
-		f, createErr := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, createErr := createPrivateFile(keyPath)
 		if createErr == nil {
 			_, e = f.Write(key[:])
 			if closeErr := f.Close(); e == nil {
@@ -219,8 +225,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 			return nil, errors.New("activitystore: key creation failed")
 		}
 	}
-	info, e := os.Lstat(keyPath)
-	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+	if e = checkPrivateFile(keyPath); e != nil {
 		return nil, errors.New("activitystore: unsafe key file")
 	}
 	bytes, e := os.ReadFile(keyPath)
@@ -229,18 +234,18 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	}
 	copy(key[:], bytes)
 	if !dbExists {
-		f, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		f, createErr := createPrivateFile(path)
 		if createErr == nil {
 			_ = f.Close()
 		} else if !os.IsExist(createErr) {
 			return nil, errors.New("activitystore: database creation failed")
 		}
 	}
-	info, e = os.Lstat(path)
-	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+	if e = checkPrivateFile(path); e != nil {
 		return nil, errors.New("activitystore: unsafe database file")
 	}
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_pragma=busy_timeout%285000%29&_pragma=foreign_keys%281%29"}
+	uri := sqliteFileURI(path)
+	uri.RawQuery = "_pragma=busy_timeout%285000%29&_pragma=foreign_keys%281%29"
 	db, e := sql.Open("sqlite", uri.String())
 	if e != nil {
 		return nil, errors.New("activitystore: open failed")
@@ -296,9 +301,12 @@ func openExisting(ctx context.Context, opts Options, writable bool) (*Store, err
 		if os.IsNotExist(e) {
 			return nil, ErrUninitialized
 		}
-		if e != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || (item.private && info.Mode().Perm() != 0700) {
+		if e != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || checkDirectory(item.path, item.private) != nil {
 			return nil, errors.New("activitystore: unsafe directory")
 		}
+	}
+	if err = checkExistingSidecars(path); err != nil {
+		return nil, err
 	}
 	keyPath := filepath.Join(dir, "identity.key")
 	for _, name := range []string{path, keyPath} {
@@ -306,7 +314,7 @@ func openExisting(ctx context.Context, opts Options, writable bool) (*Store, err
 		if os.IsNotExist(e) {
 			return nil, ErrUninitialized
 		}
-		if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		if e != nil || !info.Mode().IsRegular() || checkPrivateFile(name) != nil {
 			return nil, errors.New("activitystore: unsafe storage file")
 		}
 	}
@@ -316,7 +324,7 @@ func openExisting(ctx context.Context, opts Options, writable bool) (*Store, err
 	}
 	var key [32]byte
 	copy(key[:], bytes)
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	uri := sqliteFileURI(path)
 	q := uri.Query()
 	if writable {
 		q.Set("mode", "rw")
@@ -419,6 +427,31 @@ func (s *Store) Summary(ctx context.Context) (Summary, error) {
 	return result, nil
 }
 
+func sqliteFileURI(path string) url.URL {
+	slash := filepath.ToSlash(path)
+	if volume := filepath.VolumeName(path); len(volume) == 2 && volume[1] == ':' {
+		// file://C:/... treats the drive as a network authority, not a path.
+		slash = "/" + slash
+	}
+	return url.URL{Scheme: "file", Path: slash}
+}
+
+// Reject unsafe preexisting SQLite companions before reading a key or allowing
+// SQLite to consume them. Missing companions are created under platform rules.
+func checkExistingSidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		name := path + suffix
+		info, err := os.Lstat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() || checkPrivateSidecar(name) != nil {
+			return errors.New("activitystore: unsafe database sidecar")
+		}
+	}
+	return nil
+}
+
 func regularFile(path string) (bool, error) {
 	i, e := os.Lstat(path)
 	if os.IsNotExist(e) {
@@ -433,14 +466,14 @@ func regularFile(path string) (bool, error) {
 	return true, nil
 }
 func privateDir(path string) error {
-	if e := os.MkdirAll(path, 0700); e != nil {
+	if e := makePrivateDir(path); e != nil {
 		return errors.New("activitystore: directory unavailable")
 	}
 	i, e := os.Lstat(path)
 	if e != nil || !i.IsDir() || i.Mode()&os.ModeSymlink != 0 {
 		return errors.New("activitystore: unsafe directory")
 	}
-	if i.Mode().Perm() != 0700 {
+	if checkDirectory(path, true) != nil {
 		// Never chmod an existing caller-owned directory (including --db's
 		// parent). Refuse to place the identity key there instead.
 		return errors.New("activitystore: directory permissions unavailable")
@@ -451,7 +484,7 @@ func privateDir(path string) error {
 // Existing caller-owned DB directories must not be chmodded.
 func databaseDir(path string) error {
 	if _, e := os.Lstat(path); os.IsNotExist(e) {
-		if e = os.MkdirAll(path, 0700); e != nil {
+		if e = makePrivateDir(path); e != nil {
 			return errors.New("activitystore: directory unavailable")
 		}
 	} else if e != nil {
@@ -461,7 +494,7 @@ func databaseDir(path string) error {
 	if e != nil || !i.IsDir() || i.Mode()&os.ModeSymlink != 0 {
 		return errors.New("activitystore: unsafe directory")
 	}
-	return nil
+	return checkDirectory(path, false)
 }
 
 func (s *Store) migrate(ctx context.Context) error {

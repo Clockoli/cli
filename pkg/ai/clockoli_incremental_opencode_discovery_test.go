@@ -68,10 +68,10 @@ func TestLocalOpenCodeSQLiteSourcesCompleteCanonicalAndPrivate(t *testing.T) {
 
 func TestLocalOpenCodeSQLiteSourcesLiteralPrefixAndConfiguredRoot(t *testing.T) {
 	root := t.TempDir()
-	path := openCodeDBFixture(t, filepath.Join(root, "a[1]*.db"))
+	path := openCodeDBFixture(t, filepath.Join(root, "a[1].db"))
 	openCodeDBFixture(t, filepath.Join(root, "a1.db"))
 	t.Setenv("OPENCODE_DATA_DIR", root)
-	t.Setenv("OPENCODE_DB_PREFIX", "a[1]*")
+	t.Setenv("OPENCODE_DB_PREFIX", "a[1]")
 	got, err := LocalOpenCodeSQLiteSources(context.Background())
 	if err != nil || len(got) != 1 || got[0].Path != path {
 		t.Fatalf("literal prefix: %+v %v", got, err)
@@ -359,13 +359,14 @@ func TestLocalOpenCodeSQLiteSourcesCandidateTargetReplacedAtSamePath(t *testing.
 }
 
 func TestLocalOpenCodeSQLiteSourcesFailClosed(t *testing.T) {
-	for _, scenario := range []string{"root-file", "root-broken-link", "root-broken-ancestor", "root-replaced-before-open", "root-replaced-during-enumeration", "candidate-broken-link", "candidate-directory", "candidate-stat-failed", "candidate-reparse-failed", "root-stat-failed", "partial-enumeration", "cancelled", "invalid-prefix", "too-many-entries"} {
+	for _, scenario := range []string{"root-file", "root-broken-link", "root-broken-ancestor", "root-nondirectory-ancestor", "root-replaced-before-open", "root-replaced-during-enumeration", "candidate-broken-link", "candidate-directory", "candidate-stat-failed", "candidate-reparse-failed", "root-stat-failed", "partial-enumeration", "cancelled", "invalid-prefix", "too-many-entries"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			valid := openCodeDBFixture(t, filepath.Join(root, "opencode.db"))
 			roots := []string{root}
 			prefix := "opencode"
 			stat := os.Stat
+			blocked := false
 			if scenario == "root-file" {
 				roots = append(roots, valid)
 			}
@@ -382,6 +383,13 @@ func TestLocalOpenCodeSQLiteSourcesFailClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 				roots = append(roots, filepath.Join(broken, "nested", "storage"))
+			}
+			if scenario == "root-nondirectory-ancestor" {
+				blocked := filepath.Join(root, "file-parent")
+				if err := os.WriteFile(blocked, []byte("not a directory"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				roots = append(roots, filepath.Join(blocked, "nested", "storage"))
 			}
 			if scenario == "root-replaced-before-open" || scenario == "root-replaced-during-enumeration" {
 				canonicalRoot, err := filepath.EvalSymlinks(root)
@@ -402,7 +410,11 @@ func TestLocalOpenCodeSQLiteSourcesFailClosed(t *testing.T) {
 					if trigger && !replaced {
 						replaced = true
 						if err := os.Rename(root, root+"-old"); err != nil {
-							t.Fatal(err)
+							blocked = windowsLockedRename(t, err)
+							if !blocked {
+								t.Fatal(err)
+							}
+							return info, nil
 						}
 						if err := os.Mkdir(root, 0700); err != nil {
 							t.Fatal(err)
@@ -477,6 +489,12 @@ func TestLocalOpenCodeSQLiteSourcesFailClosed(t *testing.T) {
 				}
 			}
 			got, err := localOpenCodeSQLiteSourcesWithStat(ctx, roots, prefix, stat)
+			if blocked {
+				if err != nil || len(got) != 1 || got[0].Path != valid {
+					t.Fatalf("locked root changed discovery: %+v %v", got, err)
+				}
+				return
+			}
 			if got != nil || err == nil || strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "private path") {
 				t.Fatalf("not fail closed: %+v %v", got, err)
 			}

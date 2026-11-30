@@ -62,22 +62,6 @@ func localOpenCodeSQLiteSourcesWithStat(ctx context.Context, roots []string, pre
 	}
 	candidates := make([]candidateIdentity, 0)
 	scannedRoots := make([]rootIdentity, 0, len(roots))
-	// ENOENT from a descendant of a dangling symlink is not an absent root.
-	genuinelyAbsent := func(absolute string) bool {
-		parent := filepath.Dir(absolute)
-		for {
-			_, err := os.Lstat(parent)
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, os.ErrNotExist) || parent == filepath.Dir(parent) {
-				return false
-			}
-			parent = filepath.Dir(parent)
-		}
-		_, err := filepath.EvalSymlinks(parent)
-		return err == nil
-	}
 	count := 0
 	for _, root := range roots {
 		if ctx.Err() != nil {
@@ -85,12 +69,12 @@ func localOpenCodeSQLiteSourcesWithStat(ctx context.Context, roots []string, pre
 		}
 		info, err := os.Lstat(root)
 		if errors.Is(err, os.ErrNotExist) {
-			// ENOENT also occurs when an ancestor is a dangling symlink.
+			// ENOENT can also hide a dangling link or non-directory ancestor.
 			absolute, absErr := filepath.Abs(root)
 			if absErr != nil {
 				return nil, failed
 			}
-			if !genuinelyAbsent(absolute) {
+			if !aiDiscoveryPathAbsent(absolute) {
 				return nil, failed
 			}
 			scannedRoots = append(scannedRoots, rootIdentity{alias: absolute})
@@ -215,7 +199,7 @@ func localOpenCodeSQLiteSourcesWithStat(ctx context.Context, roots []string, pre
 			return nil, failed
 		}
 		if root.info == nil {
-			if _, err := os.Lstat(root.alias); !errors.Is(err, os.ErrNotExist) || !genuinelyAbsent(root.alias) {
+			if _, err := os.Lstat(root.alias); !errors.Is(err, os.ErrNotExist) || !aiDiscoveryPathAbsent(root.alias) {
 				return nil, failed
 			}
 			continue

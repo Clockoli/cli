@@ -103,6 +103,7 @@ func TestAISyncMixedGenericSourcesPartialRetry(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("WAKATIME_HOME", home)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	paths, err := kiloCodePaths(t.Context())
 	require.NoError(t, err)
 	root := paths.roots[0]

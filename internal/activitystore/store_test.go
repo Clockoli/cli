@@ -348,19 +348,7 @@ func TestRestartIDsPrivacyAndPermissions(t *testing.T) {
 	if len(counts(t, s2)) != 6 {
 		t.Fatal("counts")
 	}
-	for _, p := range []string{o.ConfigDir, filepath.Join(o.ConfigDir, "identity.key"), o.DBPath} {
-		info, e := os.Stat(p)
-		if e != nil {
-			t.Fatal(e)
-		}
-		want := os.FileMode(0600)
-		if p == o.ConfigDir {
-			want = 0700
-		}
-		if info.Mode().Perm() != want {
-			t.Fatalf("%s permission %v", p, info.Mode())
-		}
-	}
+	assertStoragePrivate(t, o)
 	b, e := os.ReadFile(o.DBPath)
 	if e != nil {
 		t.Fatal(e)
@@ -674,50 +662,6 @@ func TestCrossSourceCollisionRollsBack(t *testing.T) {
 	}
 	if got := counts(t, s); got[0] != 1 || got[1] != 1 {
 		t.Fatalf("collision changed rows: %v", got)
-	}
-}
-
-func TestExistingDBParentPermissionsUnchanged(t *testing.T) {
-	dir := t.TempDir()
-	parent := filepath.Join(dir, "shared")
-	if err := os.Mkdir(parent, 0755); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(context.Background(), Options{ConfigDir: filepath.Join(dir, "private"), DBPath: filepath.Join(parent, "activity.sqlite")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	info, err := os.Stat(parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0755 {
-		t.Fatalf("changed caller's directory permissions: %v", info.Mode().Perm())
-	}
-}
-
-func TestExistingConfigDirectoryPermissionsAreNotChanged(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "shared")
-	if err := os.Mkdir(parent, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(parent, 0755); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(context.Background(), Options{ConfigDir: parent, DBPath: filepath.Join(parent, "activity.sqlite")})
-	if s != nil {
-		s.Close()
-	}
-	if err == nil {
-		t.Fatal("accepted a non-private identity directory")
-	}
-	info, statErr := os.Stat(parent)
-	if statErr != nil || info.Mode().Perm() != 0755 {
-		t.Fatalf("changed caller-owned directory permissions: %v", statErr)
-	}
-	if _, statErr = os.Stat(filepath.Join(parent, "activity.sqlite")); !os.IsNotExist(statErr) {
-		t.Fatal("created database despite an unsafe identity directory")
 	}
 }
 
@@ -1441,16 +1385,7 @@ func TestSummaryUnavailableAndUnsafePermissions(t *testing.T) {
 	if err != nil || !unavailable.Unavailable || unavailable.Complete || len(unavailable.Outcomes) != 1 || unavailable.Outcomes[0].Status != "unavailable" {
 		t.Fatalf("missing outcome: %+v %v", unavailable, err)
 	}
-	if err := os.Chmod(o.DBPath, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := OpenExisting(ctx, o); err == nil {
-		t.Fatal("unsafe database permissions accepted")
-	}
-	info, err := os.Stat(o.DBPath)
-	if err != nil || info.Mode().Perm() != 0644 {
-		t.Fatalf("read changed permissions: %v %v", info, err)
-	}
+	assertUnsafeDatabaseRejected(t, ctx, o)
 }
 
 func TestSummaryGroupsOutcomesByHarnessTypeAndStatus(t *testing.T) {
