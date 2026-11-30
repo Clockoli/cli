@@ -49,9 +49,6 @@ func hermesCLISource(t *testing.T, root, name string) (*sql.DB, string) {
 func hermesCLIStore(t *testing.T, root string) string {
 	t.Helper()
 	private := filepath.Join(root, "private")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
 	return filepath.Join(private, "activity.sqlite")
 }
 

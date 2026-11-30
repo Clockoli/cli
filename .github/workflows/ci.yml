@@ -35,11 +35,11 @@ jobs:
       - name: Check formatting of Clockoli code
         shell: bash
         run: |
-          test -z "$(gofmt -l main.go internal/clockoli internal/activitystore internal/activitycollect pkg/ai/clockoli_*.go pkg/ai/hermes.go pkg/ini/ini.go third_party/modernc-sqlite/fcntl.go third_party/modernc-sqlite/opened_identity_*.go)"
+          test -z "$(gofmt -l main.go internal/clockoli internal/activitystore internal/activitycollect internal/processlock pkg/ai/clockoli_*.go pkg/ai/hermes.go pkg/ini/ini.go third_party/modernc-sqlite/fcntl.go third_party/modernc-sqlite/opened_identity_*.go)"
       - name: Verify opened SQLite file identity and cross-process WAL
         run: go test modernc.org/sqlite -run '^Test(OpeningWindowABA|SameBytesDifferentInode|OSIdentityEquivalence|RejectMemoryDatabase|CrossProcessWAL|RejectNonLockingDefaultVFS)$' -count=1 -timeout 120s
       - name: Test Clockoli and reused parsers
-        run: go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
+        run: go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
       - name: Build Clockoli
         run: go build -trimpath -o ${{ matrix.binary }} .
       - name: Smoke test CLI
@@ -47,24 +47,26 @@ jobs:
         run: |
           ./${{ matrix.binary }} version
           ./${{ matrix.binary }} --help
-      - name: Verify notice inventory and packaging contract
-        shell: bash
-        run: python3 -m unittest scripts.test_third_party_notices -v
-      - name: Generate third-party notices for this build target
+      - name: Verify native target notices and compiled dependency graph
         shell: bash
         run: |
-          python3 scripts/third_party_notices.py --output THIRD_PARTY_NOTICES.txt
+          python3 scripts/third_party_notices.py --binary ${{ matrix.binary }} --output THIRD_PARTY_NOTICES.txt --graph-output COMPILED_DEPENDENCIES.json
           test -s THIRD_PARTY_NOTICES.txt
-          test -s licenses/GPL-3.0.txt
-      - name: Package modified SQLite source and source instructions
+          test -s COMPILED_DEPENDENCIES.json
+          test -s LICENSE
+          test -s UPSTREAM.txt
+          test -s SOURCE_AVAILABILITY.txt
+      - name: Package exact committed modified SQLite source
         shell: bash
         run: |
           git archive --format=tar.gz --output=SQLITE_FORK_SOURCE.tar.gz HEAD third_party/modernc-sqlite
           test -s SQLITE_FORK_SOURCE.tar.gz
-          test -s SOURCE_AVAILABILITY.txt
           tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/LICENSE'
           tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/LICENSE-3RD-PARTY.md'
           tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/NOTICE-CLOCKOLI'
+      - name: Test notice and artifact contract
+        shell: bash
+        run: python3 -m unittest scripts.test_third_party_notices -v
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: clockoli-${{ matrix.os }}
@@ -73,7 +75,7 @@ jobs:
             LICENSE
             UPSTREAM.txt
             THIRD_PARTY_NOTICES.txt
-            licenses/GPL-3.0.txt
+            COMPILED_DEPENDENCIES.json
             SOURCE_AVAILABILITY.txt
             SQLITE_FORK_SOURCE.tar.gz
           if-no-files-found: error

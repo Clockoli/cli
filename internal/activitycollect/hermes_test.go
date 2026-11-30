@@ -16,7 +16,7 @@ import (
 
 func hermesFixture(t *testing.T) (*activitystore.Store, *sql.DB, ai.LocalActivitySource, string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "private")
 	storage := filepath.Join(dir, "activity.db")
 	s, e := activitystore.Open(context.Background(), activitystore.Options{ConfigDir: filepath.Join(dir, "config"), DBPath: storage})
 	if e != nil {

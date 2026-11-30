@@ -45,3 +45,7 @@ The [attribution contract](docs/clockoli-first-attribution.md) uses validated Cl
 - Keep agent observations separate from human billing records.
 
 The browser extension lives at https://github.com/Clockoli/clockoli.
+
+## CLI distribution notices
+
+The native Linux/macOS/Windows CI artifacts package the root BSD `LICENSE`, `UPSTREAM.txt`, target-specific third-party notices and a binary-matched compiled dependency manifest. See [third-party notices and verification](docs/third-party-licenses.md) for local generation, the supported artifact scope and the legal-review boundary.

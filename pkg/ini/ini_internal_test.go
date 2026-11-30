@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/juju/mutex"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,21 +25,6 @@ func TestInternalHelpers(t *testing.T) {
 	assert.False(t, fileExists(missing))
 	require.NoError(t, os.WriteFile(missing, []byte("x"), 0600))
 	assert.True(t, fileExists(missing))
-
-	clock := &mutexClock{}
-	assert.False(t, clock.Now().IsZero())
-
-	select {
-	case <-clock.After(time.Millisecond):
-	case <-time.After(time.Second):
-		t.Fatal("mutex clock did not fire")
-	}
-
-	select {
-	case <-clock.After(time.Hour):
-		t.Fatal("mutex clock ignored the requested duration")
-	case <-time.After(10 * time.Millisecond):
-	}
 }
 
 func TestSalvageConfigBranches(t *testing.T) {
@@ -64,8 +48,7 @@ func TestWriteDoesNotProceedWithoutLock(t *testing.T) {
 		return path, nil
 	})
 	require.NoError(t, err)
-	lock, err := mutex.Acquire(mutex.Spec{Name: "wakatime-cli-config-mutex", Delay: time.Millisecond,
-		Timeout: time.Second, Clock: &mutexClock{}})
+	lock, err := acquireConfigLock(t.Context(), path)
 	require.NoError(t, err)
 
 	defer lock.Release()
@@ -77,4 +60,36 @@ func TestWriteDoesNotProceedWithoutLock(t *testing.T) {
 	actual, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, original, actual)
+}
+
+func TestReadInConfigContextCancelsWhileLockHeld(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.cfg")
+	require.NoError(t, os.WriteFile(path, []byte("[internal]\nstate = present\n"), 0o600))
+	lock, err := acquireConfigLock(t.Context(), path)
+	require.NoError(t, err)
+	defer lock.Release()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	v := viper.New()
+	err = ReadInConfigContext(ctx, v, path)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, v.GetString("internal.state"))
+}
+
+func TestConfigLockSamePathDifferentHomes(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "config.cfg")
+	t.Setenv("HOME", filepath.Join(root, "home-a"))
+	t.Setenv("USERPROFILE", filepath.Join(root, "home-a"))
+	first, err := acquireConfigLock(t.Context(), path)
+	require.NoError(t, err)
+	defer first.Release()
+	t.Setenv("HOME", filepath.Join(root, "home-b"))
+	t.Setenv("USERPROFILE", filepath.Join(root, "home-b"))
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	second, err := acquireConfigLock(ctx, path)
+	assert.Nil(t, second)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

@@ -17,7 +17,7 @@ import (
 
 func fixture(t *testing.T) (*activitystore.Store, string, ai.LocalActivitySource) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "private")
 	db := filepath.Join(dir, "activity.sqlite")
 	s, e := activitystore.Open(context.Background(), activitystore.Options{ConfigDir: filepath.Join(dir, "config"), DBPath: db})
 	if e != nil {

@@ -442,7 +442,7 @@ func TestMigrationAndMissingKey(t *testing.T) {
 	if _, e := Open(context.Background(), o); e == nil {
 		t.Fatal("existing DB opened without key")
 	}
-	o.DBPath = filepath.Join(t.TempDir(), "new.sqlite")
+	o.DBPath = filepath.Join(t.TempDir(), "data", "new.sqlite")
 	s, e := Open(context.Background(), o)
 	if e != nil {
 		t.Fatal(e)

@@ -17,7 +17,7 @@ import (
 
 func openCodeFixture(t *testing.T) (*activitystore.Store, *sql.DB, ai.LocalActivitySource) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "private")
 	s, err := activitystore.Open(context.Background(), activitystore.Options{ConfigDir: filepath.Join(dir, "config"), DBPath: filepath.Join(dir, "activity.db")})
 	if err != nil {
 		t.Fatal(err)

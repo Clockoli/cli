@@ -43,9 +43,6 @@ func TestCollectAllReconcilesEmptyHarnessAlongsidePresentSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	private := filepath.Join(root, "private")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
 	activityDB := filepath.Join(private, "activity.sqlite")
 	run := func() collectionReport {
 		t.Helper()

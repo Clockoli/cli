@@ -80,9 +80,6 @@ func TestOpenCodeCollectCLIReconcilesWALFailureMissingAndReappearance(t *testing
 		t.Fatal(err)
 	}
 	private := filepath.Join(root, "private")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
 	db := filepath.Join(private, "activity.sqlite")
 	run := func() collectionReport {
 		t.Helper()
@@ -189,13 +186,17 @@ func TestCollectCustomDBRejectsSharedParentWithoutChmod(t *testing.T) {
 	if err := os.Chmod(parent, 0755); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db := filepath.Join(parent, "activity.sqlite")
 	var out, errOut bytes.Buffer
 	if code := Run([]string{"collect", "--harness", "codex", "--db", db}, &out, &errOut); code != 1 {
 		t.Fatalf("unsafe custom database directory accepted: exit=%d", code)
 	}
 	info, err := os.Stat(parent)
-	if err != nil || info.Mode().Perm() != 0755 {
+	if err != nil || !os.SameFile(before, info) || info.Mode().Perm() != before.Mode().Perm() {
 		t.Fatalf("changed caller-owned directory permissions: %v", err)
 	}
 	if _, err := os.Stat(db); !os.IsNotExist(err) {
@@ -222,9 +223,6 @@ func TestCollectLargeResetStagesAcrossCLIReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	private := filepath.Join(root, "private")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
 	db := filepath.Join(private, "activity.sqlite")
 	run := func() collectionReport {
 		t.Helper()
@@ -317,9 +315,6 @@ func TestCollectSelectedHarnessStateDoesNotInheritUnrelatedPartialSummary(t *tes
 		t.Fatal(err)
 	}
 	private := filepath.Join(root, "private")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
 	db := filepath.Join(private, "activity.sqlite")
 	store, err := activitystore.Open(context.Background(), activitystore.Options{ConfigDir: private, DBPath: db})
 	if err != nil {
@@ -362,9 +357,6 @@ func TestCollectCodexPersistsAcrossRunsWithoutDuplicateOrLostLateTurn(t *testing
 		t.Fatal(err)
 	}
 	private := filepath.Join(root, "private")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
 	dbPath := filepath.Join(private, "activity.sqlite")
 	collect := func(wantEvents int64) {
 		t.Helper()
