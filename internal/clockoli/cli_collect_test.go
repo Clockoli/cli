@@ -123,6 +123,9 @@ func TestOpenCodeCollectCLIReconcilesWALFailureMissingAndReappearance(t *testing
 	if recovered := run(); recovered.State != "complete" || recovered.Summary.Observations != 2 {
 		t.Fatalf("recovery: %+v", recovered)
 	}
+	if err := native.Close(); err != nil {
+		t.Fatal(err)
+	}
 	// A root that becomes a non-directory is a failure, not empty discovery.
 	moved := filepath.Join(root, "sources-hidden")
 	if err := os.Rename(sourceDir, moved); err != nil {
@@ -138,9 +141,6 @@ func TestOpenCodeCollectCLIReconcilesWALFailureMissingAndReappearance(t *testing
 		t.Fatal(err)
 	}
 	if err := os.Rename(moved, sourceDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := native.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(sourcePath); err != nil {

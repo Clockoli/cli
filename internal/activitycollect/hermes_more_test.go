@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -14,6 +15,12 @@ import (
 )
 
 func TestHermesSourceReplacementAndLateFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// SQLite's Windows handles deny deletion/replacement while a snapshot
+		// is pinned. Post-close replacement and late read failures have separate
+		// native tests; this in-flight rename is only possible on Unix.
+		t.Skip("Windows cannot replace an open SQLite source")
+	}
 	s, db, src, _ := hermesFixture(t)
 	db.Exec(`INSERT INTO sessions(id) VALUES('private-session')`)
 	for i := 1; i <= 257; i++ {

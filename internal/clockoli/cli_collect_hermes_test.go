@@ -132,6 +132,9 @@ func TestHermesCollectCLIFailClosedMissingAndReappearance(t *testing.T) {
 	if fixed := hermesCLIRun(t, db); fixed.State != "complete" || fixed.Summary.Observations != 1 {
 		t.Fatalf("repaired source report: %+v", fixed)
 	}
+	if err := native.Close(); err != nil {
+		t.Fatal(err)
+	}
 	moved := filepath.Join(root, "hidden-hermes")
 	if err := os.Rename(hermes, moved); err != nil {
 		t.Fatal(err)
@@ -147,9 +150,6 @@ func TestHermesCollectCLIFailClosedMissingAndReappearance(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Rename(moved, hermes); err != nil {
-		t.Fatal(err)
-	}
-	if err := native.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(source); err != nil {
