@@ -1,0 +1,54 @@
+package ai
+
+import "time"
+
+// LocalActivitySource is a transient read target. Path is deliberately omitted
+// from JSON: the caller must resolve a local source again, not persist a path
+// alongside activity observations.
+type LocalActivitySource struct {
+	Harness string `json:"harness"`
+	Type    string `json:"type"`
+	Path    string `json:"-"`
+}
+
+// LocalActivityUsage preserves provider counters independently. Nil means
+// unknown, not zero. Input/cache and output/reasoning are not universally
+// additive across providers or versions; exact totals require coverage proof.
+type LocalActivityUsage struct {
+	Semantics   string `json:"semantics"` // cumulative or delta
+	Input       *int64 `json:"input,omitempty"`
+	CachedInput *int64 `json:"cached_input,omitempty"`
+	CacheWrite  *int64 `json:"cache_write,omitempty"` // OpenCode native cache.write; not necessarily additive to Input
+	Output      *int64 `json:"output,omitempty"`
+	Reasoning   *int64 `json:"reasoning,omitempty"`
+}
+
+// LocalActivityRecord is one source-line observation, keyed by source and
+// byte Offset. NativeKey/TurnID are provider turn IDs where present; neither
+// identifies a line. OwnerID is transient coordination metadata, not stored.
+// Duplicate lifecycle boundaries are retained as evidence; a coordinator must
+// detect conflicts across records. Fork/owner usage dedup across files is NOT
+// solved by this adapter: do not sum parent and fork counters blindly.
+type LocalActivityRecord struct {
+	Offset    int64               `json:"offset"`
+	SessionID string              `json:"-"`
+	TurnID    string              `json:"-"`
+	NativeKey string              `json:"-"`
+	Kind      string              `json:"kind"`
+	Role      string              `json:"role,omitempty"`
+	Status    string              `json:"status,omitempty"`
+	Timestamp time.Time           `json:"timestamp"`
+	Usage     *LocalActivityUsage `json:"usage,omitempty"`
+	OwnerID   string              `json:"-"`
+}
+
+// LocalActivityRead contains accepted metadata records and the cursor to
+// commit atomically with them. On Reset, replace prior source observations;
+// on Partial, only the prefix ending at Cursor.Offset is accepted. If source
+// stability fails, Cursor and Records are discarded rather than persisted.
+type LocalActivityRead struct {
+	Records []LocalActivityRecord `json:"records"`
+	Cursor  ClockoliJSONLCursor   `json:"-"`
+	Reset   bool                  `json:"reset"`
+	Partial bool                  `json:"partial"`
+}

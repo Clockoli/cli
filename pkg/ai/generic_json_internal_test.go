@@ -1,16 +1,20 @@
 package ai
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Clockoli/cli/pkg/heartbeat"
+	"github.com/Clockoli/cli/pkg/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/Clockoli/cli/pkg/heartbeat"
 )
 
 func TestGenericAIKeyMatches(t *testing.T) {
@@ -105,7 +109,9 @@ func TestGenericAITranscriptPathsPreferMessagesWithUsage(t *testing.T) {
 }
 
 func TestGenericAITranscriptHasTokensMissingFile(t *testing.T) {
-	assert.False(t, genericAITranscriptHasTokens(filepath.Join(t.TempDir(), "missing.json")))
+	found, err := genericAITranscriptHasTokens(filepath.Join(t.TempDir(), "missing.json"))
+	require.Error(t, err)
+	assert.False(t, found)
 }
 
 func TestGenericAITranscriptPathsFiltersAndDeduplicates(t *testing.T) {
@@ -149,6 +155,18 @@ func TestGenericAITranscriptPathsFiltersAndDeduplicates(t *testing.T) {
 	assert.Equal(t, []string{filepath.Join(nested, "session.JSONL")}, got)
 }
 
+func TestGenericAIJSONLinesDoesNotLogMalformedTranscriptContent(t *testing.T) {
+	secret := "synthetic-private-prompt"
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(`{"prompt":"`+secret+`",invalid}`+"\n"), 0o600))
+	var output bytes.Buffer
+	ctx := log.ToContext(t.Context(), log.New(&output, log.WithVerbose(true)))
+	_, err := genericAIJSONLines(ctx, "Droid", path)
+	require.NoError(t, err)
+	assert.NotContains(t, output.String(), secret, "malformed source content entered verbose logs")
+	assert.NotContains(t, output.String(), path, "local source path entered verbose logs")
+}
+
 func TestGenericAIJSONLinesCanceled(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
@@ -174,6 +192,97 @@ func TestParseGenericAITranscriptMissingFile(t *testing.T) {
 			assert.Nil(t, got)
 		})
 	}
+}
+
+func TestGenericAIProviderMixedSourcesRetainBeatsAndRetryFailedFile(t *testing.T) {
+	t.Setenv("WAKATIME_HOME", t.TempDir())
+	root := t.TempDir()
+	failed := filepath.Join(root, "a.jsonl")
+	succeeded := filepath.Join(root, "b.jsonl")
+	data := `{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}` + "\n"
+	require.NoError(t, os.WriteFile(failed, []byte(strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
+	require.NoError(t, os.WriteFile(succeeded, []byte(data), 0o600))
+	dbPath := filepath.Join(root, "events.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"db","input_tokens":13}`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	corruptDB := filepath.Join(root, "corrupt.db")
+	require.NoError(t, os.WriteFile(corruptDB, []byte("not a sqlite database"), 0o600))
+
+	checkpoint := &parserCheckpoint{Sessions: make(map[string]*sessionCheckpoint)}
+	provider := genericAIProvider{
+		parser: QuickDesk{}, config: ParserConfig{checkpoint: checkpoint},
+		roots: []string{root}, extensions: map[string]bool{".jsonl": true}, sqliteRoots: []string{corruptDB, dbPath},
+	}
+	got, err := parseGenericAIProvider(t.Context(), provider)
+	require.ErrorContains(t, err, "transcript read incomplete")
+	assert.ErrorContains(t, err, "sqlite store read incomplete")
+	require.Len(t, got, 2)
+	assert.ElementsMatch(t, []int64{11, 13}, []int64{got[0].AIInputTokens, got[1].AIInputTokens})
+	assert.NotContains(t, err.Error(), root)
+	_, markedFailed := checkpoint.Sources[failed]
+	assert.False(t, markedFailed)
+	_, markedSucceeded := checkpoint.Sources[succeeded]
+	assert.True(t, markedSucceeded)
+
+	require.NoError(t, os.WriteFile(failed, []byte(strings.Replace(data, `"input_tokens":11`, `"input_tokens":17`, 1)), 0o600))
+	provider.sqliteRoots = []string{dbPath}
+	got, err = parseGenericAIProvider(t.Context(), provider)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(17), got[0].AIInputTokens)
+}
+
+func TestGenericAIProviderCancellationRetainsCompletedFile(t *testing.T) {
+	t.Setenv("WAKATIME_HOME", t.TempDir())
+	root := t.TempDir()
+	file := filepath.Join(root, "session.jsonl")
+	require.NoError(t, os.WriteFile(file, []byte(`{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}`+"\n"), 0o600))
+	dbPath := filepath.Join(root, "events.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO events VALUES ('{}')`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	provider := genericAIProvider{
+		parser: QuickDesk{}, roots: []string{file}, extensions: map[string]bool{".jsonl": true},
+		sqliteRoots: []string{dbPath}, sqliteEvents: func(string, map[string]any) []genericAIEvent { cancel(); return nil },
+	}
+	got, err := parseGenericAIProvider(ctx, provider)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(11), got[0].AIInputTokens)
+}
+
+func TestGenericAIPrivatePathsAbsentFromErrors(t *testing.T) {
+	root := t.TempDir()
+	blocking := filepath.Join(root, "private-component")
+	require.NoError(t, os.WriteFile(blocking, nil, 0o600))
+	private := filepath.Join(blocking, "session.jsonl")
+	provider := genericAIProvider{parser: QuickDesk{}, roots: []string{private}, extensions: map[string]bool{".jsonl": true}}
+	_, err := provider.transcriptPaths()
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), root)
+
+	for _, ext := range []string{".json", ".jsonl"} {
+		_, err := parseGenericAITranscript(t.Context(), provider, private+ext)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), root)
+	}
+	_, err = genericAISQLitePaths(QuickDesk{}, ParserConfig{}, []string{filepath.Join(blocking, "state.db")})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), root)
+	_, err = parseGenericAISQLiteDB(t.Context(), provider, filepath.Join(blocking, "state.db"))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), root)
 }
 
 func TestGenericAIJSONLinesContinueAfterMalformedRecordAndDiffCumulativeCounters(t *testing.T) {
@@ -480,4 +589,97 @@ func TestGenericAIJSONLinesReadsTailOfLargeTranscript(t *testing.T) {
 	got, err := genericAIJSONLines(t.Context(), "Droid", path)
 	require.NoError(t, err)
 	assert.Equal(t, []any{map[string]any{"session_id": "recent", "input_tokens": float64(7)}}, got)
+}
+
+func TestGenericAIDiscoveryFailureRetainsIndependentSources(t *testing.T) {
+	t.Setenv("WAKATIME_HOME", t.TempDir())
+	root := t.TempDir()
+	file := filepath.Join(root, "session.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}`), 0o600))
+	blocked := filepath.Join(root, "blocked")
+	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+	dbPath := filepath.Join(root, "events.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"db","input_tokens":13}`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	corruptDB := filepath.Join(root, "corrupt.db")
+	require.NoError(t, os.WriteFile(corruptDB, []byte("invalid database"), 0o600))
+
+	provider := genericAIProvider{
+		parser: QuickDesk{}, roots: []string{filepath.Join(blocked, "private.json"), file},
+		extensions: map[string]bool{".json": true}, sqliteRoots: []string{dbPath, corruptDB},
+	}
+	got, err := parseGenericAIProvider(t.Context(), provider)
+	require.ErrorContains(t, err, "failed to stat")
+	assert.ErrorContains(t, err, "sqlite store read incomplete")
+	assert.NotContains(t, err.Error(), root)
+	require.Len(t, got, 2)
+	assert.ElementsMatch(t, []int64{11, 13}, []int64{got[0].AIInputTokens, got[1].AIInputTokens})
+}
+
+func TestGenericAIEntryInfoFailureReportsPartialDiscovery(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.json", "b.json", "c.json"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(`{"input_tokens":1}`), 0o600))
+	}
+	provider := genericAIProvider{
+		parser: QuickDesk{}, roots: []string{root}, extensions: map[string]bool{".json": true},
+		entryInfo: func(entry os.DirEntry) (os.FileInfo, error) {
+			if entry.Name() == "b.json" {
+				return nil, errors.New("private-marker")
+			}
+			return entry.Info()
+		},
+	}
+	paths, err := provider.transcriptPaths()
+	require.ErrorContains(t, err, "failed to inspect")
+	assert.NotContains(t, err.Error(), "private-marker")
+	assert.ElementsMatch(t, []string{filepath.Join(root, "a.json"), filepath.Join(root, "c.json")}, paths)
+	got, err := parseGenericAIProvider(t.Context(), provider)
+	require.ErrorContains(t, err, "failed to inspect")
+	require.Len(t, got, 2)
+}
+
+func TestGenericAIJSONFallbackScannerFailureRetainsUncheckpointedPrefix(t *testing.T) {
+	t.Setenv("WAKATIME_HOME", t.TempDir())
+	root := t.TempDir()
+	path := filepath.Join(root, "session.json")
+	valid := `{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}` + "\n"
+	require.NoError(t, os.WriteFile(path, []byte(valid+strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
+	checkpoint := &parserCheckpoint{Sessions: make(map[string]*sessionCheckpoint)}
+	provider := genericAIProvider{
+		parser: QuickDesk{}, roots: []string{path}, extensions: map[string]bool{".json": true},
+		config: ParserConfig{checkpoint: checkpoint},
+	}
+	got, err := parseGenericAIProvider(t.Context(), provider)
+	require.ErrorContains(t, err, "transcript read incomplete")
+	assert.NotContains(t, err.Error(), root)
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(11), got[0].AIInputTokens)
+	_, cached := checkpoint.Sources[path]
+	assert.False(t, cached)
+	require.NoError(t, os.WriteFile(path, []byte(valid), 0o600))
+	got, err = parseGenericAIProvider(t.Context(), provider)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+}
+
+func TestGenericAIPreferenceScannerFailureIsReported(t *testing.T) {
+	root := t.TempDir()
+	original := filepath.Join(root, "session.json")
+	messages := filepath.Join(root, "session.messages.json")
+	require.NoError(t, os.WriteFile(original, []byte(`{"input_tokens":9}`), 0o600))
+	require.NoError(t, os.WriteFile(messages, []byte(`{"messages":[{"input_tokens":11}]}`+"\n"+strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
+	provider := genericAIProvider{
+		parser: ClineCLI{}, roots: []string{root}, extensions: map[string]bool{".json": true},
+		preferMessagesFile: true,
+	}
+	paths, err := provider.transcriptPaths()
+	require.ErrorContains(t, err, "failed to inspect")
+	assert.NotContains(t, err.Error(), root)
+	assert.Equal(t, []string{messages}, paths)
 }

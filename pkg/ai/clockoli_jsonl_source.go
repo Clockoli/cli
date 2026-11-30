@@ -1,0 +1,253 @@
+package ai
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"hash"
+	"io"
+	"os"
+)
+
+var (
+	// ErrClockoliJSONLCallback indicates a rejected complete line. Its cause is
+	// intentionally not included: parser errors can contain transcript content.
+	ErrClockoliJSONLCallback    = errors.New("JSONL record callback failed")
+	ErrClockoliJSONLLineTooLong = errors.New("JSONL record exceeds size limit")
+	ErrClockoliJSONLBudget      = errors.New("JSONL read budget reached")
+)
+
+type clockoliJSONLBudget struct {
+	Records int
+	Bytes   int64
+}
+
+func defaultClockoliJSONLBudget() clockoliJSONLBudget {
+	return clockoliJSONLBudget{Records: 10000, Bytes: 32 * 1024 * 1024}
+}
+
+// ClockoliJSONLCursor contains only source metadata, never transcript content
+// or a path. Offset is the byte position after the last accepted newline.
+// Persist it atomically with observations produced by the corresponding read.
+// A zero cursor starts from the beginning of the file.
+type ClockoliJSONLCursor struct {
+	Offset       int64  `json:"offset"`
+	PrefixSHA256 string `json:"prefix_sha256"`
+	SourceSize   int64  `json:"source_size"`
+	SourceID     string `json:"source_id"`
+}
+
+// ClockoliJSONLReadResult describes a read attempt. Reset means the prior
+// cursor was invalidated; callers must replace, not merge, old observations.
+// Partial means uncommitted trailing bytes or a blocking error remain. On an
+// error, Cursor marks the last accepted line only if the source remained stable.
+type ClockoliJSONLReadResult struct {
+	Cursor  ClockoliJSONLCursor
+	Reset   bool
+	Partial bool
+}
+
+// ReadClockoliJSONLSource reads complete newline-terminated records from a
+// read-only source. onLine receives the exact byte start offset, whether the
+// previous cursor was reset, and ephemeral raw bytes (including newline),
+// only for new complete lines; it must not retain, log, or persist them. The
+// caller owns parsing and must commit the returned cursor and observations
+// together. Each call accepts at most 10,000 complete lines and decodes at
+// most 32 MiB of new source bytes; a budget stop is explicitly partial and
+// retryable. A callback failure or oversized line blocks all later records;
+// the returned cursor never skips over the gap. Errors never include the path,
+// record bytes, or a callback error message.
+func ReadClockoliJSONLSource(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error) (result ClockoliJSONLReadResult, returnErr error) {
+	return readClockoliJSONLSourceWithBudget(ctx, path, previous, onLine, defaultClockoliJSONLBudget())
+}
+
+func readClockoliJSONLSourceWithBudget(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget) (result ClockoliJSONLReadResult, returnErr error) {
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if onLine == nil || budget.Records <= 0 || budget.Bytes <= 0 || previous.Offset < 0 || previous.SourceSize < 0 || previous.Offset > previous.SourceSize ||
+		(previous.Offset > 0 && previous.PrefixSHA256 == "") {
+		return result, errors.New("invalid JSONL source arguments")
+	}
+	fh, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return result, os.ErrNotExist
+		}
+		return result, errors.New("open JSONL source failed")
+	}
+	defer fh.Close() //nolint:errcheck,gosec
+	info, err := fh.Stat()
+	if err != nil {
+		return result, errors.New("stat JSONL source failed")
+	}
+	if !info.Mode().IsRegular() {
+		return result, errors.New("JSONL source is not a regular file")
+	}
+	// Validate all exits, including callback failures and cancellation. A
+	// replacement can leave the open handle valid but detach it from the path.
+	var observedOffset int64
+	var observedHash hash.Hash
+	defer func() {
+		if err := ctx.Err(); err != nil {
+			// A cancelled caller must not wait for a full-file verification
+			// pass. Discard the unverified cursor and retry from the prior one.
+			result = ClockoliJSONLReadResult{Partial: true}
+			returnErr = err
+			return
+		}
+		end, statErr := fh.Stat()
+		atPath, pathErr := os.Stat(path)
+		changed := statErr != nil || pathErr != nil
+		if !changed {
+			changed = !os.SameFile(info, end) || !os.SameFile(end, atPath) ||
+				end.Size() != info.Size() || !end.ModTime().Equal(info.ModTime()) ||
+				atPath.Size() != info.Size() || !atPath.ModTime().Equal(info.ModTime())
+		}
+		if !changed && observedHash != nil && observedOffset > 0 {
+			current := sha256.New()
+			if _, seekErr := fh.Seek(0, io.SeekStart); seekErr != nil ||
+				clockoliJSONLHashPrefix(ctx, fh, current, observedOffset) != nil ||
+				hex.EncodeToString(current.Sum(nil)) != hex.EncodeToString(observedHash.Sum(nil)) {
+				changed = true
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			result = ClockoliJSONLReadResult{Partial: true}
+			returnErr = err
+		} else if changed {
+			result = ClockoliJSONLReadResult{Partial: true}
+			returnErr = errors.New("JSONL source changed during read")
+		}
+	}()
+	identity, err := clockoliJSONLFileID(fh, info)
+	if err != nil {
+		return result, errors.New("identify JSONL source failed")
+	}
+	if identity != "" {
+		// The durable cursor stores only a fixed-size fingerprint of the OS
+		// file identity, never a device number, inode, or volume serial.
+		digest := sha256.Sum256([]byte(identity))
+		identity = hex.EncodeToString(digest[:])
+	}
+	result.Cursor.SourceSize = info.Size()
+	result.Cursor.SourceID = identity
+	fingerprint := sha256.New()
+	// Re-hash the entire committed prefix, even for unchanged files. This
+	// detects same-size historical edits rather than trusting timestamps.
+	reset := previous.SourceSize > info.Size() || previous.Offset > info.Size() ||
+		(previous.SourceID != "" && identity != "" && previous.SourceID != identity)
+	if !reset && previous.Offset > 0 {
+		if err := clockoliJSONLHashPrefix(ctx, fh, fingerprint, previous.Offset); err != nil {
+			return result, err
+		}
+		reset = hex.EncodeToString(fingerprint.Sum(nil)) != previous.PrefixSHA256
+	}
+	if reset {
+		result.Reset = true
+		fingerprint = sha256.New()
+		if _, err := fh.Seek(0, io.SeekStart); err != nil {
+			return result, errors.New("seek JSONL source failed")
+		}
+	} else {
+		result.Cursor.Offset = previous.Offset
+	}
+	result.Cursor.PrefixSHA256 = hex.EncodeToString(fingerprint.Sum(nil))
+	observedHash = fingerprint
+	observedOffset = result.Cursor.Offset
+	if err := ctx.Err(); err != nil {
+		result.Partial = true
+		return result, err
+	}
+
+	// Limit the new portion only. Prefix verification is streaming and does
+	// not decode or retain records; a resume can hash more than this budget.
+	readStart := result.Cursor.Offset
+	reader := bufio.NewReaderSize(io.LimitReader(fh, budget.Bytes), 64*1024)
+	accepted := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			result.Partial = true
+			return result, err
+		}
+		if accepted == budget.Records && result.Cursor.Offset < info.Size() {
+			result.Partial = true
+			return result, ErrClockoliJSONLBudget
+		}
+		line, readErr := clockoliJSONLReadLine(ctx, reader)
+		if errors.Is(readErr, io.EOF) {
+			result.Partial = result.Cursor.Offset < info.Size()
+			if info.Size()-readStart > budget.Bytes {
+				return result, ErrClockoliJSONLBudget
+			}
+			break
+		}
+		if readErr != nil {
+			result.Partial = true
+			return result, readErr
+		}
+		if err := ctx.Err(); err != nil {
+			result.Partial = true
+			return result, err
+		}
+		start := result.Cursor.Offset
+		_, _ = fingerprint.Write(line)
+		observedOffset = start + int64(len(line))
+		if err := onLine(start, result.Reset, line); err != nil {
+			result.Partial = true
+			if errors.Is(err, ErrClockoliJSONLBudget) {
+				return result, ErrClockoliJSONLBudget
+			}
+			return result, ErrClockoliJSONLCallback
+		}
+		accepted++
+		result.Cursor.Offset = observedOffset
+		result.Cursor.PrefixSHA256 = hex.EncodeToString(fingerprint.Sum(nil))
+	}
+	return result, nil
+}
+
+func clockoliJSONLHashPrefix(ctx context.Context, fh *os.File, h hash.Hash, n int64) error {
+	buf := make([]byte, 64*1024)
+	for n > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		length := int64(len(buf))
+		if n < length {
+			length = n
+		}
+		count, err := io.ReadFull(fh, buf[:int(length)])
+		if err != nil {
+			return errors.New("read JSONL prefix failed")
+		}
+		_, _ = h.Write(buf[:count])
+		n -= int64(count)
+	}
+	return ctx.Err()
+}
+
+func clockoliJSONLReadLine(ctx context.Context, reader *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > maxTranscriptLineSize {
+			return nil, ErrClockoliJSONLLineTooLong
+		}
+		line = append(line, chunk...)
+		if err == nil {
+			return line, nil
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, io.EOF
+		} // incomplete tail
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, errors.New("read JSONL source failed")
+		}
+	}
+}

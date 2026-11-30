@@ -56,6 +56,18 @@ func TestCLIRejectsLegacyNetworkFlags(t *testing.T) {
 	}
 }
 
+func TestHelpListsPersistentCommands(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("help exit %d", code)
+	}
+	for _, command := range []string{"scan", "collect", "status", "stats", "diagnose", "version"} {
+		if !strings.Contains(out.String(), "clockoli "+command) {
+			t.Fatalf("help omitted %s", command)
+		}
+	}
+}
+
 func TestOversizedClaudeRecordProducesPartialReportWithoutLosingNeighbors(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", root)

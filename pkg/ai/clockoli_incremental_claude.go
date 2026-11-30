@@ -1,0 +1,406 @@
+package ai
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// LocalClaudeSources discovers the complete history, including older resumed
+// sessions. Paths are transient read targets and never part of persisted JSON.
+func LocalClaudeSources(ctx context.Context) ([]LocalActivitySource, error) {
+	dirs, err := claudeConfigDirs(ctx)
+	if err != nil {
+		return nil, errors.New("Claude source discovery failed")
+	}
+	return localClaudeSourcesFromDirs(ctx, dirs, func(entry os.DirEntry) (os.FileInfo, error) { return entry.Info() })
+}
+
+// Discovery uses metadata only. The injected Info operation permits a
+// deterministic failure test without depending on filesystem permissions.
+func localClaudeSourcesFromDirs(ctx context.Context, dirs []string, entryInfo func(os.DirEntry) (os.FileInfo, error)) ([]LocalActivitySource, error) {
+	failed := errors.New("Claude source discovery failed")
+	var sources []LocalActivitySource
+	seen := make(map[string]bool)
+	for _, dir := range dirs {
+		if ctx.Err() != nil {
+			return nil, failed
+		}
+		root, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			continue // an absent configured root is unavailable, not incomplete
+		}
+		if err != nil {
+			return nil, failed
+		}
+		if root.Mode()&os.ModeSymlink != 0 {
+			// A dangling configured alias must not hide a source set.
+			if _, err := filepath.EvalSymlinks(dir); err != nil {
+				return nil, failed
+			}
+			root, err = os.Stat(dir)
+			if err != nil {
+				return nil, failed
+			}
+		}
+		if !root.IsDir() {
+			return nil, failed
+		}
+		base := filepath.Join(dir, "projects")
+		info, err := os.Lstat(base)
+		if os.IsNotExist(err) {
+			continue // no projects root is a normal unavailable source
+		}
+		if err != nil {
+			return nil, failed
+		}
+		// WalkDir does not follow a symlinked root; resolve it first.
+		if info.Mode()&os.ModeSymlink != 0 {
+			base, err = filepath.EvalSymlinks(base)
+			if err != nil {
+				return nil, failed
+			}
+			info, err = os.Stat(base)
+			if err != nil {
+				return nil, failed
+			}
+		}
+		if !info.IsDir() {
+			return nil, failed
+		}
+		err = filepath.WalkDir(base, func(path string, entry os.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			// A nested symlinked directory would otherwise hide transcripts.
+			if entry.Type()&os.ModeSymlink != 0 {
+				info, err := os.Stat(path)
+				if err != nil {
+					return err
+				}
+				if info.IsDir() {
+					return failed
+				}
+			}
+			if filepath.Ext(entry.Name()) != ".jsonl" {
+				return nil
+			}
+			info, err := entryInfo(entry)
+			if err != nil {
+				return err
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				info, err = os.Stat(path)
+				if err != nil {
+					return err
+				}
+			}
+			if !info.Mode().IsRegular() {
+				return failed
+			}
+			absolute, err := filepath.Abs(path)
+			if err != nil {
+				return err
+			}
+			canonical, err := filepath.EvalSymlinks(absolute)
+			if err != nil {
+				return err
+			}
+			if !seen[canonical] {
+				seen[canonical] = true
+				// SourceID derives from Path; an alias visited first must not
+				// create a second durable identity for the same transcript.
+				sources = append(sources, LocalActivitySource{Harness: "claude", Type: "jsonl", Path: canonical})
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, failed // never return a partial source set or raw path
+		}
+	}
+	return sources, nil
+}
+
+// localClaudeLine deliberately has no content, tool-result, prompt, cwd, or
+// path fields. Only native event metadata enters the returned observations.
+type localClaudeLine struct {
+	Type      string               `json:"type"`
+	Timestamp time.Time            `json:"timestamp"`
+	SessionID string               `json:"sessionId"`
+	Usage     *localClaudeCounters `json:"usage"`
+	Message   *struct {
+		ID      string                  `json:"id"`
+		Role    string                  `json:"role"`
+		Content localClaudeContentTypes `json:"content"`
+		Usage   *localClaudeCounters    `json:"usage"`
+	} `json:"message"`
+}
+
+type localClaudeCounters struct {
+	Input         *int64 `json:"input_tokens"`
+	CacheCreation *int64 `json:"cache_creation_input_tokens"`
+	CacheRead     *int64 `json:"cache_read_input_tokens"`
+	Output        *int64 `json:"output_tokens"`
+	Total         *int64 `json:"total_tokens"`
+}
+
+// Keep only block types; the JSON decoder skips text and tool-result bodies.
+type localClaudeContentTypes []struct {
+	Type string `json:"type"`
+}
+
+func (types *localClaudeContentTypes) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || data[0] != '[' { // plain-text and null content have no block types
+		return nil
+	}
+	return json.Unmarshal(data, (*[]struct {
+		Type string `json:"type"`
+	})(types))
+}
+
+// ReadLocalClaudeSource projects only native session, role, timestamp and
+// scoped usage snapshots. Message usage replaces earlier snapshots by
+// (session, NativeKey); top-level usage is cumulative for the session, not a
+// message delta and must not be added to message snapshots. Claude supplies no
+// reliable turn boundary here.
+func ReadLocalClaudeSource(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor) (LocalActivityRead, error) {
+	return readLocalClaudeSourceWithReader(ctx, source, cursor, ReadClockoliJSONLSource)
+}
+
+// The injected reader makes source replacement between peek and read testable.
+func readLocalClaudeSourceWithReader(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error)) (LocalActivityRead, error) {
+	return readLocalClaudeSourceWithReaderAndBudget(ctx, source, cursor, reader, defaultClockoliJSONLBudget())
+}
+
+func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error), budget clockoliJSONLBudget) (LocalActivityRead, error) {
+	var out LocalActivityRead
+	if source.Harness != "claude" || source.Type != "jsonl" || source.Path == "" {
+		return out, errors.New("invalid Claude source")
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	// Reconstruct the last explicit session from the committed prefix. This
+	// extra sequential pass is O(cursor.Offset), like the JSONL reader's
+	// mandatory prefix hash; memory remains bounded by one transcript line.
+	// Never persist the raw session ID in the cursor.
+	fh, err := os.Open(source.Path)
+	if err != nil {
+		return out, errors.New("open Claude source failed")
+	}
+	defer fh.Close() //nolint:errcheck,gosec
+	prefixInfo, err := fh.Stat()
+	if err != nil {
+		return out, errors.New("stat Claude source failed")
+	}
+	var sessionID string
+	var prefixInvalid bool
+	if cursor.Offset > 0 && cursor.Offset <= prefixInfo.Size() {
+		fingerprint := sha256.New()
+		bounded := io.LimitReader(fh, cursor.Offset)
+		lines := bufio.NewReaderSize(bounded, 64*1024)
+		var offset int64
+		for offset < cursor.Offset {
+			if err := ctx.Err(); err != nil {
+				return LocalActivityRead{Partial: true}, err
+			}
+			line, lineErr := clockoliJSONLReadLine(ctx, lines)
+			if lineErr != nil {
+				if errors.Is(lineErr, context.Canceled) || errors.Is(lineErr, context.DeadlineExceeded) {
+					return LocalActivityRead{Partial: true}, lineErr
+				}
+				prefixInvalid = true
+				break
+			}
+			offset += int64(len(line))
+			_, _ = fingerprint.Write(line)
+			var event localClaudeLine
+			if json.Unmarshal(line, &event) != nil {
+				prefixInvalid = true
+			} else {
+				if event.SessionID != "" {
+					sessionID = event.SessionID
+				}
+				if sessionID != "" && !event.Timestamp.IsZero() {
+					if event.Usage != nil {
+						_, valid := localClaudeUsage(event.Usage.Input, event.Usage.CacheCreation, event.Usage.CacheRead, event.Usage.Output, event.Usage.Total)
+						prefixInvalid = prefixInvalid || !valid
+					}
+					// The normal callback discards a contradictory message role
+					// before inspecting its message-level usage. A prefix that it
+					// accepted must remain resumable under the same rule.
+					if event.Type == "assistant" && event.Message != nil && event.Message.Usage != nil &&
+						(event.Message.Role == "" || event.Message.Role == "assistant") {
+						_, valid := localClaudeUsage(event.Message.Usage.Input, event.Message.Usage.CacheCreation, event.Message.Usage.CacheRead, event.Message.Usage.Output, event.Message.Usage.Total)
+						prefixInvalid = prefixInvalid || !valid
+					}
+				}
+			}
+			clear(line)
+		}
+		// A rewritten prefix is handled by the normal reader's reset path.
+		// Only a matching, fully validated prefix may seed resumed evidence.
+		if offset != cursor.Offset || hex.EncodeToString(fingerprint.Sum(nil)) != cursor.PrefixSHA256 {
+			sessionID = ""
+			prefixInvalid = false
+		}
+		if prefixInvalid {
+			return LocalActivityRead{Partial: true}, ErrClockoliJSONLCallback
+		}
+	}
+	projectLine := func(start int64, reset bool, line []byte) error {
+		if reset && start == 0 {
+			sessionID = "" // stale prefix evidence cannot cross a reset
+		}
+		var event localClaudeLine
+		if json.Unmarshal(line, &event) != nil {
+			return errors.New("invalid Claude record")
+		}
+		if event.SessionID != "" {
+			sessionID = event.SessionID
+		}
+		if sessionID == "" || event.Timestamp.IsZero() {
+			return nil
+		}
+		var lineRecords []LocalActivityRecord
+		// A top-level usage object is a session cumulative snapshot, even on
+		// lines with a message. Emit it separately so it cannot masquerade as
+		// message tokens or create a fictitious turn.
+		if event.Usage != nil {
+			usage, valid := localClaudeUsage(event.Usage.Input, event.Usage.CacheCreation,
+				event.Usage.CacheRead, event.Usage.Output, event.Usage.Total)
+			if !valid {
+				return errors.New("invalid Claude usage")
+			}
+			lineRecords = append(lineRecords, LocalActivityRecord{
+				Offset: start, SessionID: sessionID, Timestamp: event.Timestamp,
+				Kind: "usage", Usage: usage,
+			})
+		}
+		var role string
+		var mixedUserTool bool
+		switch event.Type {
+		case "user":
+			role = "user"
+			if event.Message != nil {
+				var text, tool bool
+				for _, block := range event.Message.Content {
+					switch block.Type {
+					case "text":
+						text = true
+					case "tool_result":
+						tool = true
+					}
+				}
+				if tool {
+					if text {
+						mixedUserTool = true
+					} else {
+						role = "tool"
+					}
+				}
+			}
+		case "assistant":
+			role = "assistant"
+		case "tool", "tool_result":
+			role = "tool"
+		default:
+			if len(out.Records)+len(lineRecords) > budget.Records {
+				return ErrClockoliJSONLBudget
+			}
+			out.Records = append(out.Records, lineRecords...)
+			return nil
+		}
+		if event.Message != nil && event.Message.Role != "" && event.Message.Role != role &&
+			!(event.Type == "user" && role == "tool" && event.Message.Role == "user") {
+			if len(out.Records)+len(lineRecords) > budget.Records {
+				return ErrClockoliJSONLBudget
+			}
+			out.Records = append(out.Records, lineRecords...)
+			return nil // contradictory role is not reliable evidence
+		}
+		record := LocalActivityRecord{
+			Offset: start, SessionID: sessionID, Timestamp: event.Timestamp,
+			Kind: "message", Role: role,
+		}
+		if role == "assistant" && event.Message != nil {
+			if event.Message.ID != "" {
+				record.NativeKey = event.Message.ID
+			}
+			if event.Message.Usage != nil {
+				usage, valid := localClaudeUsage(event.Message.Usage.Input, event.Message.Usage.CacheCreation,
+					event.Message.Usage.CacheRead, event.Message.Usage.Output, event.Message.Usage.Total)
+				if !valid {
+					return errors.New("invalid Claude usage")
+				}
+				// Without an ID, duplicate streaming snapshots cannot be
+				// reconciled. Retain role evidence but not ambiguous usage.
+				if record.NativeKey != "" {
+					record.Usage = usage
+				}
+			}
+		}
+		lineRecords = append(lineRecords, record)
+		if mixedUserTool {
+			lineRecords = append(lineRecords, LocalActivityRecord{
+				Offset: start, SessionID: sessionID, Timestamp: event.Timestamp,
+				Kind: "message", Role: "tool",
+			})
+		}
+		if len(out.Records)+len(lineRecords) > budget.Records {
+			return ErrClockoliJSONLBudget
+		}
+		out.Records = append(out.Records, lineRecords...)
+		return nil
+	}
+	read, err := reader(ctx, source.Path, cursor, projectLine)
+	// The reader verifies the committed prefix hash and opened handle; also
+	// reject changes between our prefix scan and the reader's own snapshot.
+	atPath, pathErr := os.Stat(source.Path)
+	if pathErr != nil || !os.SameFile(prefixInfo, atPath) ||
+		atPath.Size() != prefixInfo.Size() || !atPath.ModTime().Equal(prefixInfo.ModTime()) {
+		return LocalActivityRead{Partial: true}, errors.New("Claude source changed during read")
+	}
+	out.Cursor, out.Reset, out.Partial = read.Cursor, read.Reset, read.Partial
+	if err != nil && read.Cursor == (ClockoliJSONLCursor{}) {
+		out.Records = nil // source changed during read: discard unstable evidence
+	}
+	return out, err
+}
+
+func localClaudeUsage(input, creation, cached, output, total *int64) (*LocalActivityUsage, bool) {
+	for _, n := range []*int64{input, creation, cached, output, total} {
+		if n != nil && *n < 0 {
+			return nil, false
+		}
+	}
+	usage := &LocalActivityUsage{Semantics: "cumulative", CachedInput: cached, Output: output}
+	if input != nil || creation != nil {
+		var n int64
+		if input != nil {
+			n = *input
+		}
+		if creation != nil {
+			if *creation > math.MaxInt64-n {
+				return nil, false
+			}
+			n += *creation
+		}
+		usage.Input = &n
+	}
+	return usage, true
+}

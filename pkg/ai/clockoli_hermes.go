@@ -22,59 +22,78 @@ type LocalHermesMessage struct {
 	Timestamp time.Time
 }
 
+// The timestamp cutoff already implies membership in the recent-session set.
+// Leave SQL unordered: the available (session_id, timestamp) index cannot
+// satisfy timestamp ordering and otherwise requires a temporary sort.
+func hermesMetadataQuery(since time.Time, hasMessageUID bool) (string, []any) {
+	uidColumn := "NULL"
+	if hasMessageUID {
+		uidColumn = "message_uid"
+	}
+	cutoff := float64(since.Unix()) + float64(since.Nanosecond())/1e9
+	return "SELECT id, session_id, role, timestamp, " + uidColumn + " FROM messages WHERE timestamp >= ? AND role IN ('user','assistant','tool')", []any{cutoff}
+}
+
 func readHermesMessages(ctx context.Context, path string, since time.Time) ([]LocalHermesMessage, error) {
 	db, err := openAISQLiteDB(ctx, path)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	cutoff := float64(since.Unix()) + float64(since.Nanosecond())/1e9
 	var hasMessageUID bool
 	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'message_uid')").Scan(&hasMessageUID)
 	if err != nil {
 		return nil, err
 	}
-	uidColumn := "NULL"
-	if hasMessageUID {
-		uidColumn = "message_uid"
-	}
-	query := "SELECT id, session_id, role, timestamp, " + uidColumn + " FROM messages WHERE timestamp >= ? AND role IN ('user','assistant','tool')"
-	args := []any{cutoff}
-	if !since.IsZero() {
-		query += " AND " + hermesRecentSessionPredicate
-		args = append(args, cutoff)
-	}
-	query += " ORDER BY timestamp, id"
+	query, args := hermesMetadataQuery(since, hasMessageUID)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]LocalHermesMessage, 0)
-	seenUID := make(map[string]bool)
+	type metadataRow struct {
+		message   LocalHermesMessage
+		id        int64
+		timestamp float64
+		uid       string
+	}
+	var pending []metadataRow
 	for rows.Next() {
-		var row LocalHermesMessage
-		var id int64
-		var timestamp float64
+		var item metadataRow
 		var uid sql.NullString
-		if err := rows.Scan(&id, &row.SessionID, &row.Role, &timestamp, &uid); err != nil {
-			return out, err
+		if err := rows.Scan(&item.id, &item.message.SessionID, &item.message.Role, &item.timestamp, &uid); err != nil {
+			return nil, err
 		}
-		if row.SessionID == "" || timestamp <= 0 || timestamp > 253402300799 || math.IsNaN(timestamp) || math.IsInf(timestamp, 0) {
+		if item.message.SessionID == "" || item.timestamp <= 0 || item.timestamp > 253402300799 || math.IsNaN(item.timestamp) || math.IsInf(item.timestamp, 0) {
 			continue
 		}
-		if uid.Valid && uid.String != "" {
-			if seenUID[uid.String] {
+		item.uid = uid.String
+		item.message.ID = strconv.FormatInt(item.id, 10)
+		seconds, fraction := math.Modf(item.timestamp)
+		item.message.Timestamp = time.Unix(int64(seconds), int64(fraction*1e9)).UTC()
+		pending = append(pending, item)
+	}
+	readErr := rows.Err()
+	// Compression copies must be deduplicated only after restoring the
+	// former SQL ordering: earliest timestamp, then numeric message ID.
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].timestamp != pending[j].timestamp {
+			return pending[i].timestamp < pending[j].timestamp
+		}
+		return pending[i].id < pending[j].id
+	})
+	out := make([]LocalHermesMessage, 0, len(pending))
+	seenUID := make(map[string]bool)
+	for _, item := range pending {
+		if item.uid != "" {
+			if seenUID[item.uid] {
 				continue
 			}
-			seenUID[uid.String] = true
+			seenUID[item.uid] = true
 		}
-		row.ID = strconv.FormatInt(id, 10)
-		seconds, fraction := math.Modf(timestamp)
-		row.Timestamp = time.Unix(int64(seconds), int64(fraction*1e9)).UTC()
-		out = append(out, row)
+		out = append(out, item.message)
 	}
-	return out, rows.Err()
+	return out, readErr
 }
 
 // LocalHermesMessages uses the upstream Hermes discovery and read-only SQLite
@@ -97,7 +116,9 @@ func LocalHermesMessages(ctx context.Context, since time.Time) ([]LocalHermesMes
 			scanErr = errors.Join(scanErr, err)
 			continue
 		}
-		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// Keep a per-store bound and surface deadline errors with any rows read.
+		// Full local histories can exceed the incremental SQLite parser budget.
+		readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		rows, err := readHermesMessages(readCtx, path, since)
 		cancel()
 		scanErr = errors.Join(scanErr, err)

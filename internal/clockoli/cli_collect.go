@@ -1,0 +1,199 @@
+package clockoli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"path/filepath"
+
+	"github.com/Clockoli/cli/internal/activitycollect"
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
+)
+
+type collectionHarness struct {
+	Harness      string `json:"harness"`
+	State        string `json:"state"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	Sources      int    `json:"sources"`
+	Missing      int    `json:"missing"`
+	Observations int    `json:"observations"`
+	UsageEvents  int    `json:"usage_events"`
+}
+
+// State describes this invocation's selected harnesses; Summary describes all
+// persisted sources, including harnesses that were not selected this run.
+type collectionReport struct {
+	State     string                 `json:"state"`
+	Harnesses []collectionHarness    `json:"harnesses"`
+	Summary   *activitystore.Summary `json:"summary,omitempty"`
+}
+
+// Collection is separate from the ephemeral scan command. Unsupported formats
+// remain explicit instead of silently reporting a complete all-agent result.
+func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("collect", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("db", "", "local activity database")
+	harness := flags.String("harness", "all", "agent harness")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, "Invalid collection arguments")
+		return 2
+	}
+	names := []string{"codex", "claude", "hermes", "opencode"}
+	if *harness != "all" {
+		switch *harness {
+		case "codex", "claude", "hermes", "opencode":
+			names = []string{*harness}
+		default:
+			fmt.Fprintln(stderr, "Unknown harness")
+			return 2
+		}
+	}
+	ctx := context.Background()
+	report := collectionReport{State: "unavailable", Harnesses: make([]collectionHarness, 0, len(names))}
+	found := make(map[string][]ai.LocalActivitySource)
+	for _, name := range names {
+		item := collectionHarness{Harness: name, State: "unavailable"}
+		var discoveryErr error
+		switch name {
+		case "codex":
+			found[name], discoveryErr = ai.LocalCodexSources(ctx)
+		case "claude":
+			found[name], discoveryErr = ai.LocalClaudeSources(ctx)
+		case "hermes":
+			found[name], discoveryErr = ai.LocalHermesSQLiteSources(ctx)
+		case "opencode":
+			found[name], discoveryErr = ai.LocalOpenCodeSQLiteSources(ctx)
+		default:
+			item.ErrorCode = "not_implemented"
+		}
+		if discoveryErr != nil {
+			item.State, item.ErrorCode = "partial", "discovery"
+			found[name] = nil
+		}
+		report.Harnesses = append(report.Harnesses, item)
+	}
+	var sourceCount int
+	for _, sources := range found {
+		sourceCount += len(sources)
+	}
+	opts := activitystore.Options{DBPath: *path}
+	if *path != "" {
+		opts.ConfigDir = filepath.Dir(*path)
+	}
+	if sourceCount == 0 {
+		store, openErr := activitystore.OpenExistingWritable(ctx, opts)
+		if openErr != nil && !errors.Is(openErr, activitystore.ErrUninitialized) {
+			fmt.Fprintln(stderr, "Unable to read local activity storage")
+			return 1
+		}
+		if openErr == nil {
+			defer store.Close() //nolint:errcheck
+			for i := range report.Harnesses {
+				item := &report.Harnesses[i]
+				if item.State == "partial" || item.ErrorCode == "not_implemented" {
+					continue // discovery failed or this format has no collector
+				}
+				reconciled, err := activitycollect.ReconcileMissing(ctx, store, item.Harness, nil)
+				if err != nil {
+					item.State, item.ErrorCode = "partial", "io"
+					continue
+				}
+				item.Missing = reconciled.Missing
+			}
+			summary, err := store.Summary(ctx)
+			if err != nil {
+				fmt.Fprintln(stderr, "Unable to read activity summary")
+				return 1
+			}
+			report.Summary = &summary
+		}
+		for _, item := range report.Harnesses {
+			if item.State == "partial" {
+				report.State = "partial"
+				break
+			}
+		}
+		return writeCollectionReport(report, stdout, stderr)
+	}
+	store, err := activitystore.Open(ctx, opts)
+	if err != nil {
+		fmt.Fprintln(stderr, "Unable to initialize local activity storage")
+		return 1
+	}
+	defer store.Close() //nolint:errcheck
+	for i := range report.Harnesses {
+		item := &report.Harnesses[i]
+		sources := found[item.Harness]
+		if len(sources) == 0 {
+			if item.State != "partial" && item.ErrorCode != "not_implemented" {
+				reconciled, reconcileErr := activitycollect.ReconcileMissing(ctx, store, item.Harness, nil)
+				if reconcileErr != nil {
+					item.State, item.ErrorCode = "partial", "io"
+				} else {
+					item.Missing = reconciled.Missing
+				}
+			}
+			continue
+		}
+		item.State = "complete"
+		item.Sources = len(sources)
+		for _, source := range sources {
+			var out activitycollect.Outcome
+			var readErr error
+			switch item.Harness {
+			case "opencode":
+				out, readErr = activitycollect.CollectOpenCode(ctx, store, source)
+			case "hermes":
+				out, readErr = activitycollect.CollectHermes(ctx, store, source)
+			default:
+				out, readErr = activitycollect.Collect(ctx, store, source)
+			}
+			item.Observations += out.Observations
+			item.UsageEvents += out.UsageEvents
+			if readErr != nil || out.Status != "complete" {
+				item.State = "partial"
+				if out.ErrorCode != "" {
+					item.ErrorCode = out.ErrorCode
+				} else {
+					item.ErrorCode = "unknown"
+				}
+			}
+		}
+		reconciled, reconcileErr := activitycollect.ReconcileMissing(ctx, store, item.Harness, sources)
+		if reconcileErr != nil {
+			item.State, item.ErrorCode = "partial", "io"
+		} else {
+			item.Missing = reconciled.Missing
+		}
+	}
+	summary, err := store.Summary(ctx)
+	if err != nil {
+		fmt.Fprintln(stderr, "Unable to read activity summary")
+		return 1
+	}
+	report.Summary = &summary
+	report.State = "complete"
+	for _, item := range report.Harnesses {
+		if item.State == "partial" || (item.State == "unavailable" && item.ErrorCode == "not_implemented") {
+			report.State = "partial"
+			break
+		}
+		if item.State == "unavailable" && report.State == "complete" {
+			report.State = "unavailable"
+		}
+	}
+	return writeCollectionReport(report, stdout, stderr)
+}
+
+func writeCollectionReport(report collectionReport, stdout, stderr io.Writer) int {
+	if err := json.NewEncoder(stdout).Encode(report); err != nil {
+		fmt.Fprintln(stderr, "Unable to write collection report")
+		return 1
+	}
+	return 0
+}

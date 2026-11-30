@@ -5,13 +5,12 @@ package ai
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/Clockoli/cli/pkg/log"
 
 	// Register the pure-Go SQLite driver used to read provider session databases.
 	_ "modernc.org/sqlite"
@@ -29,9 +28,8 @@ func parseGenericAISQLite(
 		return nil, err
 	}
 
-	logger := log.Extract(ctx)
-
 	var heartbeats Heartbeats
+	var readErr error
 
 	for _, path := range paths {
 		parsed, err := parseGenericAISQLiteDB(parseCtx, provider, path)
@@ -39,10 +37,10 @@ func parseGenericAISQLite(
 
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return heartbeats, ctx.Err()
 			}
 
-			logger.Warnf("failed parsing %s sqlite transcript %q: %s", provider.parser.Name(), path, err)
+			readErr = errors.Join(readErr, fmt.Errorf("%s sqlite store read incomplete: %w", provider.parser.Name(), genericAIPrivatePathError(err)))
 
 			if parseCtx.Err() != nil {
 				break
@@ -50,7 +48,10 @@ func parseGenericAISQLite(
 		}
 	}
 
-	return heartbeats, nil
+	if err := parseCtx.Err(); err != nil {
+		readErr = errors.Join(readErr, err)
+	}
+	return heartbeats, readErr
 }
 
 func genericAISQLitePaths(parser Parser, _ ParserConfig, roots []string) ([]string, error) {
@@ -69,7 +70,7 @@ func genericAISQLitePaths(parser Parser, _ ParserConfig, roots []string) ([]stri
 				continue
 			}
 
-			return nil, fmt.Errorf("failed to stat %s sqlite path %q: %s", parser.Name(), root, err)
+			return nil, fmt.Errorf("failed to stat %s sqlite path: %w", parser.Name(), genericAIPrivatePathError(err))
 		}
 
 		if !info.IsDir() {
@@ -95,7 +96,7 @@ func genericAISQLitePaths(parser Parser, _ ParserConfig, roots []string) ([]stri
 			return nil
 		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to walk %s sqlite path %q: %s", parser.Name(), root, err)
+			return nil, fmt.Errorf("failed to walk %s sqlite path: %w", parser.Name(), genericAIPrivatePathError(err))
 		}
 	}
 
@@ -114,7 +115,7 @@ func parseGenericAISQLiteDB(
 ) (Heartbeats, error) {
 	db, err := openAISQLiteDB(ctx, path)
 	if err != nil {
-		return nil, fmt.Errorf("failed opening db: %s", err)
+		return nil, fmt.Errorf("failed opening db: %w", genericAIPrivatePathError(err))
 	}
 	defer db.Close() // nolint:errcheck
 
@@ -135,22 +136,27 @@ func parseGenericAISQLiteDB(
 
 	var heartbeats Heartbeats
 
-	logger := log.Extract(ctx)
+	var readErr error
 
 	for _, table := range tables {
 		parsed, err := parseGenericAISQLiteTable(ctx, provider, db, path, table)
 		heartbeats = append(heartbeats, parsed...)
+		// A completed table may return cursor-backed rows even with an error.
+		// Publish once here, before a subsequent table can panic.
+		if result, ok := ctx.Value(genericAIResultKey{}).(*genericAIResult); ok && result.ready {
+			result.sqlite = append(result.sqlite, parsed...)
+		}
 
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return heartbeats, ctxErr
 			}
 
-			logger.Warnf("failed parsing %s sqlite table %q from %q: %s", provider.parser.Name(), table, path, err)
+			readErr = errors.Join(readErr, fmt.Errorf("sqlite table %q read incomplete: %w", table, err))
 		}
 	}
 
-	return heartbeats, nil
+	return heartbeats, readErr
 }
 
 func genericAISQLiteContainerValues(values []any, key string) []any {

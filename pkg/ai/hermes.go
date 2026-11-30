@@ -9,6 +9,18 @@ import (
 // Hermes contains parameters for detecting heartbeats from Hermes logs.
 type Hermes ParserConfig
 
+// The shared budget shape must remain available on platforms with SQLite stubs.
+const aiSQLiteTimeout = 5 * time.Second
+
+type aiSQLiteBudgetKey struct{}
+
+type aiSQLiteBudget struct {
+	bytes   int64
+	spent   time.Duration
+	active  bool
+	timeout time.Duration
+}
+
 const hermesRecentSessionPredicate = "session_id IN (SELECT DISTINCT session_id FROM messages WHERE timestamp >= ? ORDER BY session_id)"
 
 // Parse parses Hermes logs for AI heartbeats.
@@ -17,11 +29,26 @@ func (g Hermes) Parse(ctx context.Context) (Heartbeats, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseGenericAIProvider(ctx, genericAIProvider{
+	budget, ok := ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget)
+	if !ok {
+		ctx = aiSQLiteBudgetContext(ctx)
+		budget, _ = ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget)
+	}
+	beats, err := parseGenericAISQLite(ctx, genericAIProvider{
 		parser: g, config: ParserConfig(g), sqliteRoots: stores,
 		sqliteTables: []string{"sessions", "messages"}, sqliteEvents: hermesSQLiteEvents,
 		sqliteQuery: hermesSQLiteQuery, sqliteParserVersion: 2,
 	})
+	if err == nil && budget != nil {
+		limit := aiSQLiteTimeout
+		if budget.timeout > 0 {
+			limit = budget.timeout
+		}
+		if budget.spent >= limit {
+			return beats, context.DeadlineExceeded
+		}
+	}
+	return beats, err
 }
 
 func hermesSQLiteQuery(table, projection string, after time.Time) (string, []any) {

@@ -2,6 +2,8 @@ module github.com/Clockoli/cli
 
 go 1.27.3
 
+replace modernc.org/sqlite => ./third_party/modernc-sqlite
+
 require (
 	github.com/Azure/go-ntlmssp v0.1.1
 	github.com/alecthomas/chroma/v2 v2.27.0

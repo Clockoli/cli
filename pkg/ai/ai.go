@@ -52,6 +52,7 @@ type ParserConfig struct {
 	ProjectInfo       ProjectInfo
 	fullTranscript    bool // Local snapshots must include old sessions in large Claude logs.
 	checkpoint        *parserCheckpoint
+	sqliteAfter       time.Time // SQLite cursors use the global cutoff, not file discovery.
 }
 
 const maxTranscriptLineSize = 10 * 1024 * 1024
@@ -327,13 +328,14 @@ func parseAIHeartbeats(
 
 		return ParserConfig{
 			After: state.discoveryAfter(), UserAgents: userAgents, FallbackUserAgent: config.Plugin,
-			checkpoint: state,
+			checkpoint:  state,
+			sqliteAfter: after,
 		}
 	}
 
-	// Parsers reading SQLite databases do not take part in checkpoints. They keep
-	// their own per-database cursors and use the global cutoff, which keeps row
-	// hashes out of the checkpoint file that is loaded and rewritten on every sync.
+	// SQLite-only parsers do not take part in file checkpoints. Mixed parsers
+	// checkpoint their files, but SQLite still uses independent per-table cursors
+	// and the global cutoff (never file discovery or session cutoffs).
 	sqliteConfig := ParserConfig{After: after, UserAgents: userAgents, FallbackUserAgent: config.Plugin}
 
 	parsers := []Parser{
@@ -362,14 +364,14 @@ func parseAIHeartbeats(
 		ClineCLI(parserConfig((ClineCLI{}).Name())),
 		Codebuff(parserConfig((Codebuff{}).Name())),
 		CodeWhale(parserConfig((CodeWhale{}).Name())),
-		Crush(sqliteConfig),
-		CursorAgent(sqliteConfig),
+		Crush(parserConfig((Crush{}).Name())),
+		CursorAgent(parserConfig((CursorAgent{}).Name())),
 		Devin(parserConfig((Devin{}).Name())),
 		Droid(parserConfig((Droid{}).Name())),
-		Forge(sqliteConfig),
+		Forge(parserConfig((Forge{}).Name())),
 		Hermes(sqliteConfig),
 		IBMBob(parserConfig((IBMBob{}).Name())),
-		KiloCode(sqliteConfig),
+		KiloCode(parserConfig((KiloCode{}).Name())),
 		Kimi(parserConfig((Kimi{}).Name())),
 		KimiCode(parserConfig((KimiCode{}).Name())),
 		LingTaiTUI(parserConfig((LingTaiTUI{}).Name())),
@@ -378,10 +380,10 @@ func parseAIHeartbeats(
 		OMP(parserConfig((OMP{}).Name())),
 		OpenClaw(parserConfig((OpenClaw{}).Name())),
 		OpenDesign(parserConfig((OpenDesign{}).Name())),
-		QuickDesk(sqliteConfig),
-		Warp(sqliteConfig),
+		QuickDesk(parserConfig((QuickDesk{}).Name())),
+		Warp(parserConfig((Warp{}).Name())),
 		ZCode(sqliteConfig),
-		Zed(sqliteConfig),
+		Zed(parserConfig((Zed{}).Name())),
 		Zerostack(parserConfig((Zerostack{}).Name())),
 	}
 
@@ -395,7 +397,10 @@ func parseAIHeartbeats(
 			before = checkpoints.Parsers[p.Name()].clone()
 		}
 
-		heartbeats, err := parseHeartbeats(ctx, p, func(report aiPanicReport) {
+		// Generic parsers return file and cursor rows through this call-local
+		// sideband. Provenance never enters heartbeat records or persisted state.
+		parseCtx := context.WithValue(ctx, genericAIResultKey{}, &genericAIResult{})
+		heartbeats, err := parseHeartbeats(parseCtx, p, func(report aiPanicReport) {
 			if logger.IsVerboseEnabled() {
 				report.Logs = logs.String()
 			}
@@ -404,25 +409,11 @@ func parseAIHeartbeats(
 				logger.Warnf("failed to send ai parser panic diagnostics: %s", diagErr)
 			}
 		})
-		if err != nil {
-			logger.Errorf("unexpected error occurred at %q: %s", p.Name(), err)
-
-			if before != nil {
-				checkpoints.Parsers[p.Name()] = before
-			}
-
-			continue
-		}
-
-		if tracked[p.Name()] {
-			heartbeats = checkpoints.Parsers[p.Name()].filter(heartbeats)
-		}
-
-		aiHeartbeats = append(aiHeartbeats, heartbeats...)
+		aiHeartbeats = collectAIParserHeartbeats(parseCtx, aiHeartbeats, p, heartbeats, err, before, checkpoints)
 	}
 
-	// Drop state left by parsers that no longer use checkpoints, such as sqlite
-	// cursors stored by earlier builds.
+	// Drop state left by parsers that no longer use file checkpoints, such as
+	// SQLite-only cursors stored by earlier builds.
 	maps.DeleteFunc(checkpoints.Parsers, func(name string, _ *parserCheckpoint) bool { return !tracked[name] })
 
 	checkpoints.PreviousGlobal = after
@@ -443,6 +434,35 @@ func parseAIHeartbeats(
 	}
 
 	return aiHeartbeats, nil
+}
+
+// SQLite parsers commit cursors as rows are read, so their parsed heartbeats
+// must survive later failures. Generic file prefixes are filtered and retried;
+// other file parsers roll back their checkpoint on error.
+func collectAIParserHeartbeats(ctx context.Context, collected Heartbeats, parser Parser, parsed Heartbeats, parseErr error, before *parserCheckpoint, checkpoints *syncCheckpoints) Heartbeats {
+	if parseErr != nil {
+		log.Extract(ctx).Errorf("unexpected error occurred at %q: %s", parser.Name(), parseErr)
+	}
+	if sources, ok := ctx.Value(genericAIResultKey{}).(*genericAIResult); ok && sources.ready {
+		// A failed file is deliberately not source-checkpointed. Filter its
+		// completed prefix now so another unchanged retry cannot resend it.
+		if before != nil {
+			collected = append(collected, checkpoints.Parsers[parser.Name()].filter(sources.files)...)
+		} else {
+			collected = append(collected, sources.files...)
+		}
+		return append(collected, sources.sqlite...)
+	}
+	if parseErr != nil {
+		if before != nil {
+			checkpoints.Parsers[parser.Name()] = before
+			return collected
+		}
+	}
+	if before != nil {
+		parsed = checkpoints.Parsers[parser.Name()].filter(parsed)
+	}
+	return append(collected, parsed...)
 }
 
 func parseHeartbeats(

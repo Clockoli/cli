@@ -128,12 +128,18 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli scan [--since RFC3339] [--harness all|codex|claude|hermes|opencode]\n       clockoli version")
+		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli scan [--since RFC3339] [--harness all|codex|claude|hermes|opencode]\n       clockoli collect [--db PATH] [--harness all|codex|claude|hermes|opencode]\n       clockoli status [--db PATH]\n       clockoli stats [--db PATH]\n       clockoli diagnose [--db PATH]\n       clockoli version")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {
 		fmt.Fprintln(stdout, Version)
 		return 0
+	}
+	if args[0] == "status" || args[0] == "stats" || args[0] == "diagnose" {
+		return runPersistentRead(args, stdout, stderr)
+	}
+	if args[0] == "collect" {
+		return runPersistentCollect(args, stdout, stderr)
 	}
 	if args[0] != "scan" {
 		fmt.Fprintln(stderr, "Unknown Clockoli command. Run clockoli --help.")
