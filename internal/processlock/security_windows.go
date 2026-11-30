@@ -42,7 +42,10 @@ func ensureLockRoot(root string) error {
 	owner := user.User.Sid
 	// Create without a permissive inherited ACL; os.Mkdir's mode is not an
 	// ACL on Windows. SYSTEM and Administrators retain recovery access.
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + owner.String() + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	// Elevated Windows tokens can default new objects to the Administrators
+	// group, even when the current user has a full-access ACE. Pin the owner
+	// to the token user so subsequent owner validation accepts our own root.
+	sd, err := windows.SecurityDescriptorFromString("O:" + owner.String() + "D:P(A;OICI;FA;;;" + owner.String() + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 	if err != nil {
 		return errors.New("failed preparing private lock directory")
 	}

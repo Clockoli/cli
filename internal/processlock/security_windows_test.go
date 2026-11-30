@@ -60,3 +60,24 @@ func TestWindowsForeignAndPermissiveRootACL(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsCreatedRootHasTokenUserOwner(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".clockoli", "locks")
+	if err := ensureLockRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	current, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Dir(root), root} {
+		descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, _, err := descriptor.Owner()
+		if err != nil || owner == nil || !owner.Equals(current.User.Sid) {
+			t.Fatal("created lock root does not belong to token user")
+		}
+	}
+}
