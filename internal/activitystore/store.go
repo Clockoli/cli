@@ -28,7 +28,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 8
+const schemaVersion = 9
 
 type Options struct {
 	ConfigDir string
@@ -362,12 +362,24 @@ func openExisting(ctx context.Context, opts Options, writable bool) (*Store, err
 
 // Summary reads all counts and source outcomes in one SQLite snapshot.
 func (s *Store) Summary(ctx context.Context) (Summary, error) {
-	var result Summary
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return result, errors.New("activitystore: summary unavailable")
+		return Summary{}, errors.New("activitystore: summary unavailable")
 	}
 	defer tx.Rollback()
+	result, err := summaryInTx(ctx, tx)
+	if err != nil {
+		return Summary{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Summary{}, errors.New("activitystore: summary unavailable")
+	}
+	return result, nil
+}
+
+// summaryInTx shares the caller's read snapshot with other aggregate queries.
+func summaryInTx(ctx context.Context, tx *sql.Tx) (Summary, error) {
+	var result Summary
 	for _, entry := range []struct {
 		table string
 		count *int64
@@ -421,9 +433,6 @@ func (s *Store) Summary(ctx context.Context) (Summary, error) {
 		result.Unavailable = true
 	}
 	result.Complete = !result.Unavailable && !result.Partial
-	if err = tx.Commit(); err != nil {
-		return Summary{}, errors.New("activitystore: summary unavailable")
-	}
 	return result, nil
 }
 
@@ -691,6 +700,32 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	if v < 9 {
+		// Time is a separate local projection. Only keyed identities and UTC
+		// intervals are durable; decisions intentionally outlive observations.
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS time_scopes (id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, last_complete_revision INTEGER NOT NULL DEFAULT 0, last_import_complete INTEGER NOT NULL DEFAULT 0)`,
+			`CREATE TABLE IF NOT EXISTS time_entries (id TEXT PRIMARY KEY, scope_id TEXT NOT NULL REFERENCES time_scopes(id), task_id TEXT NOT NULL, repo_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK(end_ms>=start_ms), source_revision TEXT NOT NULL, seen_revision INTEGER NOT NULL)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_entries_scope ON time_entries(scope_id,seen_revision)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_entries_start ON time_entries(start_ms,id)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_entries_end ON time_entries(end_ms,start_ms,task_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_entries_task ON time_entries(task_id)`,
+			`CREATE TABLE IF NOT EXISTS time_ranges (id TEXT PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK(end_ms>start_ms), cursor_ms INTEGER NOT NULL, cursor_id TEXT NOT NULL)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_ranges_start ON time_ranges(start_ms,id)`,
+			`CREATE INDEX IF NOT EXISTS idx_observations_source ON observations(source_id,id)`,
+			`CREATE TABLE IF NOT EXISTS time_candidates (obs_id TEXT NOT NULL, task_id TEXT NOT NULL, method TEXT NOT NULL, confidence TEXT NOT NULL, algorithm_version TEXT NOT NULL, PRIMARY KEY(obs_id,task_id))`,
+			`CREATE TABLE IF NOT EXISTS time_assignments (obs_id TEXT PRIMARY KEY, task_id TEXT, status TEXT NOT NULL, method TEXT NOT NULL, confidence TEXT NOT NULL, algorithm_version TEXT NOT NULL, updated_ms INTEGER NOT NULL)`,
+			`CREATE TABLE IF NOT EXISTS manual_decisions (obs_id TEXT NOT NULL, task_id TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('confirm','reject')), updated_ms INTEGER NOT NULL, PRIMARY KEY(obs_id,task_id,action))`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_confirm ON manual_decisions(obs_id) WHERE action='confirm'`,
+			`CREATE TABLE IF NOT EXISTS time_decision_history (id INTEGER PRIMARY KEY, obs_id TEXT NOT NULL, previous_task_id TEXT, task_id TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('confirm','reject','unreject')), updated_ms INTEGER NOT NULL)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_decision_history_obs ON time_decision_history(obs_id,id)`,
+			`PRAGMA user_version=9`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: migration failed")
+			}
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -883,6 +918,9 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 	// when the published cursor is unchanged. Rollback retains it on error.
 	if _, e = tx.ExecContext(ctx, `DELETE FROM replacement_stages WHERE source_id=?`, b.Source.ID); e != nil {
 		return errors.New("activitystore: stage invalidation failed")
+	}
+	if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
+		return errors.New("activitystore: source time snapshot failed")
 	}
 	affected := map[string]bool{}
 	affectedSessions := map[string]bool{}
@@ -1084,6 +1122,9 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 		if _, e = tx.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM source_sessions WHERE session_id=sessions.id)`); e != nil {
 			return errors.New("activitystore: replacement failed")
 		}
+	}
+	if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
+		return errors.New("activitystore: source time reconciliation failed")
 	}
 	if e = tx.Commit(); e != nil {
 		return errors.New("activitystore: batch commit failed")

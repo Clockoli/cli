@@ -128,7 +128,7 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli scan [--since RFC3339] [--harness all|codex|claude|hermes|opencode]\n       clockoli collect [--db PATH] [--harness all|codex|claude|hermes|opencode]\n       clockoli status [--db PATH]\n       clockoli stats [--db PATH]\n       clockoli diagnose [--db PATH]\n       clockoli version")
+		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli scan [--since RFC3339] [--harness all|codex|claude|hermes|opencode]\n       clockoli collect [--db PATH] [--harness all|codex|claude|hermes|opencode]\n       clockoli import --source PATH --destination github:ID [--complete] [--db PATH]\n       clockoli match [--days 7] [--limit 512] [--at RFC3339] [--db PATH]\n       clockoli report [--days 7] [--at RFC3339] [--db PATH]\n       clockoli candidates [--days 7] [--limit 512] [--at RFC3339] [--after-ms MS --after-id HANDLE] [--db PATH]\n       clockoli explain --observation HANDLE [--db PATH]\n       clockoli decide --observation HANDLE --task HANDLE --action confirm|reject|unreject [--db PATH]\n       clockoli status [--db PATH]\n       clockoli stats [--db PATH]\n       clockoli diagnose [--db PATH]\n       clockoli version")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {
@@ -140,6 +140,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	if args[0] == "collect" {
 		return runPersistentCollect(args, stdout, stderr)
+	}
+	if args[0] == "import" {
+		return runTimeImport(args, stdout, stderr)
+	}
+	if args[0] == "match" || args[0] == "report" || args[0] == "candidates" || args[0] == "explain" || args[0] == "decide" {
+		return runTimeAttribution(args, stdout, stderr)
 	}
 	if args[0] != "scan" {
 		fmt.Fprintln(stderr, "Unknown Clockoli command. Run clockoli --help.")

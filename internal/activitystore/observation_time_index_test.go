@@ -58,7 +58,7 @@ func TestV8ObservationTimeIndexMigratesV7Evidence(t *testing.T) {
 	}
 	defer reopened.Close()
 	var version int
-	if err := reopened.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 8 {
+	if err := reopened.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("version %d: %v", version, err)
 	}
 	if cursor, ok, err := reopened.Cursor(ctx, id); err != nil || !ok || cursor != base {

@@ -392,6 +392,9 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 		return errors.New("activitystore: incomplete stage")
 	}
 	id := st.SourceID
+	if err = sourceTimeSnapshot(ctx, tx, id, true, nil); err != nil {
+		return errors.New("activitystore: promotion time snapshot failed")
+	}
 	for _, q := range []string{
 		`CREATE TEMP TABLE affected_sessions(id TEXT PRIMARY KEY)`, `CREATE TEMP TABLE affected_turns(id TEXT PRIMARY KEY)`,
 		`INSERT OR IGNORE INTO affected_sessions SELECT session_id FROM source_sessions WHERE source_id=?`,
@@ -442,6 +445,9 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 		if _, err = tx.ExecContext(ctx, q); err != nil {
 			return errors.New("activitystore: promotion cleanup failed")
 		}
+	}
+	if err = reconcileSourceTime(ctx, tx, s, id, true, nil); err != nil {
+		return errors.New("activitystore: promotion time reconciliation failed")
 	}
 	if err = tx.Commit(); err != nil {
 		return errors.New("activitystore: promotion commit failed")
