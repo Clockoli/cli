@@ -163,6 +163,8 @@ type localClaudeContentTypes []struct {
 	Type string `json:"type"`
 }
 
+const maxClaudeTranscriptLineSize = 16 * 1024 * 1024
+
 func (types *localClaudeContentTypes) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || data[0] != '[' { // plain-text and null content have no block types
 		return nil
@@ -178,7 +180,10 @@ func (types *localClaudeContentTypes) UnmarshalJSON(data []byte) error {
 // message delta and must not be added to message snapshots. Claude supplies no
 // reliable turn boundary here.
 func ReadLocalClaudeSource(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor) (LocalActivityRead, error) {
-	return readLocalClaudeSourceWithReader(ctx, source, cursor, ReadClockoliJSONLSource)
+	reader := func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+		return readClockoliJSONLSourceWithBudgetAndLineLimit(ctx, path, cursor, onLine, defaultClockoliJSONLBudget(), maxClaudeTranscriptLineSize)
+	}
+	return readLocalClaudeSourceWithReader(ctx, source, cursor, reader)
 }
 
 // The injected reader makes source replacement between peek and read testable.
@@ -218,7 +223,7 @@ func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalA
 			if err := ctx.Err(); err != nil {
 				return LocalActivityRead{Partial: true}, err
 			}
-			line, lineErr := clockoliJSONLReadLine(ctx, lines)
+			line, lineErr := clockoliJSONLReadLineWithLimit(ctx, lines, maxClaudeTranscriptLineSize)
 			if lineErr != nil {
 				if errors.Is(lineErr, context.Canceled) || errors.Is(lineErr, context.DeadlineExceeded) {
 					return LocalActivityRead{Partial: true}, lineErr

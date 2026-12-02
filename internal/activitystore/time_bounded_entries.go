@@ -11,9 +11,10 @@ import (
 
 const maxTimeEntryScanRows = 4096
 
-// One of the two indexed bounds must be complete. Querying the past side
-// first keeps a recent, small import cheap; the future side can still handle
-// older observations after a large historical import. Neither query performs
+// One of the two indexed bounds must be complete. The future side is usually
+// short for recent activity after a large historical import; the past side
+// still handles older observations whose future side exceeds the scan budget.
+// Neither query performs
 // DISTINCT/ORDER BY over the entire set before the LIMIT.
 func boundedTimeEntrySide(ctx context.Context, tx *sql.Tx, stamp int64, future bool) ([]string, bool, error) {
 	query := `SELECT task_id,start_ms,end_ms FROM time_entries INDEXED BY idx_time_entries_start WHERE start_ms<=? ORDER BY start_ms,id LIMIT 4097`
@@ -48,12 +49,12 @@ func boundedTimeEntrySide(ctx context.Context, tx *sql.Tx, stamp int64, future b
 // A dense history is not evidence of no overlap. Publication queues it
 // conservatively; matching later reports the bounded-work failure explicitly.
 func possiblyOverlappingTimeEntries(ctx context.Context, tx *sql.Tx, stamp int64) (bool, error) {
-	entries, complete, err := boundedTimeEntrySide(ctx, tx, stamp, false)
+	entries, complete, err := boundedTimeEntrySide(ctx, tx, stamp, true)
 	if err != nil {
 		return false, err
 	}
 	if !complete {
-		entries, complete, err = boundedTimeEntrySide(ctx, tx, stamp, true)
+		entries, complete, err = boundedTimeEntrySide(ctx, tx, stamp, false)
 		if err != nil {
 			return false, err
 		}
@@ -62,12 +63,12 @@ func possiblyOverlappingTimeEntries(ctx context.Context, tx *sql.Tx, stamp int64
 }
 
 func boundedOverlappingTasks(ctx context.Context, tx *sql.Tx, observationID string, stamp int64) ([]string, error) {
-	entries, complete, err := boundedTimeEntrySide(ctx, tx, stamp, false)
+	entries, complete, err := boundedTimeEntrySide(ctx, tx, stamp, true)
 	if err != nil {
 		return nil, err
 	}
 	if !complete {
-		entries, complete, err = boundedTimeEntrySide(ctx, tx, stamp, true)
+		entries, complete, err = boundedTimeEntrySide(ctx, tx, stamp, false)
 		if err != nil {
 			return nil, err
 		}

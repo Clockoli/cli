@@ -100,6 +100,58 @@ func TestLoadCompleteReportsAndValidatesRunningRecord(t *testing.T) {
 		t.Fatal("malformed running record silently ignored")
 	}
 }
+func TestCompleteDirectoryScaffolding(t *testing.T) {
+	root := directory(t)
+	put(t, root, "active/.gitkeep", "")
+	put(t, root, "times/.gitkeep", "")
+	r := record()
+	put(t, root, "times/2026-08/alice.jsonl", encoded(r)+"\n")
+	index(t, root, map[string]any{r["work_item"].(map[string]any)["url"].(string): summary([]string{id}, 5220)})
+	got, err := Load(root, true)
+	if err != nil || len(got.Entries) != 1 || got.RunningExcluded != 0 {
+		t.Fatalf("valid personal-branch scaffolding rejected: entries=%d running=%d err=%v", len(got.Entries), got.RunningExcluded, err)
+	}
+	for _, name := range []string{"active/.gitkeep", "times/.gitkeep"} {
+		t.Run(name, func(t *testing.T) {
+			put(t, root, name, "unexpected content")
+			if _, err := Load(root, true); err == nil {
+				t.Fatal("accepted nonempty placeholder")
+			}
+			put(t, root, name, "")
+		})
+	}
+	active := record()
+	active["activity"].(map[string]any)["state"] = "running"
+	active["activity"].(map[string]any)["ended_at"] = nil
+	pretty, err := json.MarshalIndent(active, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, root, "active/alice.json", string(pretty)+"\n")
+	got, err = Load(root, true)
+	if err != nil || len(got.Entries) != 1 || got.RunningExcluded != 1 {
+		t.Fatalf("placeholder and running timer rejected: entries=%d running=%d err=%v", len(got.Entries), got.RunningExcluded, err)
+	}
+}
+func TestGenericGitHubSubpageIsNotAnIssueIdentity(t *testing.T) {
+	const url = "https://github.com/acme/foo/pull/123/commits"
+	r := record()
+	item := r["work_item"].(map[string]any)
+	item["kind"] = "url"
+	item["id"] = "url:" + url
+	item["url"] = url
+	p := put(t, t.TempDir(), "scope.jsonl", encoded(r)+"\n")
+	got, err := Load(p, false)
+	if err != nil || len(got.Entries) != 1 || got.Entries[0].Repository != "" {
+		t.Fatalf("valid generic GitHub URL rejected or assigned an issue repository: count=%d err=%v", len(got.Entries), err)
+	}
+	item["kind"] = "github_pr"
+	put(t, filepath.Dir(p), "scope.jsonl", encoded(r)+"\n")
+	if _, err := Load(p, false); err == nil {
+		t.Fatal("accepted a noncanonical GitHub pull-request identity")
+	}
+}
+
 func TestImportedBareTaskIdentity(t *testing.T) {
 	const identity = "acme/example-project/fix-last-block"
 	r := record()

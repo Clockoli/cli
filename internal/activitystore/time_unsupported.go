@@ -92,3 +92,9 @@ func (*Store) ExplainTime(context.Context, string) (TimeExplanation, error) {
 	return TimeExplanation{}, errUnsupported
 }
 func (*Store) DecideTime(context.Context, string, string, string) error { return errUnsupported }
+func (*Store) TimeSourceEvidenceNeeded(context.Context, string, int64, int64) (bool, error) {
+	return false, errUnsupported
+}
+func (*Store) UpsertTimeSourceEvidence(context.Context, string, string, *CursorState, int64, string, string) error {
+	return errUnsupported
+}

@@ -64,10 +64,16 @@ func ReadClockoliJSONLSource(ctx context.Context, path string, previous Clockoli
 }
 
 func readClockoliJSONLSourceWithBudget(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget) (result ClockoliJSONLReadResult, returnErr error) {
+	return readClockoliJSONLSourceWithBudgetAndLineLimit(ctx, path, previous, onLine, budget, maxTranscriptLineSize)
+}
+
+// The larger line limit is selected only by the Claude adapter; the public
+// reader and other agents retain their existing 10 MiB boundary.
+func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget, lineLimit int) (result ClockoliJSONLReadResult, returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if onLine == nil || budget.Records <= 0 || budget.Bytes <= 0 || previous.Offset < 0 || previous.SourceSize < 0 || previous.Offset > previous.SourceSize ||
+	if onLine == nil || budget.Records <= 0 || budget.Bytes <= 0 || lineLimit <= 0 || previous.Offset < 0 || previous.SourceSize < 0 || previous.Offset > previous.SourceSize ||
 		(previous.Offset > 0 && previous.PrefixSHA256 == "") {
 		return result, errors.New("invalid JSONL source arguments")
 	}
@@ -176,7 +182,7 @@ func readClockoliJSONLSourceWithBudget(ctx context.Context, path string, previou
 			result.Partial = true
 			return result, ErrClockoliJSONLBudget
 		}
-		line, readErr := clockoliJSONLReadLine(ctx, reader)
+		line, readErr := clockoliJSONLReadLineWithLimit(ctx, reader, lineLimit)
 		if errors.Is(readErr, io.EOF) {
 			result.Partial = result.Cursor.Offset < info.Size()
 			if info.Size()-readStart > budget.Bytes {
@@ -230,13 +236,17 @@ func clockoliJSONLHashPrefix(ctx context.Context, fh *os.File, h hash.Hash, n in
 }
 
 func clockoliJSONLReadLine(ctx context.Context, reader *bufio.Reader) ([]byte, error) {
+	return clockoliJSONLReadLineWithLimit(ctx, reader, maxTranscriptLineSize)
+}
+
+func clockoliJSONLReadLineWithLimit(ctx context.Context, reader *bufio.Reader, lineLimit int) ([]byte, error) {
 	var line []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		chunk, err := reader.ReadSlice('\n')
-		if len(line)+len(chunk) > maxTranscriptLineSize {
+		if len(chunk) > lineLimit-len(line) {
 			return nil, ErrClockoliJSONLLineTooLong
 		}
 		line = append(line, chunk...)

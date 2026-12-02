@@ -429,9 +429,6 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 	if err = forAffected(ctx, tx, "affected_sessions", func(v string) error { return materializeSession(ctx, tx, v) }); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM source_sessions WHERE session_id=sessions.id)`); err != nil {
-		return errors.New("activitystore: orphan cleanup failed")
-	}
 	if _, err = tx.ExecContext(ctx, `UPDATE sources SET generation=?,offset=?,fingerprint=?,status=?,source_size=?,source_identity=? WHERE source_id=?`, st.Cursor.Generation, st.Cursor.Offset, st.Cursor.Fingerprint, st.Cursor.Status, st.Cursor.SourceSize, st.Cursor.SourceIdentity, id); err != nil {
 		return errors.New("activitystore: promotion cursor failed")
 	}
@@ -448,6 +445,14 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 	}
 	if err = reconcileSourceTime(ctx, tx, s, id, true, nil); err != nil {
 		return errors.New("activitystore: promotion time reconciliation failed")
+	}
+	// Reconciliation needs old structured context and the new generation.
+	// Drop obsolete evidence only after invalidation, before orphan cleanup.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM time_source_evidence WHERE source_id=?`, id); err != nil {
+		return errors.New("activitystore: promotion time cleanup failed")
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM source_sessions WHERE session_id=sessions.id)`); err != nil {
+		return errors.New("activitystore: orphan cleanup failed")
 	}
 	if err = tx.Commit(); err != nil {
 		return errors.New("activitystore: promotion commit failed")

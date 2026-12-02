@@ -7,7 +7,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
+	"time"
 )
 
 func TestStreamLocalHermesSnapshotManyPagesAndExcludedIDs(t *testing.T) {
@@ -137,5 +139,35 @@ func TestStreamLocalHermesSnapshotCallbackAndMalformedFailClosed(t *testing.T) {
 	err = StreamLocalHermesSnapshot(context.Background(), path, func([]LocalHermesRow) error { t.Fatal("bad page emitted"); return nil }, func([]LocalHermesSessionRow) error { return nil })
 	if err == nil {
 		t.Fatal("invalid row accepted")
+	}
+}
+
+func TestStreamLocalHermesSnapshotTypedMainFileChange(t *testing.T) {
+	db, path := hermesPageTestDB(t,
+		"CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, timestamp REAL)",
+		"CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+	for id := 1; id <= 257; id++ {
+		if _, err := db.Exec("INSERT INTO messages VALUES (?,'a','user',1795626000)", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := 0
+	err := StreamLocalHermesSnapshot(context.Background(), path, func(rows []LocalHermesRow) error {
+		seen += len(rows)
+		if seen == 256 {
+			changed := time.Now().Add(-time.Hour)
+			return os.Chtimes(path, changed, changed)
+		}
+		return nil
+	}, nil)
+	if !errors.Is(err, ErrLocalHermesSnapshotChanged) || seen != 256 {
+		t.Fatalf("changed main file must reject incomplete snapshot: pages=%d err=%v", seen, err)
+	}
+	seen = 0
+	if err := StreamLocalHermesSnapshot(context.Background(), path, func(rows []LocalHermesRow) error {
+		seen += len(rows)
+		return nil
+	}, nil); err != nil || seen != 257 {
+		t.Fatalf("fresh stable sweep failed: pages=%d err=%v", seen, err)
 	}
 }

@@ -67,6 +67,68 @@ func TestLocalClaudeStreamingUsageRolesAndPrivacy(t *testing.T) {
 	}
 }
 
+func TestLocalClaudeLargeCompleteUserLineResumesWithoutContent(t *testing.T) {
+	const lineSize = 11666054
+	const secret = "synthetic-private-large-user-content"
+	prefix := `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"s"}` + "\n"
+	start := `{"type":"user","timestamp":"2026-11-25T10:00:01Z","sessionId":"s","message":{"role":"user","content":[{"type":"text","text":"` + secret
+	end := `"}]}}` + "\n"
+	line := start + strings.Repeat("x", lineSize-len(start)-len(end)) + end
+	if len(line) != lineSize {
+		t.Fatal("synthetic line has wrong size")
+	}
+	source := localClaudeFixture(t, prefix+line)
+	first, err := ReadLocalClaudeSource(context.Background(), source, ClockoliJSONLCursor{})
+	if err != nil || first.Partial || len(first.Records) != 2 || first.Records[1].Role != "user" || first.Records[1].Offset != int64(len(prefix)) || first.Cursor.Offset != int64(len(prefix)+lineSize) {
+		t.Fatalf("large line failed: count=%d partial=%v offset=%d err=%v", len(first.Records), first.Partial, first.Cursor.Offset, err)
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil || strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), source.Path) || len(encoded) > 4096 {
+		t.Fatal("large content was retained in read result")
+	}
+	appendLine := `{"type":"assistant","timestamp":"2026-11-25T10:00:02Z","message":{"id":"next"}}` + "\n"
+	fh, err := os.OpenFile(source.Path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fh.WriteString(appendLine)
+	if closeErr := fh.Close(); err != nil || closeErr != nil {
+		t.Fatal("synthetic append failed")
+	}
+	second, err := ReadLocalClaudeSource(context.Background(), source, first.Cursor)
+	if err != nil || second.Partial || len(second.Records) != 1 || second.Records[0].SessionID != "s" || second.Records[0].Offset != first.Cursor.Offset || second.Cursor.Offset != first.Cursor.Offset+int64(len(appendLine)) {
+		t.Fatalf("large prefix did not resume: count=%d partial=%v offset=%d err=%v", len(second.Records), second.Partial, second.Cursor.Offset, err)
+	}
+}
+
+func TestLocalClaudeRejectsMalformedLargeLineWithoutSkipping(t *testing.T) {
+	prefix := `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"s"}` + "\n"
+	start := `{"type":"user","timestamp":"2026-11-25T10:00:01Z","sessionId":"s","message":{"content":"`
+	// Complete newline-terminated line within Claude's cap, but missing the JSON string terminator.
+	malformed := start + strings.Repeat("x", maxTranscriptLineSize-len(start)) + "\n"
+	source := localClaudeFixture(t, prefix+malformed+prefix)
+	read, err := ReadLocalClaudeSource(context.Background(), source, ClockoliJSONLCursor{})
+	if !errors.Is(err, ErrClockoliJSONLCallback) || !read.Partial || len(read.Records) != 1 || read.Cursor.Offset != int64(len(prefix)) || strings.Contains(err.Error(), source.Path) {
+		t.Fatalf("malformed large line crossed gap: count=%d partial=%v offset=%d err=%v", len(read.Records), read.Partial, read.Cursor.Offset, err)
+	}
+}
+
+func TestLocalClaudeRejectsLineAboveClaudeLimitWithoutSkipping(t *testing.T) {
+	prefix := `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"s"}` + "\n"
+	start := `{"type":"user","timestamp":"2026-11-25T10:00:01Z","sessionId":"s","message":{"role":"user","content":"`
+	end := `"}}` + "\n"
+	line := start + strings.Repeat("x", maxClaudeTranscriptLineSize+1-len(start)-len(end)) + end
+	source := localClaudeFixture(t, prefix+line+prefix)
+	first, err := ReadLocalClaudeSource(context.Background(), source, ClockoliJSONLCursor{})
+	if !errors.Is(err, ErrClockoliJSONLLineTooLong) || !first.Partial || len(first.Records) != 1 || first.Cursor.Offset != int64(len(prefix)) || strings.Contains(err.Error(), source.Path) {
+		t.Fatalf("oversized line not blocked: count=%d partial=%v offset=%d err=%v", len(first.Records), first.Partial, first.Cursor.Offset, err)
+	}
+	retry, err := ReadLocalClaudeSource(context.Background(), source, first.Cursor)
+	if !errors.Is(err, ErrClockoliJSONLLineTooLong) || !retry.Partial || len(retry.Records) != 0 || retry.Cursor.Offset != first.Cursor.Offset {
+		t.Fatalf("oversized retry skipped gap: count=%d partial=%v offset=%d err=%v", len(retry.Records), retry.Partial, retry.Cursor.Offset, err)
+	}
+}
+
 func TestLocalClaudeResumedSessionAndLateUsageOnlyAppend(t *testing.T) {
 	first := localClaudeFixture(t, `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"resumed","message":{"role":"user"}}`+"\n")
 	second := localClaudeFixture(t, `{"type":"assistant","timestamp":"2026-11-25T11:00:00Z","sessionId":"resumed","message":{"id":"msg-late","usage":{"output_tokens":5}}}`+"\n")

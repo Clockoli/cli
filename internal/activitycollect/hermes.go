@@ -23,7 +23,22 @@ var errHermesInvalidMetadata = errors.New("invalid Hermes metadata")
 // committed evidence. Lost WAL transactions cannot be resumed: every CLI
 // invocation restarts the stage, even when an earlier stage reached EOF.
 func CollectHermes(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource) (Outcome, error) {
-	return collectHermesWithHooks(ctx, store, source, ai.StreamLocalHermesSnapshotWithInfo, nil)
+	return collectHermesWithRetry(ctx, store, source, ai.StreamLocalHermesSnapshotWithInfo)
+}
+
+// A live WAL checkpoint can change the main file during a pinned sweep.
+// Retry only this typed transient failure from a fresh private stage; never
+// publish partial rows or retry malformed metadata and arbitrary I/O errors.
+func collectHermesWithRetry(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader hermesSnapshotReader) (Outcome, error) {
+	var out Outcome
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		out, err = collectHermesWithHooks(ctx, store, source, reader, nil)
+		if !errors.Is(err, ai.ErrLocalHermesSnapshotChanged) || ctx.Err() != nil {
+			return out, err
+		}
+	}
+	return out, err
 }
 
 // afterPage runs only after a private page commit, for synthetic fault tests.
@@ -243,7 +258,13 @@ func collectHermesWithHooks(ctx context.Context, store *activitystore.Store, sou
 			if e != nil {
 				return Outcome{Status: "partial", ErrorCode: "io"}, e
 			}
+			if errors.Is(snapshotErr, ai.ErrLocalHermesSnapshotChanged) {
+				return Outcome{Status: "partial", ErrorCode: code}, fmt.Errorf("Hermes snapshot failed: %w", ai.ErrLocalHermesSnapshotChanged)
+			}
 			return Outcome{Status: "partial", ErrorCode: code}, errors.New("Hermes snapshot failed")
+		}
+		if errors.Is(snapshotErr, ai.ErrLocalHermesSnapshotChanged) {
+			return Outcome{Status: "unavailable", ErrorCode: code}, fmt.Errorf("Hermes snapshot unavailable: %w", ai.ErrLocalHermesSnapshotChanged)
 		}
 		return Outcome{Status: "unavailable", ErrorCode: code}, errors.New("Hermes snapshot unavailable")
 	}

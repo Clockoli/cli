@@ -91,8 +91,8 @@ func (s *Store) ImportTime(ctx context.Context, destination, actorKind, actorID 
 	}
 	scope := s.ScopedID("time-scope", destination, actorKind, actorID)
 	type normalized struct {
-		id, task, repo, source string
-		start, end             int64
+		id, task, repo, issue, source string
+		start, end                    int64
 	}
 	items := make([]normalized, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
@@ -107,9 +107,13 @@ func (s *Store) ImportTime(ctx context.Context, destination, actorKind, actorID 
 		seen[id] = true
 		repo := ""
 		if v.Repository != "" {
-			repo = s.ScopedID("time-repo", v.Repository)
+			coordinate := v.Repository
+			if validEvidenceRepository(coordinate) {
+				coordinate = strings.ToLower(coordinate)
+			}
+			repo = s.ScopedID("time-repo", coordinate)
 		}
-		items = append(items, normalized{id: id, task: s.ScopedID("time-task", destination, v.TaskKind, v.TaskID), repo: repo, source: s.ScopedID("time-revision", v.UpdatedAt, v.TaskKind, v.TaskID, v.TaskURL, v.Repository, strconv.FormatInt(v.StartMS, 10), strconv.FormatInt(v.EndMS, 10)), start: v.StartMS, end: v.EndMS})
+		items = append(items, normalized{id: id, task: s.ScopedID("time-task", destination, v.TaskKind, v.TaskID), repo: repo, issue: s.timeTaskIssueKey(v), source: s.ScopedID("time-revision", v.UpdatedAt, v.TaskKind, v.TaskID, v.TaskURL, v.Repository, strconv.FormatInt(v.StartMS, 10), strconv.FormatInt(v.EndMS, 10)), start: v.StartMS, end: v.EndMS})
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -139,16 +143,16 @@ func (s *Store) ImportTime(ctx context.Context, destination, actorKind, actorID 
 		return e
 	}
 	for _, v := range items {
-		var oldScope, oldTask, oldRepo, oldSource string
+		var oldScope, oldTask, oldRepo, oldIssue, oldSource string
 		var start, end int64
-		e := tx.QueryRowContext(ctx, `SELECT scope_id,task_id,repo_id,source_revision,start_ms,end_ms FROM time_entries WHERE id=?`, v.id).Scan(&oldScope, &oldTask, &oldRepo, &oldSource, &start, &end)
+		e := tx.QueryRowContext(ctx, `SELECT scope_id,task_id,repo_id,issue_id,source_revision,start_ms,end_ms FROM time_entries WHERE id=?`, v.id).Scan(&oldScope, &oldTask, &oldRepo, &oldIssue, &oldSource, &start, &end)
 		if e != nil && e != sql.ErrNoRows {
 			return result, errors.New("activitystore: time import failed")
 		}
 		if e == nil && oldScope != scope {
 			return result, errors.New("activitystore: time identity conflict")
 		}
-		changed := e == sql.ErrNoRows || oldTask != v.task || oldRepo != v.repo || oldSource != v.source || start != v.start || end != v.end
+		changed := e == sql.ErrNoRows || oldTask != v.task || oldRepo != v.repo || oldIssue != v.issue || oldSource != v.source || start != v.start || end != v.end
 		if e == sql.ErrNoRows {
 			result.Added++
 		} else if changed {
@@ -162,7 +166,7 @@ func (s *Store) ImportTime(ctx context.Context, destination, actorKind, actorID 
 				return TimeImportResult{}, errors.New("activitystore: time import failed")
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO time_entries(id,scope_id,task_id,repo_id,start_ms,end_ms,source_revision,seen_revision) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,repo_id=excluded.repo_id,start_ms=excluded.start_ms,end_ms=excluded.end_ms,source_revision=excluded.source_revision,seen_revision=excluded.seen_revision`, v.id, scope, v.task, v.repo, v.start, v.end, v.source, next); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO time_entries(id,scope_id,task_id,repo_id,issue_id,start_ms,end_ms,source_revision,seen_revision) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,repo_id=excluded.repo_id,issue_id=excluded.issue_id,start_ms=excluded.start_ms,end_ms=excluded.end_ms,source_revision=excluded.source_revision,seen_revision=excluded.seen_revision`, v.id, scope, v.task, v.repo, v.issue, v.start, v.end, v.source, next); err != nil {
 			return TimeImportResult{}, errors.New("activitystore: time import failed")
 		}
 	}

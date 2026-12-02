@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+var ErrLocalHermesSnapshotChanged = errors.New("Hermes main file changed during snapshot")
+
 type LocalHermesRow struct {
 	ID         int64
 	SessionID  string

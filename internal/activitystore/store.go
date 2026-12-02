@@ -28,7 +28,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 9
+const schemaVersion = 10
 
 type Options struct {
 	ConfigDir string
@@ -726,6 +726,27 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	if v < 10 {
+		// Source-owned context and issue keys are hashed with the local key.
+		// An agent source replacement invalidates evidence by generation.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS time_source_evidence (source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,session_id TEXT NOT NULL REFERENCES sessions(id),generation INTEGER NOT NULL,anchor_ms INTEGER NOT NULL,repo_id TEXT NOT NULL,branch_issue_id TEXT NOT NULL,PRIMARY KEY(source_id,session_id))`); e != nil {
+			return errors.New("activitystore: migration failed")
+		}
+		// Downgrade fixtures can already have the new column while carrying an
+		// earlier user_version. A genuine v9 database always needs the ALTER.
+		var hasIssueColumn int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('time_entries') WHERE name='issue_id'`).Scan(&hasIssueColumn); e != nil {
+			return errors.New("activitystore: migration failed")
+		}
+		if hasIssueColumn == 0 {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE time_entries ADD COLUMN issue_id TEXT NOT NULL DEFAULT ''`); e != nil {
+				return errors.New("activitystore: migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=10`); e != nil {
+			return errors.New("activitystore: migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1118,13 +1139,18 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 			return e
 		}
 	}
+	if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
+		return errors.New("activitystore: source time reconciliation failed")
+	}
 	if b.Replace {
+		// Retain stale context through reconciliation, then release its old
+		// session FK before deleting unclaimed parent sessions.
+		if _, e = tx.ExecContext(ctx, `DELETE FROM time_source_evidence WHERE source_id=?`, b.Source.ID); e != nil {
+			return errors.New("activitystore: replacement failed")
+		}
 		if _, e = tx.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM source_sessions WHERE session_id=sessions.id)`); e != nil {
 			return errors.New("activitystore: replacement failed")
 		}
-	}
-	if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
-		return errors.New("activitystore: source time reconciliation failed")
 	}
 	if e = tx.Commit(); e != nil {
 		return errors.New("activitystore: batch commit failed")

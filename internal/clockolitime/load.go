@@ -180,10 +180,8 @@ func taskURL(v string) (string, error) {
 			return parts[0] + "/" + parts[1], nil
 		}
 	}
-	// Noncanonical GitHub issue/PR routes must not silently become generic URLs.
-	if strings.EqualFold(u.Hostname(), "github.com") && (strings.Contains(u.Path, "/issues/") || strings.Contains(u.Path, "/pull/")) {
-		return "", errInvalid
-	}
+	// Nested GitHub pages can be valid generic URL tasks. They do not carry
+	// a verified issue repository, and github_issue/github_pr records reject them.
 	return "", nil
 }
 func parseRecord(line []byte, month, login, expectedState string) (Entry, error) {
@@ -435,11 +433,20 @@ func loadDirectory(root string, b *budget) (Snapshot, error) {
 		if !isDir(activePath) {
 			return s, errInvalid
 		}
-		files, err := readDirBounded(activePath, 1)
+		// The initialized personal branch may retain an empty scaffold file
+		// alongside its one running timer.
+		files, err := readDirBounded(activePath, 2)
 		if err != nil {
 			return s, errInvalid
 		}
 		for _, file := range files {
+			if file.Name() == ".gitkeep" && file.Type().IsRegular() {
+				placeholder, err := b.read(filepath.Join(activePath, file.Name()))
+				if err != nil || len(placeholder) != 0 {
+					return s, errInvalid
+				}
+				continue
+			}
 			if file.Name() != s.Login+".json" || !file.Type().IsRegular() {
 				return s, errInvalid
 			}
@@ -471,12 +478,19 @@ func loadDirectory(root string, b *budget) (Snapshot, error) {
 	} else if err != nil || !isDir(timesPath) {
 		return s, errInvalid
 	}
-	months, err := readDirBounded(timesPath, maxFiles)
+	months, err := readDirBounded(timesPath, maxFiles+1)
 	if err != nil {
 		return s, errInvalid
 	}
 	ids := make(map[string]bool)
 	for _, month := range months {
+		if month.Name() == ".gitkeep" && month.Type().IsRegular() {
+			placeholder, err := b.read(filepath.Join(timesPath, month.Name()))
+			if err != nil || len(placeholder) != 0 {
+				return s, errInvalid
+			}
+			continue
+		}
 		if !monthRE.MatchString(month.Name()) || !month.IsDir() || month.Type()&os.ModeSymlink != 0 {
 			return s, errInvalid
 		}

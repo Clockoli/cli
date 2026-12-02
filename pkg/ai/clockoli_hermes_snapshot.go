@@ -5,10 +5,15 @@ package ai
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 )
+
+// ErrLocalHermesSnapshotChanged identifies a transient main-file change
+// without exposing the private source path or an underlying SQLite error.
+var ErrLocalHermesSnapshotChanged = errors.New("Hermes main file changed during snapshot")
 
 // StreamLocalHermesSnapshot emits bounded candidate metadata pages from one
 // pinned read transaction. Callers must only publish completeness after nil
@@ -73,7 +78,7 @@ func streamLocalHermesSnapshotWithInfo(ctx context.Context, path string, info fu
 			return err
 		}
 		if !os.SameFile(initial, held) || !os.SameFile(initial, current) || initial.Size() != held.Size() || initial.Size() != current.Size() || !initial.ModTime().Equal(held.ModTime()) || !initial.ModTime().Equal(current.ModTime()) {
-			return fmt.Errorf("Hermes main file changed during snapshot")
+			return ErrLocalHermesSnapshotChanged
 		}
 		return nil
 	}

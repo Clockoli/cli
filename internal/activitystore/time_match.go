@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const timeAlgorithm = "temporal-v1"
+const timeAlgorithm = "structured-v2"
 const maxOverlappingTasks = 1000
 
 type TimeMatchResult struct {
@@ -76,7 +76,7 @@ func timeFailure() error                      { return errors.New("activitystore
 
 // reconcileObservation runs within the same transaction as the durable cursor.
 // Temporal coincidence alone is never evidence of a high-confidence assignment.
-func reconcileObservation(ctx context.Context, tx *sql.Tx, id string, stamp int64) error {
+func (s *Store) reconcileObservation(ctx context.Context, tx *sql.Tx, id string, stamp int64) error {
 	if _, e := tx.ExecContext(ctx, `DELETE FROM time_candidates WHERE obs_id=?`, id); e != nil {
 		return e
 	}
@@ -84,11 +84,34 @@ func reconcileObservation(ctx context.Context, tx *sql.Tx, id string, stamp int6
 	if e != nil {
 		return e
 	}
+	repoEvidence, branchIssue, e := s.timeSourceEvidence(ctx, tx, id, stamp)
+	if e != nil {
+		return e
+	}
+	filtered := tasks[:0]
 	for _, task := range tasks {
-		if _, e = tx.ExecContext(ctx, `INSERT INTO time_candidates(obs_id,task_id,method,confidence,algorithm_version) VALUES(?,?,?,?,?)`, id, task, "temporal_overlap", "low", timeAlgorithm); e != nil {
+		method, confidence := "temporal_overlap", "low"
+		if repoEvidence != "" {
+			taskRepo, taskIssue, err := s.timeTaskEvidence(ctx, tx, task, stamp)
+			if err != nil {
+				return err
+			}
+			if taskRepo != "" && taskRepo != repoEvidence || branchIssue != "" && taskIssue != "" && branchIssue != taskIssue {
+				continue // never override explicit repository/branch conflicts
+			}
+			if taskRepo == repoEvidence && taskIssue != "" {
+				method, confidence = "repository_agreement", "medium"
+				if branchIssue != "" && branchIssue == taskIssue {
+					method = "repository_branch_issue"
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `INSERT INTO time_candidates(obs_id,task_id,method,confidence,algorithm_version) VALUES(?,?,?,?,?)`, id, task, method, confidence, timeAlgorithm); e != nil {
 			return e
 		}
+		filtered = append(filtered, task)
 	}
+	tasks = filtered
 	var confirmed string
 	e = tx.QueryRowContext(ctx, `SELECT m.task_id FROM manual_decisions m WHERE m.obs_id=? AND m.action='confirm' AND EXISTS (SELECT 1 FROM time_entries t WHERE t.task_id=m.task_id)`, id).Scan(&confirmed)
 	if e != nil && e != sql.ErrNoRows {
@@ -118,6 +141,9 @@ func (s *Store) ReconcileTime(ctx context.Context, lowerMS, upperMS int64, limit
 		return out, timeFailure()
 	}
 	defer tx.Rollback()
+	// Keyset within this transaction avoids repeatedly reconsidering the
+	// already-matched prefix, including observations sharing a timestamp.
+	rollingAfterMS, rollingAfterID := lowerMS, ""
 	// Empty queued ranges also cost a database lookup. Count each range
 	// inspection against the budget so a large import cannot make one CLI
 	// invocation run without bound when agent activity is sparse.
@@ -142,7 +168,7 @@ func (s *Store) ReconcileTime(ctx context.Context, lowerMS, upperMS int64, limit
 				return TimeMatchResult{}, timeFailure()
 			}
 		} else {
-			err := tx.QueryRowContext(ctx, `SELECT o.id,o.timestamp_ms FROM observations o INDEXED BY idx_observations_time WHERE o.timestamp_ms>=? AND o.timestamp_ms<? AND NOT EXISTS(SELECT 1 FROM time_assignments a WHERE a.obs_id=o.id) ORDER BY o.timestamp_ms,o.id LIMIT 1`, lowerMS, upperMS).Scan(&id, &stamp)
+			err := tx.QueryRowContext(ctx, `SELECT o.id,o.timestamp_ms FROM observations o INDEXED BY idx_observations_time WHERE (o.timestamp_ms,o.id)>(?,?) AND o.timestamp_ms<? AND NOT EXISTS(SELECT 1 FROM time_assignments a WHERE a.obs_id=o.id) ORDER BY o.timestamp_ms,o.id LIMIT 1`, rollingAfterMS, rollingAfterID, upperMS).Scan(&id, &stamp)
 			if err == sql.ErrNoRows {
 				break
 			}
@@ -150,13 +176,15 @@ func (s *Store) ReconcileTime(ctx context.Context, lowerMS, upperMS int64, limit
 				return TimeMatchResult{}, timeFailure()
 			}
 		}
-		if e = reconcileObservation(ctx, tx, id, stamp); e != nil {
+		if e = s.reconcileObservation(ctx, tx, id, stamp); e != nil {
 			return TimeMatchResult{}, timeFailure()
 		}
 		if rangeID != "" {
 			if _, e = tx.ExecContext(ctx, `UPDATE time_ranges SET cursor_ms=?,cursor_id=? WHERE id=?`, stamp, id, rangeID); e != nil {
 				return TimeMatchResult{}, timeFailure()
 			}
+		} else {
+			rollingAfterMS, rollingAfterID = stamp, id
 		}
 		out.Processed++
 	}
@@ -232,7 +260,7 @@ func (s *Store) DecideTime(ctx context.Context, observationID, taskID, action st
 	if _, e = tx.ExecContext(ctx, `INSERT INTO time_decision_history(obs_id,previous_task_id,task_id,action,updated_ms) VALUES(?,?,?,?,?)`, observationID, previous, taskID, action, now); e != nil {
 		return timeFailure()
 	}
-	if e = reconcileObservation(ctx, tx, observationID, stamp); e != nil {
+	if e = s.reconcileObservation(ctx, tx, observationID, stamp); e != nil {
 		return timeFailure()
 	}
 	if e = tx.Commit(); e != nil {
