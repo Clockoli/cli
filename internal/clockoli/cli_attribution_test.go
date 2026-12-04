@@ -8,6 +8,42 @@ import (
 	"testing"
 )
 
+func TestMVPAndExperimentalAttributionCommandsStayDistinct(t *testing.T) {
+	var out, diag bytes.Buffer
+	if code := Run([]string{"--help"}, &out, &diag); code != 0 {
+		t.Fatalf("help exited %d: %s", code, diag.String())
+	}
+	for _, command := range []string{
+		"import --source", "enrich [--days", "match [--days", "report [--days", "candidates [--days", "explain --observation", "decide --observation",
+		"attribution index", "attribution import", "attribution reconcile", "attribution preview", "attribution run", "attribution proposals", "attribution explain", "attribution pending", "attribution usage",
+	} {
+		if !strings.Contains(out.String(), "clockoli "+command) {
+			t.Errorf("help omitted %s", command)
+		}
+	}
+	for _, tc := range []struct {
+		args   []string
+		code   int
+		output string
+	}{
+		{[]string{"report", "--db", filepath.Join(t.TempDir(), "private", "missing.db")}, 0, `"state":"uninitialized"`},
+		{[]string{"attribution", "proposals", "--db", filepath.Join(t.TempDir(), "private", "missing.db")}, 0, `"state":"unavailable"`},
+		{[]string{"import"}, 2, ""},
+		{[]string{"attribution", "import"}, 2, ""},
+		{[]string{"explain"}, 2, ""},
+		{[]string{"attribution", "explain", "--destination", "scope"}, 2, ""},
+		{[]string{"attribution", "preview"}, 2, ""},
+		{[]string{"attribution", "reconcile", "--provider", "real"}, 2, ""},
+		{[]string{"attribution", "run", "--allow-provider-context"}, 1, ""},
+	} {
+		out.Reset()
+		diag.Reset()
+		if code := Run(tc.args, &out, &diag); code != tc.code || !strings.Contains(out.String(), tc.output) {
+			t.Errorf("%q: exit=%d stdout=%q stderr=%q", tc.args, code, out.String(), diag.String())
+		}
+	}
+}
+
 func TestAttributionReadDoesNotCreatePrivateStorage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "activity.db")
 	var stdout, stderr bytes.Buffer

@@ -392,6 +392,9 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 		return errors.New("activitystore: incomplete stage")
 	}
 	id := st.SourceID
+	if err = snapshotSourceObservations(ctx, tx, id); err != nil {
+		return err
+	}
 	if err = sourceTimeSnapshot(ctx, tx, id, true, nil); err != nil {
 		return errors.New("activitystore: promotion time snapshot failed")
 	}
@@ -417,6 +420,9 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 		if _, err = tx.ExecContext(ctx, q, id); err != nil {
 			return errors.New("activitystore: promotion failed")
 		}
+	}
+	if err = reconcileSourceObservations(ctx, tx, id, true); err != nil {
+		return err
 	}
 	// INSERT OR IGNORE on a shared turn must not silently redirect its session.
 	var mismatched int

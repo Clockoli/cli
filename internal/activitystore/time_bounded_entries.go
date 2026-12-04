@@ -17,9 +17,9 @@ const maxTimeEntryScanRows = 4096
 // Neither query performs
 // DISTINCT/ORDER BY over the entire set before the LIMIT.
 func boundedTimeEntrySide(ctx context.Context, tx *sql.Tx, stamp int64, future bool) ([]string, bool, error) {
-	query := `SELECT task_id,start_ms,end_ms FROM time_entries INDEXED BY idx_time_entries_start WHERE start_ms<=? ORDER BY start_ms,id LIMIT 4097`
+	query := `SELECT t.task_id,t.start_ms,t.end_ms FROM time_entries t INDEXED BY idx_time_entries_start JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' WHERE t.start_ms<=? ORDER BY t.start_ms,t.id LIMIT 4097`
 	if future {
-		query = `SELECT task_id,start_ms,end_ms FROM time_entries INDEXED BY idx_time_entries_end WHERE end_ms>? ORDER BY end_ms,start_ms,task_id LIMIT 4097`
+		query = `SELECT t.task_id,t.start_ms,t.end_ms FROM time_entries t INDEXED BY idx_time_entries_end JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' WHERE t.end_ms>? ORDER BY t.end_ms,t.start_ms,t.task_id LIMIT 4097`
 	}
 	rows, err := tx.QueryContext(ctx, query, stamp)
 	if err != nil {

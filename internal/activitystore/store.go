@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -28,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 10
+const schemaVersion = 14
 
 type Options struct {
 	ConfigDir string
@@ -357,6 +358,11 @@ func openExisting(ctx context.Context, opts Options, writable bool) (*Store, err
 		_ = db.Close()
 		return nil, errors.New("activitystore: identity key does not match database")
 	}
+	var pending int
+	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM attribution_compaction_pending`).Scan(&pending); err != nil || pending != 0 {
+		_ = db.Close()
+		return nil, ErrUpgradeRequired
+	}
 	return s, nil
 }
 
@@ -507,6 +513,11 @@ func databaseDir(path string) error {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
+	// Zero freed FTS segments and overflow pages before replacing old text.
+	if _, err := s.db.ExecContext(ctx, `PRAGMA secure_delete=ON`); err != nil {
+		return errors.New("activitystore: secure deletion unavailable")
+	}
+
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return errors.New("activitystore: migration begin failed")
@@ -518,6 +529,20 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if v > schemaVersion {
 		return errors.New("activitystore: newer schema version")
+	}
+	// Early v11 databases may have committed the rewrite before this durable
+	// marker existed. Treat their compaction state as unknown and retry it.
+	var hasCompactionState int
+	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='attribution_compaction_pending'`).Scan(&hasCompactionState); e != nil {
+		return errors.New("activitystore: private compaction state unreadable")
+	}
+	if v >= 11 && hasCompactionState == 0 {
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE attribution_compaction_pending(id INTEGER PRIMARY KEY CHECK(id=1))`); e != nil {
+			return errors.New("activitystore: private compaction state unavailable")
+		}
+		if _, e = tx.ExecContext(ctx, `INSERT INTO attribution_compaction_pending(id) VALUES(1)`); e != nil {
+			return errors.New("activitystore: private compaction state unavailable")
+		}
 	}
 	if v < 1 {
 		for _, q := range []string{
@@ -726,6 +751,35 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	if v == 9 {
+		var hasTime int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='time_entries'`).Scan(&hasTime); e != nil {
+			return errors.New("activitystore: time schema unreadable")
+		}
+		if hasTime == 0 {
+			for _, q := range []string{
+				`CREATE TABLE IF NOT EXISTS time_scopes (id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, last_complete_revision INTEGER NOT NULL DEFAULT 0, last_import_complete INTEGER NOT NULL DEFAULT 0)`,
+				`CREATE TABLE IF NOT EXISTS time_entries (id TEXT PRIMARY KEY, scope_id TEXT NOT NULL REFERENCES time_scopes(id), task_id TEXT NOT NULL, repo_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK(end_ms>=start_ms), source_revision TEXT NOT NULL, seen_revision INTEGER NOT NULL)`,
+				`CREATE INDEX IF NOT EXISTS idx_time_entries_scope ON time_entries(scope_id,seen_revision)`,
+				`CREATE INDEX IF NOT EXISTS idx_time_entries_start ON time_entries(start_ms,id)`,
+				`CREATE INDEX IF NOT EXISTS idx_time_entries_end ON time_entries(end_ms,start_ms,task_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_time_entries_task ON time_entries(task_id)`,
+				`CREATE TABLE IF NOT EXISTS time_ranges (id TEXT PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK(end_ms>start_ms), cursor_ms INTEGER NOT NULL, cursor_id TEXT NOT NULL)`,
+				`CREATE INDEX IF NOT EXISTS idx_time_ranges_start ON time_ranges(start_ms,id)`,
+				`CREATE INDEX IF NOT EXISTS idx_observations_source ON observations(source_id,id)`,
+				`CREATE TABLE IF NOT EXISTS time_candidates (obs_id TEXT NOT NULL, task_id TEXT NOT NULL, method TEXT NOT NULL, confidence TEXT NOT NULL, algorithm_version TEXT NOT NULL, PRIMARY KEY(obs_id,task_id))`,
+				`CREATE TABLE IF NOT EXISTS time_assignments (obs_id TEXT PRIMARY KEY, task_id TEXT, status TEXT NOT NULL, method TEXT NOT NULL, confidence TEXT NOT NULL, algorithm_version TEXT NOT NULL, updated_ms INTEGER NOT NULL)`,
+				`CREATE TABLE IF NOT EXISTS manual_decisions (obs_id TEXT NOT NULL, task_id TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('confirm','reject')), updated_ms INTEGER NOT NULL, PRIMARY KEY(obs_id,task_id,action))`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_confirm ON manual_decisions(obs_id) WHERE action='confirm'`,
+				`CREATE TABLE IF NOT EXISTS time_decision_history (id INTEGER PRIMARY KEY, obs_id TEXT NOT NULL, previous_task_id TEXT, task_id TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('confirm','reject','unreject')), updated_ms INTEGER NOT NULL)`,
+				`CREATE INDEX IF NOT EXISTS idx_time_decision_history_obs ON time_decision_history(obs_id,id)`,
+			} {
+				if _, e = tx.ExecContext(ctx, q); e != nil {
+					return errors.New("activitystore: migration failed")
+				}
+			}
+		}
+	}
 	if v < 10 {
 		// Source-owned context and issue keys are hashed with the local key.
 		// An agent source replacement invalidates evidence by generation.
@@ -747,12 +801,266 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: migration failed")
 		}
 	}
+	// v10 from the MVP contains time evidence but no attribution tables.
+	// Add the independent private index without replacing its time projection.
+	var hasAttribution int
+	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='attribution_tasks'`).Scan(&hasAttribution); e != nil {
+		return errors.New("activitystore: attribution schema unreadable")
+	}
+	if hasAttribution == 0 {
+		// FTS5 is mandatory: a missing extension fails the entire migration.
+		// Content is sanitized by the caller and bounded at the write boundary.
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS attribution_activities (id TEXT PRIMARY KEY, source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE, generation INTEGER NOT NULL, fingerprint TEXT NOT NULL, offset INTEGER NOT NULL, status TEXT NOT NULL, source_size INTEGER NOT NULL, source_identity TEXT NOT NULL, text TEXT NOT NULL)`,
+			`CREATE VIRTUAL TABLE IF NOT EXISTS attribution_activity_fts USING fts5(text)`,
+			`CREATE TRIGGER IF NOT EXISTS attribution_activity_delete AFTER DELETE ON attribution_activities BEGIN DELETE FROM attribution_activity_fts WHERE rowid=old.rowid; END`,
+			`CREATE INDEX IF NOT EXISTS idx_attribution_activities_source ON attribution_activities(source_id)`,
+			`CREATE TABLE IF NOT EXISTS attribution_tasks (id TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision>0), text TEXT NOT NULL)`,
+			`CREATE VIRTUAL TABLE IF NOT EXISTS attribution_task_fts USING fts5(text)`,
+			`CREATE TRIGGER IF NOT EXISTS attribution_task_delete AFTER DELETE ON attribution_tasks BEGIN DELETE FROM attribution_task_fts WHERE rowid=old.rowid; END`,
+			`CREATE TABLE IF NOT EXISTS attribution_segments (id TEXT PRIMARY KEY, source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE, generation INTEGER NOT NULL, fingerprint TEXT NOT NULL, offset INTEGER NOT NULL, status TEXT NOT NULL, source_size INTEGER NOT NULL, source_identity TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK(end_ms>=start_ms), task_id TEXT NOT NULL REFERENCES attribution_tasks(id), task_revision INTEGER NOT NULL)`,
+			`CREATE INDEX IF NOT EXISTS idx_attribution_segments_source ON attribution_segments(source_id,generation)`,
+			`CREATE TABLE IF NOT EXISTS attribution_usage (id TEXT PRIMARY KEY, context_id TEXT NOT NULL, model_id TEXT NOT NULL, prompt_version TEXT NOT NULL, input_tokens INTEGER NOT NULL CHECK(input_tokens>=0), output_tokens INTEGER NOT NULL CHECK(output_tokens>=0))`,
+			`CREATE TABLE IF NOT EXISTS attribution_predictions (context_id TEXT NOT NULL, candidate_id TEXT NOT NULL REFERENCES attribution_tasks(id), model_id TEXT NOT NULL, prompt_version TEXT NOT NULL, task_revision INTEGER NOT NULL, choice_id TEXT NOT NULL, invocation_id TEXT NOT NULL REFERENCES attribution_usage(id), PRIMARY KEY(context_id,candidate_id,model_id,prompt_version,task_revision))`,
+			`CREATE TABLE IF NOT EXISTS attribution_overrides (context_id TEXT PRIMARY KEY, choice_id TEXT NOT NULL)`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: migration failed")
+			}
+		}
+		// An existing name is not proof of FTS support. Exercise MATCH in the
+		// same transaction, failing closed on a non-FTS impostor table.
+		for _, table := range []string{"attribution_activity_fts", "attribution_task_fts"} {
+			var count int64
+			if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE `+table+` MATCH 'migration_probe'`).Scan(&count); e != nil {
+				return errors.New("activitystore: FTS5 unavailable")
+			}
+		}
+	}
+	// An existing table name is not proof that FTS5 can execute MATCH.
+	for _, table := range []string{"attribution_activity_fts", "attribution_task_fts"} {
+		var count int64
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE `+table+` MATCH 'migration_probe'`).Scan(&count); e != nil {
+			return errors.New("activitystore: FTS5 unavailable")
+		}
+	}
+	// The Phase4A importer uses additional keyed metadata and its own scoped
+	// invalidation queue. Existing MVP records, decisions, and cursors remain.
+	for _, q := range []string{
+		`ALTER TABLE time_entries ADD COLUMN task_kind_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE time_entries ADD COLUMN url_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE time_entries ADD COLUMN issue_kind TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE time_scopes ADD COLUMN last_completeness TEXT NOT NULL DEFAULT 'partial'`,
+	} {
+		// A v10 Phase4A fixture may already have the supplemental column.
+		column := q[strings.Index(q, "ADD COLUMN ")+len("ADD COLUMN "):]
+		column = strings.Fields(column)[0]
+		table := strings.Fields(q)[2]
+		var present int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('`+table+`') WHERE name=?`, column).Scan(&present); e != nil {
+			return errors.New("activitystore: time schema unreadable")
+		}
+		if present == 0 {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: time schema migration failed")
+			}
+		}
+	}
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS time_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT,scope_id TEXT NOT NULL REFERENCES time_scopes(id) ON DELETE CASCADE,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL CHECK(end_ms>start_ms))`,
+		`CREATE INDEX IF NOT EXISTS idx_time_entries_scope_start ON time_entries(scope_id,start_ms,id)`,
+		`CREATE INDEX IF NOT EXISTS idx_time_entries_scope_end ON time_entries(scope_id,end_ms,id)`,
+	} {
+		if _, e = tx.ExecContext(ctx, q); e != nil {
+			return errors.New("activitystore: time schema migration failed")
+		}
+	}
+	if v < 11 {
+		// MVP v10 requires a source revision; Phase4A's keyed entries do not.
+		// Rebuild once to give that legacy field a harmless empty default while
+		// retaining every preexisting row and the indexes used by both readers.
+		for _, q := range []string{
+			`CREATE TABLE time_entries_next (id TEXT PRIMARY KEY,scope_id TEXT NOT NULL REFERENCES time_scopes(id),task_id TEXT NOT NULL,repo_id TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL CHECK(end_ms>=start_ms),source_revision TEXT NOT NULL DEFAULT '',seen_revision INTEGER NOT NULL,issue_id TEXT NOT NULL DEFAULT '',task_kind_id TEXT NOT NULL DEFAULT '',url_id TEXT NOT NULL DEFAULT '',issue_kind TEXT NOT NULL DEFAULT '')`,
+			`INSERT INTO time_entries_next(id,scope_id,task_id,repo_id,start_ms,end_ms,source_revision,seen_revision,issue_id,task_kind_id,url_id,issue_kind) SELECT id,scope_id,task_id,repo_id,start_ms,end_ms,source_revision,seen_revision,issue_id,task_kind_id,url_id,issue_kind FROM time_entries`,
+			`DROP TABLE time_entries`,
+			`ALTER TABLE time_entries_next RENAME TO time_entries`,
+			`CREATE INDEX idx_time_entries_scope ON time_entries(scope_id,seen_revision)`,
+			`CREATE INDEX idx_time_entries_start ON time_entries(start_ms,id)`,
+			`CREATE INDEX idx_time_entries_end ON time_entries(end_ms,start_ms,task_id)`,
+			`CREATE INDEX idx_time_entries_task ON time_entries(task_id)`,
+			`CREATE INDEX idx_time_entries_scope_start ON time_entries(scope_id,start_ms,id)`,
+			`CREATE INDEX idx_time_entries_scope_end ON time_entries(scope_id,end_ms,id)`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: time table migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS attribution_compaction_pending(id INTEGER PRIMARY KEY CHECK(id=1))`); e != nil {
+			return errors.New("activitystore: attribution migration failed")
+		}
+		if v >= 9 {
+			// Commit the recovery obligation with the private text rewrite.
+			if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO attribution_compaction_pending(id) VALUES(1)`); e != nil {
+				return errors.New("activitystore: attribution migration failed")
+			}
+		}
+		var alreadyHardened int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('attribution_overrides') WHERE name='candidate_id'`).Scan(&alreadyHardened); e != nil {
+			return errors.New("activitystore: attribution schema unavailable")
+		}
+		if alreadyHardened == 0 {
+			// Replace plaintext text and FTS shadow tables, retaining revisions,
+			// manual decisions, and the independent provider invocation ledger.
+			for _, pair := range []struct{ table, index string }{{"attribution_activities", "attribution_activity_fts"}, {"attribution_tasks", "attribution_task_fts"}} {
+				if _, err := tx.ExecContext(ctx, `DROP TABLE `+pair.index); err != nil {
+					return errors.New("activitystore: private index migration failed")
+				}
+				if _, err := tx.ExecContext(ctx, `CREATE VIRTUAL TABLE `+pair.index+` USING fts5(text)`); err != nil {
+					return errors.New("activitystore: private index migration failed")
+				}
+				type item struct {
+					row  int64
+					text string
+				}
+				var last int64
+				for {
+					rows, err := tx.QueryContext(ctx, `SELECT rowid,text FROM `+pair.table+` WHERE rowid>? ORDER BY rowid LIMIT 256`, last)
+					if err != nil {
+						return errors.New("activitystore: private text migration failed")
+					}
+					items := make([]item, 0, 256)
+					for rows.Next() {
+						var it item
+						if err = rows.Scan(&it.row, &it.text); err != nil {
+							break
+						}
+						items = append(items, it)
+					}
+					if err == nil {
+						err = rows.Err()
+					}
+					rows.Close()
+					if err != nil {
+						return errors.New("activitystore: private text migration failed")
+					}
+					if len(items) == 0 {
+						break
+					}
+					for _, it := range items {
+						if _, err = tx.ExecContext(ctx, `UPDATE `+pair.table+` SET text=? WHERE rowid=?`, s.ScopedID("attribution-text-v1", it.text), it.row); err != nil {
+							return errors.New("activitystore: private text migration failed")
+						}
+						if _, err = tx.ExecContext(ctx, `INSERT INTO `+pair.index+`(rowid,text) VALUES(?,?)`, it.row, s.lexicalIndex(it.text)); err != nil {
+							return errors.New("activitystore: private index migration failed")
+						}
+					}
+					last = items[len(items)-1].row
+				}
+			}
+			for _, q := range []string{
+				`ALTER TABLE attribution_overrides RENAME TO attribution_overrides_v10`,
+				`CREATE TABLE attribution_overrides (context_id TEXT NOT NULL,candidate_id TEXT NOT NULL,choice_id TEXT NOT NULL,PRIMARY KEY(context_id,candidate_id))`,
+				`INSERT INTO attribution_overrides(context_id,candidate_id,choice_id) SELECT context_id,choice_id,choice_id FROM attribution_overrides_v10`,
+				`DROP TABLE attribution_overrides_v10`,
+				`CREATE TRIGGER IF NOT EXISTS attribution_source_changed AFTER UPDATE OF generation,offset,fingerprint,status,source_size,source_identity ON sources WHEN old.generation!=new.generation OR old.offset!=new.offset OR old.fingerprint!=new.fingerprint OR old.status!=new.status OR old.source_size!=new.source_size OR old.source_identity!=new.source_identity BEGIN DELETE FROM attribution_activities WHERE source_id=old.source_id; DELETE FROM attribution_segments WHERE source_id=old.source_id; END`,
+				`PRAGMA user_version=11`,
+			} {
+				if _, e = tx.ExecContext(ctx, q); e != nil {
+					return errors.New("activitystore: attribution migration failed")
+				}
+			}
+		} else if _, e = tx.ExecContext(ctx, `PRAGMA user_version=11`); e != nil {
+			return errors.New("activitystore: attribution migration failed")
+		}
+	}
+	if v < 12 {
+		// Experimental decisions are append-only; references and categories are opaque.
+		// Usage remains in the independent provider invocation ledger.
+		for _, q := range []string{
+			`CREATE INDEX IF NOT EXISTS idx_time_entries_scope_start ON time_entries(scope_id,start_ms,id)`,
+			`CREATE INDEX IF NOT EXISTS idx_time_entries_scope_end ON time_entries(scope_id,end_ms,id)`,
+			`CREATE TABLE IF NOT EXISTS reconciliation_decisions (id TEXT PRIMARY KEY,evidence_id TEXT NOT NULL,context_id TEXT NOT NULL,task_id TEXT NOT NULL,candidate_id TEXT NOT NULL,candidate_set_id TEXT NOT NULL,model_id TEXT NOT NULL,prompt_version TEXT NOT NULL,algorithm_version TEXT NOT NULL,task_revision INTEGER NOT NULL,scope_id TEXT NOT NULL,scope_revision INTEGER NOT NULL,source_id TEXT NOT NULL,source_generation INTEGER NOT NULL,source_offset INTEGER NOT NULL,source_fingerprint TEXT NOT NULL,source_status TEXT NOT NULL,source_size INTEGER NOT NULL,source_identity TEXT NOT NULL,category TEXT NOT NULL,outcome TEXT NOT NULL CHECK(outcome IN ('linked','abstained')),invocation_id TEXT REFERENCES attribution_usage(id))`,
+			`CREATE INDEX IF NOT EXISTS idx_reconciliation_evidence ON reconciliation_decisions(evidence_id,context_id,task_id,candidate_id,candidate_set_id,model_id,prompt_version,algorithm_version)`,
+			`CREATE INDEX IF NOT EXISTS idx_reconciliation_source ON reconciliation_decisions(source_id,evidence_id)`,
+			`CREATE TABLE IF NOT EXISTS reconciliation_links (decision_id TEXT NOT NULL REFERENCES reconciliation_decisions(id) ON DELETE CASCADE,task_id TEXT NOT NULL,task_revision INTEGER NOT NULL,PRIMARY KEY(decision_id,task_id))`,
+			`CREATE TABLE IF NOT EXISTS reconciliation_cursors (scope_id TEXT PRIMARY KEY,scope_revision INTEGER NOT NULL,timestamp_ms INTEGER NOT NULL,evidence_id TEXT NOT NULL)`,
+			`CREATE TRIGGER IF NOT EXISTS reconciliation_observation_deleted AFTER DELETE ON observations BEGIN DELETE FROM reconciliation_decisions WHERE evidence_id=old.id; END`,
+			`CREATE TRIGGER IF NOT EXISTS reconciliation_observation_changed AFTER UPDATE ON observations BEGIN DELETE FROM reconciliation_decisions WHERE evidence_id=old.id; END`,
+			`CREATE TRIGGER IF NOT EXISTS reconciliation_source_changed AFTER UPDATE ON sources BEGIN DELETE FROM reconciliation_decisions WHERE source_id=old.source_id; END`,
+			`PRAGMA user_version=12`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: reconciliation migration failed")
+			}
+		}
+		var linksRevision int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('reconciliation_links') WHERE name='task_revision'`).Scan(&linksRevision); e != nil || linksRevision != 1 {
+			return errors.New("activitystore: reconciliation migration failed")
+		}
+	}
+	if v < 13 {
+		// Hermes EOF confirmation can update a source without changing its
+		// committed cursor. Text-only changes invalidate in the index writer.
+		for _, q := range []string{
+			`DROP TRIGGER IF EXISTS reconciliation_source_changed`,
+			`CREATE TRIGGER reconciliation_source_changed AFTER UPDATE OF generation,offset,fingerprint,status,source_size,source_identity ON sources WHEN old.generation!=new.generation OR old.offset!=new.offset OR old.fingerprint!=new.fingerprint OR old.status!=new.status OR old.source_size!=new.source_size OR old.source_identity!=new.source_identity BEGIN DELETE FROM reconciliation_decisions WHERE source_id=old.source_id; END`,
+			`PRAGMA user_version=13`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: reconciliation migration failed")
+			}
+		}
+	}
+	if v < 14 {
+		// Downgrade fixtures can carry newer columns despite an older version.
+		// Preserve already-classified provenance in that case.
+		var hasProjection int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('time_scopes') WHERE name='projection'`).Scan(&hasProjection); e != nil {
+			return errors.New("activitystore: time provenance migration failed")
+		}
+		if hasProjection == 0 {
+			// MVP v10 scopes predate Phase4A. The Phase4A writer always
+			// populates task_kind_id for a record; a complete empty Phase4A
+			// snapshot records completeness. Empty partial v13 scopes carry no
+			// distinguishing provenance; retain the MVP-safe default until the
+			// Phase4A importer stamps them on their next snapshot. Classify
+			// existing evidenced scopes once, then filter by explicit origin.
+			for _, q := range []string{
+				`ALTER TABLE time_scopes ADD COLUMN projection TEXT NOT NULL DEFAULT 'mvp' CHECK(projection IN ('mvp','phase4a'))`,
+				`UPDATE time_scopes SET projection='phase4a' WHERE EXISTS (SELECT 1 FROM time_entries e WHERE e.scope_id=time_scopes.id AND e.task_kind_id<>'') OR last_completeness='complete' OR EXISTS (SELECT 1 FROM time_invalidations i WHERE i.scope_id=time_scopes.id)`,
+			} {
+				if _, e = tx.ExecContext(ctx, q); e != nil {
+					return errors.New("activitystore: time provenance migration failed")
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=14`); e != nil {
+			return errors.New("activitystore: time provenance migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
 	}
 	if e = tx.Commit(); e != nil {
 		return errors.New("activitystore: migration commit failed")
+	}
+	var pending int
+	if e = s.db.QueryRowContext(ctx, `SELECT count(*) FROM attribution_compaction_pending`).Scan(&pending); e != nil {
+		return errors.New("activitystore: private compaction state unreadable")
+	}
+	if pending != 0 {
+		// Rewrite allocated main-file pages and truncate the migration journal.
+		if _, e = s.db.ExecContext(ctx, `VACUUM`); e != nil {
+			return errors.New("activitystore: private compaction failed")
+		}
+		var busy, log, checkpointed int
+		if e = s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &log, &checkpointed); e != nil || busy != 0 {
+			return errors.New("activitystore: private checkpoint failed")
+		}
+		if _, e = s.db.ExecContext(ctx, `DELETE FROM attribution_compaction_pending WHERE id=1`); e != nil {
+			return errors.New("activitystore: private compaction completion failed")
+		}
 	}
 	return nil
 }
@@ -939,6 +1247,9 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 	// when the published cursor is unchanged. Rollback retains it on error.
 	if _, e = tx.ExecContext(ctx, `DELETE FROM replacement_stages WHERE source_id=?`, b.Source.ID); e != nil {
 		return errors.New("activitystore: stage invalidation failed")
+	}
+	if e = snapshotSourceObservations(ctx, tx, b.Source.ID); e != nil {
+		return e
 	}
 	if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
 		return errors.New("activitystore: source time snapshot failed")
@@ -1138,6 +1449,9 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 		if e = materializeSession(ctx, tx, id); e != nil {
 			return e
 		}
+	}
+	if e = reconcileSourceObservations(ctx, tx, b.Source.ID, exists && (b.Replace || old.Generation != b.Source.Generation || old.Offset != b.Source.Offset || old.Fingerprint != b.Source.Fingerprint || old.Status != b.Source.Status || old.SourceSize != b.Source.SourceSize || old.SourceIdentity != b.Source.SourceIdentity)); e != nil {
+		return e
 	}
 	if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
 		return errors.New("activitystore: source time reconciliation failed")

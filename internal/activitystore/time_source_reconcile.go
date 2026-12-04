@@ -55,7 +55,7 @@ func reconcileSourceTime(ctx context.Context, tx *sql.Tx, s *Store, source strin
 	// not enqueue one range per historical message when no task interval can
 	// match; a later time import enqueues its interval against stored evidence.
 	var hasEntries int
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM time_entries LIMIT 1)`).Scan(&hasEntries); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM time_entries t JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' LIMIT 1)`).Scan(&hasEntries); err != nil {
 		return err
 	}
 	if hasEntries != 0 {

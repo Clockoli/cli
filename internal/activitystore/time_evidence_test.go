@@ -370,7 +370,7 @@ func TestTimeEvidenceV9MigrationAddsPerEntryIssueKey(t *testing.T) {
 		t.Fatalf("v9 row was not preserved with unknown issue: %q %v", issue, err)
 	}
 	var version int
-	if err := reopened.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+	if err := reopened.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("v9 migration version: %d %v", version, err)
 	}
 }

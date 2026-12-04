@@ -178,7 +178,7 @@ func (s *Store) timeTaskIssueKey(v TimeEntryInput) string {
 // overlapping keys are unknown rather than a reason to elevate or exclude.
 func (s *Store) timeTaskEvidence(ctx context.Context, tx *sql.Tx, taskID string, stamp int64) (string, string, error) {
 	var minRepo, maxRepo, minIssue, maxIssue string
-	err := tx.QueryRowContext(ctx, `SELECT min(repo_id),max(repo_id),min(issue_id),max(issue_id) FROM time_entries WHERE task_id=? AND start_ms<=? AND end_ms>?`, taskID, stamp, stamp).Scan(&minRepo, &maxRepo, &minIssue, &maxIssue)
+	err := tx.QueryRowContext(ctx, `SELECT min(t.repo_id),max(t.repo_id),min(t.issue_id),max(t.issue_id) FROM time_entries t JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' WHERE t.task_id=? AND t.start_ms<=? AND t.end_ms>?`, taskID, stamp, stamp).Scan(&minRepo, &maxRepo, &minIssue, &maxIssue)
 	if err != nil {
 		return "", "", err
 	}

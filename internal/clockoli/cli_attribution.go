@@ -7,10 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
 )
 
 // Attribution reads only the private normalized database. It never opens
@@ -97,4 +101,211 @@ func runTimeAttribution(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// Experimental attribution never invokes a provider. The installed provider
+// tools can read authentication files; an opt-in flag does not sandbox them.
+func runAttribution(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 2 {
+		fmt.Fprintln(stderr, "Attribution requires a subcommand")
+		return 2
+	}
+	if args[1] == "run" {
+		fmt.Fprintln(stderr, "Provider inference unavailable: credential isolation has not been verified")
+		return 1
+	}
+	if args[1] == "reconcile" {
+		return runAttributionReconcile(args[2:], stdout, stderr)
+	}
+	if args[1] == "preview" {
+		return runAttributionPreview(args[2:], stdout, stderr)
+	}
+	if args[1] == "explain" {
+		for _, arg := range args[2:] {
+			if arg == "--destination" || strings.HasPrefix(arg, "--destination=") {
+				return runAttributionPreview(args[2:], stdout, stderr)
+			}
+		}
+	}
+	if args[1] == "index" {
+		return runAttributionIndex(args[2:], stdout, stderr)
+	}
+	if args[1] == "import" {
+		return runAttributionImport(args[2:], stdout, stderr)
+	}
+	switch args[1] {
+	case "pending", "proposals", "usage", "explain":
+		return runAttributionRead(args[1], args[2:], os.Stdin, stdout, stderr)
+	default:
+		fmt.Fprintln(stderr, "Unknown attribution command")
+		return 2
+	}
+}
+
+func attributionOptions(db string) activitystore.Options {
+	opts := activitystore.Options{DBPath: db}
+	if db != "" {
+		opts.ConfigDir = filepath.Dir(db)
+	}
+	return opts
+}
+
+type attributionReport struct {
+	State       string `json:"state"`
+	Reason      string `json:"reason,omitempty"`
+	Indexed     int    `json:"indexed"`
+	AtLimit     bool   `json:"at_limit,omitempty"`
+	UsageTokens int64  `json:"provider_usage_tokens,omitempty"`
+}
+
+func attributionResult(stdout, stderr io.Writer, report attributionReport, code int) int {
+	if err := json.NewEncoder(stdout).Encode(report); err != nil {
+		fmt.Fprintln(stderr, "Unable to write attribution report")
+		return 1
+	}
+	return code
+}
+
+func runAttributionIndex(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("attribution index", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	db := flags.String("db", "", "existing private activity database")
+	harness := flags.String("harness", "", "codex or hermes")
+	path := flags.String("source", "", "explicit local source file")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *path == "" || (*harness != "codex" && *harness != "hermes") {
+		fmt.Fprintln(stderr, "Index requires --harness codex|hermes and --source PATH")
+		return 2
+	}
+	// No catalog of validated task terms exists for Hermes snippets. Returning
+	// partial is safer than guessing terms or publishing an empty 'complete' index.
+	if *harness == "hermes" {
+		return attributionResult(stdout, stderr, attributionReport{State: "unavailable", Reason: "task_catalog_required"}, 1)
+	}
+	ctx := context.Background()
+	store, err := activitystore.OpenExistingWritable(ctx, attributionOptions(*db))
+	if errors.Is(err, activitystore.ErrUninitialized) {
+		return attributionResult(stdout, stderr, attributionReport{State: "unavailable", Reason: "uninitialized"}, 1)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "Unable to open local activity storage")
+		return 1
+	}
+	defer store.Close() //nolint:errcheck
+	canonical, err := filepath.EvalSymlinks(*path)
+	if err != nil {
+		return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "source_unavailable"}, 1)
+	}
+	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: *path}
+	id, err := store.SourceID(source.Harness, source.Type, source.Path)
+	if err != nil {
+		return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "source_identity"}, 1)
+	}
+	cursor, ok, err := store.Cursor(ctx, id)
+	if err == nil && !ok && canonical != *path {
+		// Discovery canonicalizes aliases, while explicit direct collection may
+		// have used the original path. Resolve only when that source is absent.
+		source.Path = canonical
+		id, err = store.SourceID(source.Harness, source.Type, source.Path)
+		if err == nil {
+			cursor, ok, err = store.Cursor(ctx, id)
+		}
+	}
+	if err != nil || !ok || cursor.Status != "complete" || cursor.Offset != cursor.SourceSize {
+		return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "collector_incomplete"}, 1)
+	}
+	// Read from zero to reconstruct lifecycle across page boundaries. The
+	// accepted prefix is private until EOF and exact collector-cursor equality.
+	var records []ai.CodexDirectUserRecord
+	readCursor := ai.ClockoliJSONLCursor{}
+	for {
+		read, readErr := ai.ReadCodexDirectUserContext(ctx, source, readCursor)
+		if read.Reset || read.Cursor == (ai.ClockoliJSONLCursor{}) && readErr != nil || len(records)+len(read.Records) > 10000 {
+			return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "source_read_or_limit"}, 1)
+		}
+		records = append(records, read.Records...)
+		if readErr != nil && !errors.Is(readErr, ai.ErrClockoliJSONLBudget) || read.Partial && readErr == nil {
+			return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "source_read_or_limit"}, 1)
+		}
+		if !read.Partial && readErr == nil {
+			readCursor = read.Cursor
+			break
+		}
+		if read.Cursor == readCursor || read.Cursor.Offset <= readCursor.Offset {
+			return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "source_read_or_limit"}, 1)
+		}
+		readCursor = read.Cursor
+	}
+	if readCursor.Offset != cursor.Offset || readCursor.SourceSize != cursor.SourceSize || readCursor.PrefixSHA256 != cursor.Fingerprint || readCursor.SourceID != cursor.SourceIdentity {
+		return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "collector_cursor_mismatch"}, 1)
+	}
+	contexts := ai.CodexDirectUserContexts(id, records)
+	if len(contexts) > 10000 {
+		return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "index_limit"}, 1)
+	}
+	items := make([]activitystore.IndexedActivity, 0, len(contexts))
+	for _, item := range contexts {
+		// Offset identifies one source-owned native message; source and type
+		// domain separation prevents cross-source or cross-entity collisions.
+		items = append(items, activitystore.IndexedActivity{ID: store.ScopedID("attribution-codex-user", id, strconv.FormatInt(item.Offset, 10)), Text: item.Text})
+	}
+	if err := store.ReplaceIndexedActivities(ctx, id, cursor, items); err != nil {
+		return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "index_conflict_or_invalid"}, 1)
+	}
+	return attributionResult(stdout, stderr, attributionReport{State: "complete", Indexed: len(items)}, 0)
+}
+
+func runAttributionRead(command string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("attribution "+command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	db := flags.String("db", "", "existing private activity database")
+	queryStdin := flags.Bool("query-stdin", false, "read one private search term from standard input")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || (command != "pending" && *queryStdin) {
+		fmt.Fprintln(stderr, "Invalid attribution read arguments")
+		return 2
+	}
+	query := ""
+	if *queryStdin {
+		data, err := io.ReadAll(io.LimitReader(stdin, 259))
+		if err != nil || len(data) > 258 {
+			fmt.Fprintln(stderr, "Invalid private search input")
+			return 2
+		}
+		query = strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+		if query == "" || len(query) > 256 || strings.ContainsAny(query, "\r\n") {
+			fmt.Fprintln(stderr, "Invalid private search input")
+			return 2
+		}
+	}
+	ctx := context.Background()
+	store, err := activitystore.OpenExisting(ctx, attributionOptions(*db))
+	if errors.Is(err, activitystore.ErrUninitialized) {
+		return attributionResult(stdout, stderr, attributionReport{State: "unavailable", Reason: "uninitialized"}, 0)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "Unable to read local activity storage")
+		return 1
+	}
+	defer store.Close() //nolint:errcheck
+	if command == "usage" {
+		total, err := store.AttributionUsageTotal(ctx)
+		if err == nil {
+			return attributionResult(stdout, stderr, attributionReport{State: "complete", UsageTokens: total}, 0)
+		}
+	} else if command == "pending" {
+		var items []activitystore.IndexedActivity
+		if query == "" {
+			items, err = store.ListActivities(ctx, 100)
+		} else {
+			items, err = store.SearchActivities(ctx, query, 100)
+		}
+		if err == nil {
+			return attributionResult(stdout, stderr, attributionReport{State: "partial", Reason: "assignments_unavailable", Indexed: len(items), AtLimit: len(items) == 100}, 0)
+		}
+	} else {
+		// There is no automatic prediction workflow. A valid schema is not
+		// proof that proposals or explanations have been generated.
+		return attributionResult(stdout, stderr, attributionReport{State: "unavailable", Reason: "inference_disabled"}, 0)
+	}
+	fmt.Fprintln(stderr, "Unable to read attribution data")
+	return 1
 }

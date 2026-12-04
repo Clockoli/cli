@@ -5,6 +5,8 @@ package activitystore
 import (
 	"context"
 	"errors"
+
+	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
 var ErrConflict = errors.New("activitystore: cursor conflict")
@@ -108,6 +110,93 @@ type Batch struct {
 	Outcome      ScanOutcome
 }
 
+type TimeImportScope struct {
+	Destination            string
+	StorageLogin           string
+	ActorKind              string
+	ActorID                string
+	CompleteIndexValidated bool
+}
+type TimeInvalidation struct {
+	ID             int64
+	ScopeID        string
+	StartMS, EndMS int64
+}
+
+func (*Store) ImportClockoliSnapshot(context.Context, TimeImportScope, clockolitime.AttributionSnapshot) error {
+	return errUnsupported
+}
+func (*Store) ListTimeInvalidations(context.Context, int) ([]TimeInvalidation, error) {
+	return nil, errUnsupported
+}
+func (*Store) AckTimeInvalidations(context.Context, []int64) error { return errUnsupported }
+
+type ReconciliationDecision struct {
+	ID, EvidenceID, ContextID, TaskID, CandidateID, CandidateSetID string      `json:"-"`
+	ModelID, PromptVersion, AlgorithmVersion                       string      `json:"-"`
+	TaskRevision                                                   int64       `json:"-"`
+	ScopeID                                                        string      `json:"-"`
+	ScopeRevision                                                  int64       `json:"-"`
+	SourceID                                                       string      `json:"-"`
+	SourceCursor                                                   CursorState `json:"-"`
+	Category                                                       string      `json:"category"`
+	Outcome                                                        string      `json:"outcome"`
+	InvocationID                                                   string      `json:"-"`
+	Links                                                          []string    `json:"-"`
+}
+type ReconciliationObservation struct {
+	ID           string      `json:"-"`
+	TimestampMS  int64       `json:"-"`
+	SourceID     string      `json:"-"`
+	SourceCursor CursorState `json:"-"`
+	Role, Kind   string      `json:"-"`
+}
+type ReconciliationTimeEntry struct {
+	ID, TaskID     string `json:"-"`
+	StartMS, EndMS int64  `json:"-"`
+}
+type ReconciliationCursor struct {
+	ScopeID       string `json:"-"`
+	ScopeRevision int64  `json:"-"`
+	TimestampMS   int64  `json:"-"`
+	EvidenceID    string `json:"-"`
+}
+
+func (*Store) ReadReconciliationCursor(context.Context, string) (ReconciliationCursor, bool, error) {
+	return ReconciliationCursor{}, false, errUnsupported
+}
+func (*Store) AdvanceReconciliationCursor(context.Context, *ReconciliationCursor, ReconciliationCursor) error {
+	return errUnsupported
+}
+
+func (*Store) SaveReconciliationDecision(context.Context, ReconciliationDecision, int64) error {
+	return errUnsupported
+}
+func (*Store) PublishReconciliationBatch(context.Context, string, []ReconciliationDecision, int64) error {
+	return errUnsupported
+}
+func (*Store) ListReconciliationDecisions(context.Context, string, int) ([]ReconciliationDecision, bool, error) {
+	return nil, false, errUnsupported
+}
+func (*Store) TimeScopeRevision(context.Context, string) (int64, bool, error) {
+	return 0, false, errUnsupported
+}
+func (*Store) AckReconciledTimeInvalidations(context.Context, string, int64, string, CursorState) error {
+	return errUnsupported
+}
+func (*Store) ListReconciliationObservations(context.Context, int64, string, int) ([]ReconciliationObservation, error) {
+	return nil, errUnsupported
+}
+func (*Store) ReconciliationDecision(context.Context, ReconciliationDecision) (ReconciliationDecision, bool, error) {
+	return ReconciliationDecision{}, false, errUnsupported
+}
+func (*Store) ReconciliationEvidence(context.Context, string, int64, int64, int) ([]ReconciliationObservation, []ReconciliationTimeEntry, error) {
+	return nil, nil, errUnsupported
+}
+func (*Store) ReconciliationIntervals(context.Context, string, int64, int) ([]ReconciliationTimeEntry, error) {
+	return nil, errUnsupported
+}
+
 func Open(context.Context, Options) (*Store, error)         { return nil, errUnsupported }
 func OpenExisting(context.Context, Options) (*Store, error) { return nil, errUnsupported }
 func OpenExistingWritable(context.Context, Options) (*Store, error) {
@@ -124,6 +213,103 @@ func (*Store) Cursor(context.Context, string) (CursorState, bool, error) {
 	return CursorState{}, false, errUnsupported
 }
 func (*Store) Apply(context.Context, Batch) error { return errUnsupported }
+
+type IndexedActivity struct {
+	ID   string `json:"id"`
+	Text string `json:"-"`
+}
+type RankedActivityHit struct {
+	IndexedActivity
+	Rank  int
+	Score float64
+	Exact bool
+}
+type AttributionTask struct {
+	ID       string `json:"id"`
+	Revision int64  `json:"revision"`
+	Text     string `json:"-"`
+}
+type RankedTaskHit struct {
+	AttributionTask
+	Rank  int
+	Score float64
+	Exact bool
+}
+type AttributionSegment struct {
+	ID           string `json:"id"`
+	SourceID     string `json:"source_id"`
+	StartMS      int64  `json:"start_ms"`
+	EndMS        int64  `json:"end_ms"`
+	TaskID       string `json:"task_id"`
+	TaskRevision int64  `json:"task_revision"`
+}
+type AttributionPrediction struct {
+	ContextID     string `json:"context_id"`
+	CandidateID   string `json:"candidate_id"`
+	ModelID       string `json:"model_id"`
+	PromptVersion string `json:"prompt_version"`
+	TaskRevision  int64  `json:"task_revision"`
+	ChoiceID      string `json:"choice_id"`
+	Manual        bool   `json:"manual"`
+}
+type AttributionInvocation struct {
+	ID            string
+	ContextID     string
+	ModelID       string
+	PromptVersion string
+	InputTokens   int64
+	OutputTokens  int64
+	Predictions   []AttributionPrediction
+}
+
+func (*Store) ReplaceIndexedActivities(context.Context, string, CursorState, []IndexedActivity) error {
+	return errUnsupported
+}
+func (*Store) ListActivities(context.Context, int) ([]IndexedActivity, error) {
+	return nil, errUnsupported
+}
+func (*Store) SearchActivities(context.Context, string, int) ([]IndexedActivity, error) {
+	return nil, errUnsupported
+}
+func (*Store) SearchRankedActivities(context.Context, string, int, []string) ([]RankedActivityHit, bool, error) {
+	return nil, false, errUnsupported
+}
+func (*Store) UpsertAttributionTask(context.Context, AttributionTask, int64) (int64, error) {
+	return 0, errUnsupported
+}
+func (*Store) AttributionTaskRevision(context.Context, string) (int64, bool, error) {
+	return 0, false, errUnsupported
+}
+func (*Store) ListAttributionTasks(context.Context, int) ([]AttributionTask, error) {
+	return nil, errUnsupported
+}
+func (*Store) SearchAttributionTasks(context.Context, string, int) ([]AttributionTask, error) {
+	return nil, errUnsupported
+}
+func (*Store) SearchRankedAttributionTasks(context.Context, string, int, []string) ([]RankedTaskHit, bool, error) {
+	return nil, false, errUnsupported
+}
+func (*Store) ReplaceAttributionSegments(context.Context, string, CursorState, []AttributionSegment) error {
+	return errUnsupported
+}
+func (*Store) ListAttributionSegments(context.Context, int) ([]AttributionSegment, error) {
+	return nil, errUnsupported
+}
+func (*Store) SaveAttributionInvocation(context.Context, AttributionInvocation) error {
+	return errUnsupported
+}
+func (*Store) SetAttributionOverride(context.Context, string, string) error { return errUnsupported }
+func (*Store) SetAttributionCandidateOverride(context.Context, string, string, string) error {
+	return errUnsupported
+}
+func (*Store) ClearAttributionOverride(context.Context, string) error { return errUnsupported }
+func (*Store) ClearAttributionCandidateOverride(context.Context, string, string) error {
+	return errUnsupported
+}
+func (*Store) AttributionDecision(context.Context, AttributionPrediction) (AttributionPrediction, bool, error) {
+	return AttributionPrediction{}, false, errUnsupported
+}
+func (*Store) AttributionUsageTotal(context.Context) (int64, error) { return 0, errUnsupported }
 
 type StagedReplacement struct {
 	SourceID string      `json:"-"`

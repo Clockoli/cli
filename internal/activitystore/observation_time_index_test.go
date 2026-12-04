@@ -16,6 +16,11 @@ import (
 // rather than merely lowering user_version, to exercise a genuine v7 schema.
 func downgradeObservationsToV7(t *testing.T, s *Store) {
 	t.Helper()
+	for _, table := range []string{"attribution_activity_fts", "attribution_activities", "attribution_task_fts", "attribution_segments", "attribution_usage", "attribution_predictions", "attribution_overrides", "attribution_tasks"} {
+		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := s.db.Exec(`DROP INDEX IF EXISTS idx_observations_time`); err != nil {
 		t.Fatal(err)
 	}

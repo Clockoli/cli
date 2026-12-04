@@ -113,7 +113,7 @@ func (s *Store) reconcileObservation(ctx context.Context, tx *sql.Tx, id string,
 	}
 	tasks = filtered
 	var confirmed string
-	e = tx.QueryRowContext(ctx, `SELECT m.task_id FROM manual_decisions m WHERE m.obs_id=? AND m.action='confirm' AND EXISTS (SELECT 1 FROM time_entries t WHERE t.task_id=m.task_id)`, id).Scan(&confirmed)
+	e = tx.QueryRowContext(ctx, `SELECT m.task_id FROM manual_decisions m WHERE m.obs_id=? AND m.action='confirm' AND EXISTS (SELECT 1 FROM time_entries t JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' WHERE t.task_id=m.task_id)`, id).Scan(&confirmed)
 	if e != nil && e != sql.ErrNoRows {
 		return e
 	}
@@ -224,7 +224,7 @@ func (s *Store) DecideTime(ctx context.Context, observationID, taskID, action st
 	}
 	now := time.Now().UnixMilli()
 	var exists int
-	if e = tx.QueryRowContext(ctx, `SELECT 1 FROM time_entries WHERE task_id=? LIMIT 1`, taskID).Scan(&exists); e != nil {
+	if e = tx.QueryRowContext(ctx, `SELECT 1 FROM time_entries t JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' WHERE t.task_id=? LIMIT 1`, taskID).Scan(&exists); e != nil {
 		// An orphaned veto remains reversible after its time entry is removed.
 		if action != "unreject" && action != "clear-rejection" {
 			return errors.New("activitystore: unknown task")
@@ -398,7 +398,7 @@ func (s *Store) TimeReport(ctx context.Context, lowerMS, upperMS int64) (TimeRep
 		return TimeReport{}, timeFailure()
 	}
 	// Interval intersection is human tracked time, not inferred agent effort.
-	e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(min(end_ms,?)-max(start_ms,?)),0) FROM time_entries WHERE start_ms<? AND end_ms>?`, upperMS, lowerMS, upperMS, lowerMS).Scan(&out.HumanTimeMS)
+	e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(min(t.end_ms,?)-max(t.start_ms,?)),0) FROM time_entries t JOIN time_scopes s ON s.id=t.scope_id AND s.projection='mvp' WHERE t.start_ms<? AND t.end_ms>?`, upperMS, lowerMS, upperMS, lowerMS).Scan(&out.HumanTimeMS)
 	if e != nil {
 		return TimeReport{}, timeFailure()
 	}
@@ -416,7 +416,7 @@ func (s *Store) TimeReport(ctx context.Context, lowerMS, upperMS int64) (TimeRep
 	}
 	out.PendingRanges = queued
 	out.Partial = out.Partial || queued > 0
-	if e = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN last_import_complete=0 THEN 1 ELSE 0 END),0) FROM time_scopes`).Scan(&out.ScopeCount, &out.IncompleteScopeCount); e != nil {
+	if e = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN last_import_complete=0 THEN 1 ELSE 0 END),0) FROM time_scopes WHERE projection='mvp'`).Scan(&out.ScopeCount, &out.IncompleteScopeCount); e != nil {
 		return TimeReport{}, timeFailure()
 	}
 	out.Partial = out.Partial || out.IncompleteScopeCount > 0
