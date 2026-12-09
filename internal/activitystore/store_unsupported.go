@@ -142,6 +142,8 @@ type ReconciliationDecision struct {
 	Category                                                       string      `json:"category"`
 	Outcome                                                        string      `json:"outcome"`
 	InvocationID                                                   string      `json:"-"`
+	InvocationContextID                                            string      `json:"-"`
+	OverrideContextID, OverrideChoiceID                            string      `json:"-"`
 	Links                                                          []string    `json:"-"`
 }
 type ReconciliationObservation struct {
@@ -154,6 +156,14 @@ type ReconciliationObservation struct {
 type ReconciliationTimeEntry struct {
 	ID, TaskID     string `json:"-"`
 	StartMS, EndMS int64  `json:"-"`
+}
+type ReconciliationCandidateSet struct {
+	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
+	ExpectedVersion                                               int64                    `json:"-"`
+	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
+	SourceCursor                                                  CursorState              `json:"-"`
+	ScopeRevision                                                 int64                    `json:"-"`
+	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
 type ReconciliationCursor struct {
 	ScopeID       string `json:"-"`
@@ -175,6 +185,22 @@ func (*Store) SaveReconciliationDecision(context.Context, ReconciliationDecision
 func (*Store) PublishReconciliationBatch(context.Context, string, []ReconciliationDecision, int64) error {
 	return errUnsupported
 }
+func (*Store) PublishReconciliationCandidateSet(context.Context, ReconciliationCandidateSet) error {
+	return errUnsupported
+}
+func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
+	return 0, errUnsupported
+}
+
+type ReconciliationPublication struct {
+	EvidenceID string `json:"-"`
+	Version    int64  `json:"-"`
+}
+
+func (*Store) ListCurrentReconciliationPublications(context.Context, string, string, string, string, string) ([]ReconciliationPublication, error) {
+	return nil, errUnsupported
+}
+func (*Store) ReconciliationInvocationContext(ReconciliationDecision) string { return "" }
 func (*Store) ListReconciliationDecisions(context.Context, string, int) ([]ReconciliationDecision, bool, error) {
 	return nil, false, errUnsupported
 }
@@ -289,14 +315,40 @@ func (*Store) SearchAttributionTasks(context.Context, string, int) ([]Attributio
 func (*Store) SearchRankedAttributionTasks(context.Context, string, int, []string) ([]RankedTaskHit, bool, error) {
 	return nil, false, errUnsupported
 }
+func (*Store) SearchRankedAttributionTasksEligible(context.Context, string, int, []string) ([]RankedTaskHit, bool, error) {
+	return nil, false, errUnsupported
+}
 func (*Store) ReplaceAttributionSegments(context.Context, string, CursorState, []AttributionSegment) error {
 	return errUnsupported
 }
 func (*Store) ListAttributionSegments(context.Context, int) ([]AttributionSegment, error) {
 	return nil, errUnsupported
 }
+
+type AttributionBatch struct {
+	ID, ContextID, ModelID, PromptVersion string
+	InputTokens, OutputTokens             int64
+	Cases                                 []AttributionBatchCase
+}
+type AttributionBatchCase struct {
+	ID     string
+	Offers []AttributionBatchOffer
+}
+type AttributionBatchOffer struct {
+	TaskID       string
+	TaskRevision int64
+	ChoiceID     string
+}
+
+func (*Store) SaveAttributionBatch(context.Context, AttributionBatch) error { return errUnsupported }
+func (*Store) ReadAttributionBatch(context.Context, AttributionBatch) (AttributionBatch, bool, error) {
+	return AttributionBatch{}, false, errUnsupported
+}
 func (*Store) SaveAttributionInvocation(context.Context, AttributionInvocation) error {
 	return errUnsupported
+}
+func (*Store) ReconciliationInvocation(context.Context, string, string, string, []AttributionPrediction) (AttributionInvocation, bool, error) {
+	return AttributionInvocation{}, false, errUnsupported
 }
 func (*Store) SetAttributionOverride(context.Context, string, string) error { return errUnsupported }
 func (*Store) SetAttributionCandidateOverride(context.Context, string, string, string) error {

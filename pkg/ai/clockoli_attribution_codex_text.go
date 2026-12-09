@@ -173,19 +173,19 @@ func readCodexDirectUserContextWithReader(ctx context.Context, source LocalActiv
 		case event.Type == "event_msg" && (event.Payload.Type == "task_started" || event.Payload.Type == "task_complete" || event.Payload.Type == "turn_aborted"):
 			r.Kind, r.TurnID = event.Payload.Type, event.Payload.TurnID
 		case event.Type == "response_item" && event.Payload.Type == "message" && event.Payload.Role == "user":
+			r.Kind = "message"
 			if len(event.Payload.Content) != 1 || event.Payload.Content[0].Type != "input_text" {
-				return nil
+				break // Non-text input has an identity but no safe excerpt.
 			}
 			if codexExcludedUserText(event.Payload.Content[0].Text) {
-				return nil
+				break // Keep the collector identity, never the synthetic text.
 			}
-			r.Kind = "message"
 			r.Text, r.ActionReferences, r.Truncated = codexDirectExcerptWithRefs(event.Payload.Content[0].Text)
 		case event.Type == "event_msg" && event.Payload.Type == "user_message":
-			if codexExcludedUserText(event.Payload.Message) {
-				return nil
-			}
 			r.Kind = "message"
+			if codexExcludedUserText(event.Payload.Message) {
+				break
+			}
 			r.Text, r.ActionReferences, r.Truncated = codexDirectExcerptWithRefs(event.Payload.Message)
 		default:
 			return nil
@@ -320,7 +320,9 @@ func codexDirectExcerptWithRefs(text string) (string, []string, bool) {
 		}
 		parts = append(parts, string(runes))
 	}
-	joined := strings.Join(parts, " ")
+	// Preserve selected-clause boundaries so the downstream task-scope gate
+	// can discard unrelated clauses instead of forwarding the whole excerpt.
+	joined := strings.Join(parts, "\n")
 	if utf8.RuneCountInString(joined) > 1024 {
 		partial = true
 	}

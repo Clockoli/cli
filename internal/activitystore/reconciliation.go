@@ -25,7 +25,145 @@ type ReconciliationDecision struct {
 	Category                                                       string      `json:"category"`
 	Outcome                                                        string      `json:"outcome"`
 	InvocationID                                                   string      `json:"-"` // Existing invocation ledger row; never duplicated per link.
+	InvocationContextID                                            string      `json:"-"` // Transient exact ledger context, not persisted in the decision.
+	OverrideContextID, OverrideChoiceID                            string      `json:"-"` // Transient manual-choice CAS; empty choice requires absence.
 	Links                                                          []string    `json:"-"`
+}
+
+// ReconciliationCandidateSet is a complete logical offer set. ExpectedVersion
+// is the version read before preparation (zero if absent); exact retries are
+// idempotent, while stale versions conflict. Empty decisions supersede too.
+type ReconciliationCandidateSet struct {
+	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
+	ExpectedVersion                                               int64                    `json:"-"`
+	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
+	SourceCursor                                                  CursorState              `json:"-"`
+	ScopeRevision                                                 int64                    `json:"-"`
+	Decisions                                                     []ReconciliationDecision `json:"-"`
+}
+
+func validCandidateSetKey(p ReconciliationCandidateSet) bool {
+	return digest(p.ScopeID) && digest(p.EvidenceID) && validLabel(p.AlgorithmVersion) && validLabel(p.ModelID) && validLabel(p.PromptVersion)
+}
+
+// ReconciliationCandidateSetVersion returns zero when no version exists.
+func (s *Store) ReconciliationCandidateSetVersion(ctx context.Context, p ReconciliationCandidateSet) (int64, error) {
+	if !validCandidateSetKey(p) {
+		return 0, errors.New("activitystore: invalid candidate set key")
+	}
+	var version int64
+	err := s.db.QueryRowContext(ctx, `SELECT version FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, p.ScopeID, p.EvidenceID, p.AlgorithmVersion, p.ModelID, p.PromptVersion).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, errors.New("activitystore: candidate set version read failed")
+	}
+	return version, nil
+}
+
+// ReconciliationPublication is the current version for one keyed evidence ID.
+// An empty publication is included; unversioned decisions are not publications.
+type ReconciliationPublication struct {
+	EvidenceID string `json:"-"`
+	Version    int64  `json:"-"`
+}
+
+// ListCurrentReconciliationPublications returns all versioned publications for
+// live evidence owned by the exact complete source and complete time scope.
+// It reads in a single snapshot, pages by evidence ID, and fails (without a
+// partial result) above 8192 entries or if legacy unversioned rows exist for
+// this source/scope/algorithm/model/prompt. Never infer absence after an error.
+func (s *Store) ListCurrentReconciliationPublications(ctx context.Context, sourceID, scopeID, algorithmVersion, modelID, promptVersion string) ([]ReconciliationPublication, error) {
+	if !digest(sourceID) || !digest(scopeID) || !validLabel(algorithmVersion) || !validLabel(modelID) || !validLabel(promptVersion) {
+		return nil, errors.New("activitystore: invalid reconciliation publication list")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, errors.New("activitystore: reconciliation begin failed")
+	}
+	defer tx.Rollback()
+	var sourceStatus, completeness string
+	if err = tx.QueryRowContext(ctx, `SELECT status FROM sources WHERE source_id=?`, sourceID).Scan(&sourceStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrConflict
+		}
+		return nil, errors.New("activitystore: source read failed")
+	}
+	if err = tx.QueryRowContext(ctx, `SELECT last_completeness FROM time_scopes WHERE id=?`, scopeID).Scan(&completeness); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrConflict
+		}
+		return nil, errors.New("activitystore: scope read failed")
+	}
+	if sourceStatus != "complete" || completeness != "complete" {
+		return nil, ErrConflict
+	}
+	var legacy int
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN observations o ON o.id=d.evidence_id AND o.source_id=? WHERE d.source_id=? AND d.scope_id=? AND d.algorithm_version=? AND d.model_id=? AND d.prompt_version=? AND NOT EXISTS (SELECT 1 FROM reconciliation_publications p WHERE p.scope_id=d.scope_id AND p.evidence_id=d.evidence_id AND p.algorithm_version=d.algorithm_version AND p.model_id=d.model_id AND p.prompt_version=d.prompt_version AND p.candidate_set_id=d.candidate_set_id AND p.context_id=d.context_id))`, sourceID, sourceID, scopeID, algorithmVersion, modelID, promptVersion).Scan(&legacy); err != nil {
+		return nil, errors.New("activitystore: reconciliation publication read failed")
+	}
+	if legacy != 0 {
+		return nil, ErrConflict
+	}
+	const pageSize, maxPublications = 100, 8192
+	result := make([]ReconciliationPublication, 0)
+	after := ""
+	for {
+		rows, e := tx.QueryContext(ctx, `SELECT p.evidence_id,p.version FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id AND o.source_id=? WHERE p.scope_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=? AND p.evidence_id>? ORDER BY p.evidence_id LIMIT ?`, sourceID, scopeID, algorithmVersion, modelID, promptVersion, after, pageSize)
+		if e != nil {
+			return nil, errors.New("activitystore: reconciliation publication read failed")
+		}
+		page := 0
+		for rows.Next() {
+			var p ReconciliationPublication
+			if e = rows.Scan(&p.EvidenceID, &p.Version); e != nil {
+				break
+			}
+			result = append(result, p)
+			page++
+			if len(result) > maxPublications {
+				e = ErrConflict
+				break
+			}
+			after = p.EvidenceID
+		}
+		if e == nil {
+			e = rows.Err()
+		}
+		rows.Close()
+		if e != nil {
+			if errors.Is(e, ErrConflict) {
+				return nil, ErrConflict
+			}
+			return nil, errors.New("activitystore: reconciliation publication read failed")
+		}
+		if page < pageSize {
+			break
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, errors.New("activitystore: reconciliation publication read failed")
+	}
+	return result, nil
+}
+
+// PublishReconciliationCandidateSet atomically replaces every derived row for
+// this exact key. Do not split a logical set into multiple calls.
+func (s *Store) PublishReconciliationCandidateSet(ctx context.Context, p ReconciliationCandidateSet) error {
+	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 1 || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
+		return errors.New("activitystore: invalid candidate set")
+	}
+	seenID := make(map[string]bool, len(p.Decisions))
+	seenCandidate := make(map[string]bool, len(p.Decisions))
+	for _, d := range p.Decisions {
+		if !validReconciliation(d) || d.ScopeID != p.ScopeID || d.EvidenceID != p.EvidenceID || d.AlgorithmVersion != p.AlgorithmVersion || d.ModelID != p.ModelID || d.PromptVersion != p.PromptVersion || d.CandidateSetID != p.CandidateSetID || d.ContextID != p.ContextID || d.SourceID != p.SourceID || d.SourceCursor != p.SourceCursor || d.ScopeRevision != p.ScopeRevision || seenID[d.ID] || seenCandidate[d.CandidateID] {
+			return errors.New("activitystore: invalid candidate set decisions")
+		}
+		seenID[d.ID] = true
+		seenCandidate[d.CandidateID] = true
+	}
+	return s.publishReconciliationBatch(ctx, p.ScopeID, p.Decisions, 0, true, &p)
 }
 
 type ReconciliationObservation struct {
@@ -50,6 +188,12 @@ func validReconciliation(d ReconciliationDecision) bool {
 	if d.InvocationID != "" && !digest(d.InvocationID) {
 		return false
 	}
+	if d.InvocationContextID != "" && (d.InvocationID == "" || !digest(d.InvocationContextID)) {
+		return false
+	}
+	if d.OverrideContextID != "" && !digest(d.OverrideContextID) || d.OverrideChoiceID != "" && (d.OverrideContextID == "" || !digest(d.OverrideChoiceID)) {
+		return false
+	}
 	seen := map[string]bool{}
 	for _, v := range d.Links {
 		if !digest(v) || seen[v] {
@@ -60,6 +204,13 @@ func validReconciliation(d ReconciliationDecision) bool {
 	return true
 }
 
+// ReconciliationInvocationContext binds inference to immutable publication
+// preconditions without storing source or task text.
+func (s *Store) ReconciliationInvocationContext(d ReconciliationDecision) string {
+	c := d.SourceCursor
+	return s.ScopedID("reconcile-publication-context-v1", d.ContextID, d.CandidateSetID, d.ScopeID, strconv.FormatInt(d.ScopeRevision, 10), d.SourceID, strconv.FormatInt(c.Generation, 10), strconv.FormatInt(c.Offset, 10), c.Fingerprint, c.Status, strconv.FormatInt(c.SourceSize, 10), c.SourceIdentity, d.AlgorithmVersion)
+}
+
 // SaveReconciliationDecision atomically publishes one immutable decision and
 // consumes exactly one scoped invalidation. A conflict leaves both unchanged.
 // Invocation usage must have been written once by SaveAttributionInvocation.
@@ -67,7 +218,7 @@ func (s *Store) SaveReconciliationDecision(ctx context.Context, d Reconciliation
 	if !validReconciliation(d) || invalidationID <= 0 {
 		return errors.New("activitystore: invalid reconciliation decision")
 	}
-	return s.publishReconciliationBatch(ctx, d.ScopeID, []ReconciliationDecision{d}, invalidationID, false)
+	return s.publishReconciliationBatch(ctx, d.ScopeID, []ReconciliationDecision{d}, invalidationID, false, nil)
 }
 
 // PublishReconciliationBatch validates every row before writing any decision.
@@ -75,18 +226,23 @@ func (s *Store) SaveReconciliationDecision(ctx context.Context, d Reconciliation
 // detached from its intended actor scope. Zero invalidation means a historical
 // sweep; exact replays are harmless and never create another invocation row.
 func (s *Store) PublishReconciliationBatch(ctx context.Context, scopeID string, decisions []ReconciliationDecision, invalidationID int64) error {
-	return s.publishReconciliationBatch(ctx, scopeID, decisions, invalidationID, true)
+	return s.publishReconciliationBatch(ctx, scopeID, decisions, invalidationID, true, nil)
 }
 
-func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, decisions []ReconciliationDecision, invalidationID int64, allowReplay bool) error {
-	if !digest(scopeID) || len(decisions) > 100 || invalidationID < 0 {
+func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, decisions []ReconciliationDecision, invalidationID int64, allowReplay bool, publication *ReconciliationCandidateSet) error {
+	if !digest(scopeID) || publication == nil && len(decisions) > 100 || invalidationID < 0 {
 		return errors.New("activitystore: invalid reconciliation batch")
 	}
 	seen := make(map[string]bool, len(decisions))
+	contexts := make(map[string]struct{ set, context string }, len(decisions))
 	for _, d := range decisions {
 		if !validReconciliation(d) || d.ScopeID != scopeID || seen[d.ID] {
 			return errors.New("activitystore: invalid reconciliation batch")
 		}
+		if prior, ok := contexts[d.EvidenceID]; ok && (prior.set != d.CandidateSetID || prior.context != d.ContextID) {
+			return errors.New("activitystore: mixed evidence candidate contexts")
+		}
+		contexts[d.EvidenceID] = struct{ set, context string }{d.CandidateSetID, d.ContextID}
 		seen[d.ID] = true
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -95,13 +251,74 @@ func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, 
 	}
 	defer tx.Rollback()
 	var scopeRev int64
-	if err = tx.QueryRowContext(ctx, `SELECT revision FROM time_scopes WHERE id=?`, scopeID).Scan(&scopeRev); err != nil {
+	var scopeCompleteness string
+	if err = tx.QueryRowContext(ctx, `SELECT revision,last_completeness FROM time_scopes WHERE id=?`, scopeID).Scan(&scopeRev, &scopeCompleteness); err != nil {
 		if errors.Is(err, sql.ErrNoRows) || err == nil {
 			return ErrConflict
 		}
 		return errors.New("activitystore: scope read failed")
 	}
+	if scopeCompleteness != "complete" {
+		return ErrConflict
+	}
 	var exists int
+	sameSetVersion := false
+	if publication != nil {
+		if scopeRev != publication.ScopeRevision {
+			return ErrConflict
+		}
+		if err = sourceCAS(ctx, tx, publication.SourceID, publication.SourceCursor); err != nil {
+			return err
+		}
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM observations WHERE id=? AND source_id=?`, publication.EvidenceID, publication.SourceID).Scan(&exists); err != nil {
+			return errors.New("activitystore: evidence read failed")
+		}
+		if exists != 1 {
+			return ErrConflict
+		}
+		var version int64
+		var oldSet, oldContext string
+		var count int
+		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return errors.New("activitystore: candidate set read failed")
+		}
+		sameSetVersion = version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions)
+		if version != publication.ExpectedVersion {
+			if version != publication.ExpectedVersion+1 || oldSet != publication.CandidateSetID || oldContext != publication.ContextID || count != len(decisions) {
+				return ErrConflict
+			}
+		} else if version == 0 {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&count); err != nil {
+				return errors.New("activitystore: prior candidate set read failed")
+			}
+			if count != 0 {
+				return ErrConflict
+			}
+		}
+	} else {
+		// Legacy batches cannot attest a full set or supersession version.
+		for _, d := range decisions {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, d.ScopeID, d.EvidenceID, d.AlgorithmVersion, d.ModelID, d.PromptVersion).Scan(&exists); err != nil {
+				return errors.New("activitystore: candidate set read failed")
+			}
+			if exists != 0 {
+				return ErrConflict
+			}
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=? AND (candidate_set_id<>? OR context_id<>?)`, d.ScopeID, d.EvidenceID, d.AlgorithmVersion, d.ModelID, d.PromptVersion, d.CandidateSetID, d.ContextID).Scan(&exists); err != nil {
+				return errors.New("activitystore: candidate context read failed")
+			}
+			if exists != 0 {
+				return ErrConflict
+			}
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=? AND candidate_id=? AND id<>?`, d.ScopeID, d.EvidenceID, d.AlgorithmVersion, d.ModelID, d.PromptVersion, d.CandidateID, d.ID).Scan(&exists); err != nil {
+				return errors.New("activitystore: candidate identity read failed")
+			}
+			if exists != 0 {
+				return ErrConflict
+			}
+		}
+	}
 	if invalidationID > 0 {
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM time_invalidations WHERE id=? AND scope_id=?`, invalidationID, scopeID).Scan(&exists); err != nil {
 			return errors.New("activitystore: invalidation read failed")
@@ -125,6 +342,16 @@ func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, 
 		if d.ScopeRevision != scopeRev {
 			return ErrConflict
 		}
+		if d.OverrideContextID != "" {
+			var choice string
+			e := tx.QueryRowContext(ctx, `SELECT choice_id FROM attribution_overrides WHERE context_id=? AND candidate_id=?`, d.OverrideContextID, d.CandidateID).Scan(&choice)
+			if e != nil && !errors.Is(e, sql.ErrNoRows) {
+				return errors.New("activitystore: manual choice read failed")
+			}
+			if choice != d.OverrideChoiceID {
+				return ErrConflict
+			}
+		}
 		if err = sourceCAS(ctx, tx, d.SourceID, d.SourceCursor); err != nil {
 			return err
 		}
@@ -147,7 +374,14 @@ func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, 
 			return ErrConflict
 		}
 		if d.InvocationID != "" {
-			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM attribution_usage WHERE id=? AND context_id=? AND model_id=? AND prompt_version=?`, d.InvocationID, d.ContextID, d.ModelID, d.PromptVersion).Scan(&exists); err != nil {
+			invocationContext := d.ContextID
+			if d.InvocationContextID != "" {
+				if d.InvocationContextID != s.ReconciliationInvocationContext(d) {
+					return ErrConflict
+				}
+				invocationContext = d.InvocationContextID
+			}
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM attribution_usage WHERE id=? AND context_id=? AND model_id=? AND prompt_version=?`, d.InvocationID, invocationContext, d.ModelID, d.PromptVersion).Scan(&exists); err != nil {
 				return errors.New("activitystore: invocation read failed")
 			}
 			if exists != 1 {
@@ -176,11 +410,54 @@ func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, 
 	if invalidationID > 0 && !hasInvalidation && !allReplayed {
 		return ErrConflict
 	}
+	if publication != nil {
+		var version int64
+		if err = tx.QueryRowContext(ctx, `SELECT version FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return errors.New("activitystore: candidate set read failed")
+		}
+		if version == publication.ExpectedVersion+1 {
+			if len(decisions) > 0 && !allReplayed {
+				return ErrConflict
+			}
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&exists); err != nil || exists != len(decisions) {
+				return ErrConflict
+			}
+			return nil
+		}
+		if sameSetVersion && (len(decisions) == 0 || allReplayed) {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&exists); err != nil {
+				return errors.New("activitystore: candidate set read failed")
+			}
+			if exists == len(decisions) {
+				return nil
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion); err != nil {
+			return errors.New("activitystore: candidate set removal failed")
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions)); err != nil {
+			return errors.New("activitystore: candidate set version write failed")
+		}
+	}
 	for _, item := range items {
-		if item.replay {
+		d := item.d
+		// A newly prepared candidate set is authoritative for this evidence.
+		// A removed task has no replacement row, so pair-only supersession
+		// would leave its former decision visible. Preserve manual overrides
+		// and usage, but remove obsolete derived rows within this transaction.
+		if publication == nil {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions WHERE evidence_id=? AND scope_id=? AND algorithm_version=? AND model_id=? AND prompt_version=? AND (candidate_set_id<>? OR context_id<>?)`, d.EvidenceID, d.ScopeID, d.AlgorithmVersion, d.ModelID, d.PromptVersion, d.CandidateSetID, d.ContextID); err != nil {
+				return errors.New("activitystore: obsolete candidate removal failed")
+			}
+		}
+		if item.replay && publication == nil {
 			continue
 		}
-		d := item.d
+		if publication == nil {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions WHERE evidence_id=? AND scope_id=? AND task_id=? AND algorithm_version=? AND model_id=? AND prompt_version=? AND id<>?`, d.EvidenceID, d.ScopeID, d.TaskID, d.AlgorithmVersion, d.ModelID, d.PromptVersion, d.ID); err != nil {
+				return errors.New("activitystore: superseded decision removal failed")
+			}
+		}
 		var invocation any
 		if d.InvocationID != "" {
 			invocation = d.InvocationID
@@ -259,6 +536,8 @@ func reconciliationReplay(ctx context.Context, tx *sql.Tx, want ReconciliationDe
 		return false, nil
 	}
 	want.Links = nil
+	want.InvocationContextID = ""
+	want.OverrideContextID, want.OverrideChoiceID = "", ""
 	if !reflect.DeepEqual(got, want) {
 		return false, ErrConflict
 	}
@@ -288,7 +567,7 @@ func (s *Store) ListReconciliationDecisions(ctx context.Context, scopeID string,
 		return nil, false, errors.New("activitystore: reconciliation begin failed")
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT `+reconciliationColumns+` FROM reconciliation_decisions d JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id WHERE d.scope_id=? AND so.status='complete' AND EXISTS (SELECT 1 FROM time_entries te WHERE te.scope_id=d.scope_id AND te.task_id=d.task_id) AND NOT EXISTS (SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id AND NOT EXISTS (SELECT 1 FROM attribution_tasks lt JOIN time_entries te ON te.task_id=lt.id AND te.scope_id=d.scope_id WHERE lt.id=l.task_id AND lt.revision=l.task_revision)) ORDER BY d.rowid LIMIT ?`, scopeID, n+1)
+	rows, err := tx.QueryContext(ctx, `SELECT `+reconciliationColumns+` FROM reconciliation_decisions d JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete' JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id WHERE d.scope_id=? AND so.status='complete' AND EXISTS (SELECT 1 FROM time_entries te WHERE te.scope_id=d.scope_id AND te.task_id=d.task_id) AND NOT EXISTS (SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id AND NOT EXISTS (SELECT 1 FROM attribution_tasks lt JOIN time_entries te ON te.task_id=lt.id AND te.scope_id=d.scope_id WHERE lt.id=l.task_id AND lt.revision=l.task_revision)) ORDER BY d.rowid LIMIT ?`, scopeID, n+1)
 	if err != nil {
 		return nil, false, errors.New("activitystore: reconciliation read failed")
 	}
@@ -539,7 +818,7 @@ func (s *Store) ReconciliationDecision(ctx context.Context, key ReconciliationDe
 	defer tx.Rollback()
 	var d ReconciliationDecision
 	var invocation sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT d.id,d.category,d.outcome,d.invocation_id FROM reconciliation_decisions d JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id WHERE d.evidence_id=? AND d.context_id=? AND d.task_id=? AND d.candidate_id=? AND d.candidate_set_id=? AND d.model_id=? AND d.prompt_version=? AND d.algorithm_version=? AND d.task_revision=? AND d.scope_id=? AND d.source_id=? AND d.scope_revision=? AND d.source_generation=? AND d.source_offset=? AND d.source_fingerprint=? AND d.source_status=? AND d.source_size=? AND d.source_identity=? AND EXISTS (SELECT 1 FROM time_entries te WHERE te.scope_id=d.scope_id AND te.task_id=d.task_id) AND NOT EXISTS (SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id AND NOT EXISTS (SELECT 1 FROM attribution_tasks lt JOIN time_entries te ON te.task_id=lt.id AND te.scope_id=d.scope_id WHERE lt.id=l.task_id AND lt.revision=l.task_revision)) ORDER BY d.rowid DESC LIMIT 1`, key.EvidenceID, key.ContextID, key.TaskID, key.CandidateID, key.CandidateSetID, key.ModelID, key.PromptVersion, key.AlgorithmVersion, key.TaskRevision, key.ScopeID, key.SourceID, key.ScopeRevision, key.SourceCursor.Generation, key.SourceCursor.Offset, key.SourceCursor.Fingerprint, key.SourceCursor.Status, key.SourceCursor.SourceSize, key.SourceCursor.SourceIdentity).Scan(&d.ID, &d.Category, &d.Outcome, &invocation)
+	err = tx.QueryRowContext(ctx, `SELECT d.id,d.category,d.outcome,d.invocation_id FROM reconciliation_decisions d JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete' JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id WHERE d.evidence_id=? AND d.context_id=? AND d.task_id=? AND d.candidate_id=? AND d.candidate_set_id=? AND d.model_id=? AND d.prompt_version=? AND d.algorithm_version=? AND d.task_revision=? AND d.scope_id=? AND d.source_id=? AND d.scope_revision=? AND d.source_generation=? AND d.source_offset=? AND d.source_fingerprint=? AND d.source_status=? AND d.source_size=? AND d.source_identity=? AND EXISTS (SELECT 1 FROM time_entries te WHERE te.scope_id=d.scope_id AND te.task_id=d.task_id) AND NOT EXISTS (SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id AND NOT EXISTS (SELECT 1 FROM attribution_tasks lt JOIN time_entries te ON te.task_id=lt.id AND te.scope_id=d.scope_id WHERE lt.id=l.task_id AND lt.revision=l.task_revision)) ORDER BY d.rowid DESC LIMIT 1`, key.EvidenceID, key.ContextID, key.TaskID, key.CandidateID, key.CandidateSetID, key.ModelID, key.PromptVersion, key.AlgorithmVersion, key.TaskRevision, key.ScopeID, key.SourceID, key.ScopeRevision, key.SourceCursor.Generation, key.SourceCursor.Offset, key.SourceCursor.Fingerprint, key.SourceCursor.Status, key.SourceCursor.SourceSize, key.SourceCursor.SourceIdentity).Scan(&d.ID, &d.Category, &d.Outcome, &invocation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconciliationDecision{}, false, nil
 	}

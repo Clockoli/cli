@@ -5,6 +5,7 @@ package ai
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -25,7 +26,7 @@ type LocalHermesDirectText struct {
 	Snippet          string `json:"-"`
 }
 
-type hermesTextSession struct{ parent, source, created, config, origin string }
+type hermesTextSession struct{ parent, source, created, config, origin, endReason string }
 
 // ErrHermesDirectTextBudget marks an unavailable snapshot, never a complete
 // prefix. A retry must read the whole pinned source to retain provenance.
@@ -44,14 +45,30 @@ func ReadLocalHermesDirectText(ctx context.Context, path string, taskTerms ...st
 	return readLocalHermesDirectText(ctx, path, nil, taskTerms...)
 }
 
+// ReadLocalHermesDirectTextCurated is limited to an explicitly attested local
+// replay. The caller must bind approved IDs to the exact source hash; this
+// opt-in does not establish the original message's human provenance.
+func ReadLocalHermesDirectTextCurated(ctx context.Context, path string, approved map[int64]bool, taskTerms ...string) ([]LocalHermesDirectText, error) {
+	return readLocalHermesDirectTextBudgetCurated(ctx, path, nil, defaultHermesTextBudget, approved, taskTerms...)
+}
+
 // afterOpen is only for deterministic replacement tests.
 func readLocalHermesDirectText(ctx context.Context, path string, afterOpen func(), taskTerms ...string) (_ []LocalHermesDirectText, err error) {
 	return readLocalHermesDirectTextBudget(ctx, path, afterOpen, defaultHermesTextBudget, taskTerms...)
 }
 
 func readLocalHermesDirectTextBudget(ctx context.Context, path string, afterOpen func(), budget hermesTextBudget, taskTerms ...string) (_ []LocalHermesDirectText, err error) {
+	return readLocalHermesDirectTextBudgetCurated(ctx, path, afterOpen, budget, nil, taskTerms...)
+}
+
+func readLocalHermesDirectTextBudgetCurated(ctx context.Context, path string, afterOpen func(), budget hermesTextBudget, approved map[int64]bool, taskTerms ...string) (_ []LocalHermesDirectText, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
+	}
+	if approved != nil {
+		if err = CheckHermesSourceSealed(path); err != nil {
+			return nil, err
+		}
 	}
 	fh, err := os.Open(path)
 	if err != nil {
@@ -127,7 +144,7 @@ func readLocalHermesDirectTextBudget(ctx context.Context, path string, afterOpen
 	if err != nil {
 		return nil, err
 	}
-	for _, col := range []string{"source", "created_source", "parent_session_id", "model_config", "origin_json"} {
+	for _, col := range []string{"source", "created_source", "parent_session_id", "model_config", "origin_json", "end_reason"} {
 		if !sc[col] {
 			return nil, localHermesInvalid("missing Hermes session provenance: %s", col)
 		}
@@ -158,31 +175,31 @@ func readLocalHermesDirectTextBudget(ctx context.Context, path string, afterOpen
 				return nil, e
 			}
 		}
-		q := "SELECT id,source,created_source,parent_session_id,model_config,origin_json FROM sessions WHERE id > ? AND id <= ? ORDER BY id LIMIT ?"
-		if err = localHermesPreflightBytes(ctx, tx, q, after, bound, localHermesMaxPageSize, 0, []string{"id", "source", "created_source", "parent_session_id", "model_config", "origin_json"}, nil); err != nil {
+		q := "SELECT id,source,created_source,parent_session_id,model_config,origin_json,end_reason FROM sessions WHERE id > ? AND id <= ? ORDER BY id LIMIT ?"
+		if err = localHermesPreflightBytes(ctx, tx, q, after, bound, localHermesMaxPageSize, 0, []string{"id", "source", "created_source", "parent_session_id", "model_config", "origin_json", "end_reason"}, nil); err != nil {
 			return nil, err
 		}
-		rows, e := tx.QueryContext(ctx, "SELECT id,source,created_source,parent_session_id,model_config,origin_json FROM sessions WHERE id > ? AND id <= ? ORDER BY id LIMIT ?", after, bound, localHermesMaxPageSize)
+		rows, e := tx.QueryContext(ctx, q, after, bound, localHermesMaxPageSize)
 		if e != nil {
 			return nil, e
 		}
 		n := 0
 		for rows.Next() {
 			var id string
-			var source, created, parent, config, origin sql.NullString
-			if e = rows.Scan(&id, &source, &created, &parent, &config, &origin); e != nil {
+			var source, created, parent, config, origin, endReason sql.NullString
+			if e = rows.Scan(&id, &source, &created, &parent, &config, &origin, &endReason); e != nil {
 				break
 			}
-			if !openCodeMetadataID(id) || len(source.String) > localHermesMaxFieldBytes || len(created.String) > localHermesMaxFieldBytes || len(parent.String) > localHermesMaxFieldBytes || len(config.String) > localHermesMaxFieldBytes || len(origin.String) > localHermesMaxFieldBytes {
+			if !openCodeMetadataID(id) || len(source.String) > localHermesMaxFieldBytes || len(created.String) > localHermesMaxFieldBytes || len(parent.String) > localHermesMaxFieldBytes || len(config.String) > localHermesMaxFieldBytes || len(origin.String) > localHermesMaxFieldBytes || len(endReason.String) > localHermesMaxFieldBytes {
 				e = localHermesInvalid("invalid Hermes session provenance")
 				break
 			}
-			sessionBytes += len(id) + len(source.String) + len(created.String) + len(parent.String) + len(config.String) + len(origin.String)
+			sessionBytes += len(id) + len(source.String) + len(created.String) + len(parent.String) + len(config.String) + len(origin.String) + len(endReason.String)
 			if len(sessions) >= budget.sessionRows || sessionBytes > budget.sessionBytes {
 				e = ErrHermesDirectTextBudget
 				break
 			}
-			sessions[id] = hermesTextSession{parent.String, source.String, created.String, config.String, origin.String}
+			sessions[id] = hermesTextSession{parent.String, source.String, created.String, config.String, origin.String, endReason.String}
 			after = id
 			n++
 		}
@@ -257,7 +274,7 @@ func readLocalHermesDirectTextBudget(ctx context.Context, path string, afterOpen
 			m.kind = kind.String
 			m.row.MessageUID = uid.String
 			m.compressed = compressed.Int64 == 1
-			result = append(result, classifyHermesText(m.row, m.role, m.content, m.kind, m.compressed, sessions, seenUID, taskTerms))
+			result = append(result, classifyHermesText(m.row, m.role, m.content, m.kind, m.compressed, sessions, seenUID, approved != nil, approved[m.row.ID], taskTerms))
 			idAfter = m.row.ID
 			n++
 		}
@@ -278,6 +295,11 @@ func readLocalHermesDirectTextBudget(ctx context.Context, path string, afterOpen
 	if err = check(); err != nil {
 		return nil, err
 	}
+	if approved != nil {
+		if err = CheckHermesSourceSealed(path); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -285,7 +307,7 @@ func readLocalHermesDirectTextBudget(ctx context.Context, path string, afterOpen
 }
 
 // classifyHermesText holds no transcript after one row is processed.
-func classifyHermesText(row LocalHermesDirectText, role, content, kind string, compressed bool, sessions map[string]hermesTextSession, seenUID map[string]bool, taskTerms []string) LocalHermesDirectText {
+func classifyHermesText(row LocalHermesDirectText, role, content, kind string, compressed bool, sessions map[string]hermesTextSession, seenUID map[string]bool, curatedMode, curated bool, taskTerms []string) LocalHermesDirectText {
 	// A parent pointer alone can mean delegation; only roots are promoted.
 	lineageRoot := func(id string) string {
 		visited := map[string]bool{}
@@ -307,6 +329,30 @@ func classifyHermesText(row LocalHermesDirectText, role, content, kind string, c
 	s, ok := sessions[row.SessionID]
 	root := lineageRoot(row.SessionID)
 	uidKey := root + "\x00" + row.MessageUID
+	// Only a complete local TUI chain of compression-ended parents is a
+	// continuation. A parent pointer without that edge can also be delegation.
+	curatedLineage := curatedHermesRootMetadata(s, kind) && root != ""
+	if curatedLineage && s.parent != "" {
+		// Without a stable UID an inherited child row cannot be distinguished
+		// from a fresh instruction by this metadata-only projection.
+		if row.MessageUID == "" {
+			curatedLineage = false
+		}
+		for id := row.SessionID; curatedLineage && id != root; {
+			child := sessions[id]
+			parent := sessions[child.parent]
+			if child.source != "local" || child.created != "tui" || !curatedHermesRootMetadata(parent, "") || parent.endReason != "compression" {
+				curatedLineage = false
+				break
+			}
+			id = child.parent
+		}
+	}
+	// Even an unapproved ancestor can carry an inherited UID in an approved
+	// continuation. Record its UID without publishing its text.
+	if curatedMode && row.MessageUID != "" && root != "" && role == "user" && !compressed && kind == "" && !syntheticHermesUser(content) && s.parent == "" && curatedLineage {
+		defer func() { seenUID[uidKey] = true }()
+	}
 	switch {
 	case role != "user":
 		row.Classification = "non_user"
@@ -320,11 +366,20 @@ func classifyHermesText(row LocalHermesDirectText, role, content, kind string, c
 		row.Classification = "relay"
 	case row.MessageUID != "" && root != "" && seenUID[uidKey] && s.parent != "":
 		row.Classification = "copy"
-	case s.parent != "":
+	case s.parent != "" && !(curated && curatedLineage):
 		if _, found := sessions[s.parent]; !found {
 			row.Classification = "missing_parent"
 		} else {
 			row.Classification = "unresolved_parent"
+		}
+	case curated && curatedLineage && row.MessageUID != "" && seenUID[uidKey]:
+		row.Classification = "copy"
+	case curated && curatedLineage:
+		row.Classification = "curated_direct"
+		row.IndependentHuman = true
+		row.Snippet = hermesTaskSnippet(content, taskTerms)
+		if row.MessageUID != "" {
+			seenUID[uidKey] = true
 		}
 	case !((s.source == "cli" && s.created == "cli") || (s.source == "local" && s.created == "cli")) || s.config != "" || s.origin != "" || kind != "steer" || !validHermesSteer(content):
 		row.Classification = "unresolved"
@@ -339,6 +394,31 @@ func classifyHermesText(row LocalHermesDirectText, role, content, kind string, c
 		}
 	}
 	return row
+}
+
+// A hash-bound, opt-in attestation may promote an ordinary native root user
+// row from the CLI/TUI, not a delegated or platform-relayed session. This
+// metadata check is not proof of the original human author of the message.
+func curatedHermesRootMetadata(s hermesTextSession, kind string) bool {
+	if kind != "" || s.origin != "" || !((s.source == "cli" || s.source == "tui") && (s.created == "" || s.created == "cli") || s.source == "local" && s.created == "tui") {
+		return false
+	}
+	if s.config == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(s.config), "delegat") || strings.Contains(strings.ToLower(s.config), "parent_session") || strings.Contains(strings.ToLower(s.config), "_branched_from") || strings.Contains(strings.ToLower(s.config), "_reset_from") {
+		return false
+	}
+	var config map[string]json.RawMessage
+	if json.Unmarshal([]byte(s.config), &config) != nil || config == nil {
+		return false
+	}
+	for key := range config {
+		if strings.Contains(strings.ToLower(key), "delegat") || strings.Contains(strings.ToLower(key), "parent") || strings.Contains(strings.ToLower(key), "branch") || strings.Contains(strings.ToLower(key), "reset") {
+			return false
+		}
+	}
+	return true
 }
 
 const hermesSteerPrefix = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\n"

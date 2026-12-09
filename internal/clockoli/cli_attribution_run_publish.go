@@ -1,0 +1,389 @@
+package clockoli
+
+import (
+	"context"
+	"encoding/json"
+
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionmapping"
+	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionprovider"
+	"github.com/Clockoli/cli/internal/attributionsource"
+	"github.com/Clockoli/cli/internal/clockolitime"
+)
+
+const portPromptVersion = "python-port-batch-v4"
+
+type attributionRunPublication struct {
+	store          *activitystore.Store
+	input          PortDecisionTranslation
+	publications   map[string]activitystore.ReconciliationCandidateSet
+	query          activitystore.AttributionBatch
+	cases          []attributionprovider.BatchCase
+	fullCases      []attributionprovider.BatchCase
+	reused         map[string]attributionprovider.BatchDecision
+	sourceHashes   map[string]string
+	providerSource string
+	model          string
+}
+
+func runPrivateJSON(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 8<<20 {
+		return nil, errors.New("private attribution artifact unavailable")
+	}
+	return os.ReadFile(path)
+}
+
+// Resolve every native alias and task URL against the same complete collected
+// store before a provider call. Preparation has refreshed the Hermes snapshot
+// fingerprint through the existing collector; the mapper additionally checks
+// immutable file hashes, exact native identities, and complete cursor CAS.
+func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags, prepared AttributionRunPrepared, snapshot clockolitime.AttributionSnapshot, inventory map[string]attributionsource.Entry, contextToken, fingerprint string, cases []attributionprovider.BatchCase) (*attributionRunPublication, error) {
+	store, err := activitystore.OpenExistingWritable(ctx, attributionOptions(c.prepare.DB))
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*attributionRunPublication, error) {
+		store.Close()
+		return nil, err
+	}
+	scope := store.ScopedID("clockoli-time-scope", c.prepare.Destination, c.prepare.StorageLogin, c.prepare.ActorKind, c.prepare.ActorID)
+	revision, complete, err := store.TimeScopeRevision(ctx, scope)
+	if err != nil || !complete {
+		return fail(errors.New("complete imported time scope unavailable"))
+	}
+	tasks := map[string]PortTaskEvidence{}
+	for _, record := range snapshot.Records {
+		alias := runPreparationTaskAlias(record.URL)
+		id := store.ScopedID("clockoli-time-task", scope, record.TaskKind, record.TaskID)
+		taskRevision, found, err := store.AttributionTaskRevision(ctx, id)
+		if err != nil || !found || taskRevision < 1 {
+			return fail(errors.New("revisioned task unavailable"))
+		}
+		if previous, ok := tasks[alias]; ok && (previous.TaskID != id || previous.URL != record.URL || previous.Revision != taskRevision) {
+			return fail(errors.New("ambiguous task URL identity"))
+		}
+		tasks[alias] = PortTaskEvidence{URL: record.URL, TaskID: id, Revision: taskRevision}
+	}
+	identityKey, err := runPrivateJSON(c.prepare.IdentityKey)
+	if err != nil || len(identityKey) == 0 || len(identityKey) > 4096 {
+		return fail(errors.New("private identity key unavailable"))
+	}
+	aliasKey, err := runPrivateJSON(c.prepare.AliasKey)
+	if err != nil || len(aliasKey) == 0 || len(aliasKey) > 4096 {
+		return fail(errors.New("private alias key unavailable"))
+	}
+	sources := make(map[string]attributionmapping.Source, len(inventory))
+	sourceHashes := map[string]string{}
+	for id, entry := range inventory {
+		path := entry.SourcePath
+		if entry.Agent == "hermes" {
+			path = c.prepare.HermesState
+		}
+		digest := ""
+		if entry.Agent == "opencode" {
+			snapshot, snapshotErr := attributionopencode.Read(ctx, path)
+			if snapshotErr != nil || !snapshot.Sessions[entry.NativeSessionID] {
+				return fail(errors.New("selected OpenCode source unavailable"))
+			}
+			digest = snapshot.Fingerprint
+		} else {
+			digest, err = runPreparationHash(path)
+			if err != nil {
+				return fail(errors.New("selected native source unavailable"))
+			}
+		}
+		sources[id] = attributionmapping.Source{Agent: entry.Agent, SourcePath: path, NativeSessionID: entry.NativeSessionID, SHA256: digest}
+		typ := "jsonl"
+		if entry.Agent == "hermes" || entry.Agent == "opencode" {
+			typ = "sqlite"
+		}
+		sourceID, err := store.SourceID(entry.Agent, typ, path)
+		if err != nil {
+			return fail(err)
+		}
+		sourceHashes[sourceID] = digest
+	}
+	activity := filepath.Join(prepared.Port, "activity.sqlite")
+	activityDigest, err := runPreparationHash(activity)
+	if err != nil {
+		return fail(errors.New("native activity snapshot unavailable"))
+	}
+	mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store})
+	if err != nil {
+		return fail(err)
+	}
+	evidence := make(map[string]PortActivityEvidence, len(mapped))
+	aliases := make([]string, 0, len(mapped))
+	for alias, item := range mapped {
+		evidence[alias] = PortActivityEvidence{ID: item.EvidenceID, SourceID: item.SourceID, Cursor: item.Cursor}
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	parts := make([]string, 0, len(aliases)+len(tasks)+5)
+	parts = append(parts, contextToken, fingerprint, scope, strconv.FormatInt(revision, 10))
+	for _, alias := range aliases {
+		v := mapped[alias]
+		parts = append(parts, alias+":"+v.EvidenceID+":"+v.SourceID+":"+strconv.FormatInt(v.Cursor.Generation, 10)+":"+v.Cursor.Fingerprint)
+	}
+	taskAliases := make([]string, 0, len(tasks))
+	for alias := range tasks {
+		taskAliases = append(taskAliases, alias)
+	}
+	sort.Strings(taskAliases)
+	for _, alias := range taskAliases {
+		v := tasks[alias]
+		parts = append(parts, alias+":"+v.TaskID+":"+strconv.FormatInt(v.Revision, 10))
+	}
+	batchContext := store.ScopedID("python-port-publication-context-v4", parts...)
+	model := c.codexModel
+	if c.provider == "test" {
+		model = "synthetic-test"
+	}
+	id := store.ScopedID("python-port-batch-invocation-v4", batchContext, model)
+	query := activitystore.AttributionBatch{ID: id, ContextID: batchContext, ModelID: model, PromptVersion: portPromptVersion}
+	for _, candidate := range cases {
+		item := activitystore.AttributionBatchCase{ID: store.ScopedID("python-port-case-v4", candidate.ID)}
+		for _, alias := range candidate.TaskOptions {
+			task, ok := tasks[alias]
+			if !ok {
+				return fail(errors.New("unmapped provider task option"))
+			}
+			item.Offers = append(item.Offers, activitystore.AttributionBatchOffer{TaskID: task.TaskID, TaskRevision: task.Revision})
+		}
+		query.Cases = append(query.Cases, item)
+	}
+	draft, err := runPrivateJSON(filepath.Join(prepared.Port, "batch", "provider-input-draft-v4.json"))
+	if err != nil {
+		return fail(err)
+	}
+	trace, err := runPrivateJSON(filepath.Join(prepared.Port, "batch", "preflight-trace-v4.json"))
+	if err != nil {
+		return fail(err)
+	}
+	input := PortDecisionTranslation{Draft: draft, Trace: trace, Tasks: tasks, Evidence: evidence, ScopeID: scope, ScopeRevision: revision, ModelID: model, PromptVersion: portPromptVersion, AlgorithmVersion: "python-port-v4", BatchContextID: batchContext}
+	if len(cases) != 0 {
+		input.InvocationID = id
+		for _, candidate := range cases {
+			input.Results = append(input.Results, attributionprovider.BatchDecision{ID: candidate.ID, SelectedTaskIDs: []string{}, Confidence: "abstain", ReasonCode: "insufficient"})
+		}
+	}
+	preview, err := TranslatePortDecisions(store, input)
+	if err != nil {
+		return fail(err)
+	}
+	// Capture each evidence's publication version before inference. A later
+	// publisher may win the race; the store rejects our stale candidate set.
+	publications := map[string]activitystore.ReconciliationCandidateSet{}
+	for _, row := range preview {
+		if _, ok := publications[row.EvidenceID]; ok {
+			continue
+		}
+		key := activitystore.ReconciliationCandidateSet{ScopeID: scope, EvidenceID: row.EvidenceID, AlgorithmVersion: row.AlgorithmVersion, ModelID: model, PromptVersion: portPromptVersion, CandidateSetID: row.CandidateSetID, ContextID: row.ContextID, SourceID: row.SourceID, SourceCursor: row.SourceCursor, ScopeRevision: revision}
+		key.ExpectedVersion, err = store.ReconciliationCandidateSetVersion(ctx, key)
+		if err != nil {
+			return fail(err)
+		}
+		publications[row.EvidenceID] = key
+	}
+	var exclusions struct {
+		Counts map[string]int `json:"privacy_gate_exclusions"`
+	}
+	if err := json.Unmarshal(trace, &exclusions); err != nil {
+		return fail(errors.New("private preflight trace invalid"))
+	}
+	// A previously published observation can lose all offers. Enumerate the
+	// complete current source, not just this run's nonempty trace. If the
+	// preflight withheld any activity for safety, an absent offer is not proof
+	// of a removed candidate; retain the old generation and report partial.
+	byEvidence := map[string]PortActivityEvidence{}
+	for _, ev := range evidence {
+		if _, duplicate := byEvidence[ev.ID]; duplicate {
+			return fail(errors.New("ambiguous mapped evidence identity"))
+		}
+		byEvidence[ev.ID] = ev
+	}
+	for sourceID := range sourceHashes {
+		prior, err := store.ListCurrentReconciliationPublications(ctx, sourceID, scope, input.AlgorithmVersion, model, portPromptVersion)
+		if err != nil {
+			return fail(err)
+		}
+		for _, old := range prior {
+			if _, offered := publications[old.EvidenceID]; offered {
+				continue
+			}
+			ev, mapped := byEvidence[old.EvidenceID]
+			if !mapped || ev.SourceID != sourceID {
+				return fail(errors.New("previously published evidence not in complete mapped cohort"))
+			}
+			for reason, count := range exclusions.Counts {
+				if count > 0 && reason != "insufficient_relevance_for_private_transmission" {
+					return fail(errors.New("unsafe preflight exclusions prevent empty-set supersession"))
+				}
+			}
+			publications[old.EvidenceID] = activitystore.ReconciliationCandidateSet{ScopeID: scope, EvidenceID: old.EvidenceID, AlgorithmVersion: input.AlgorithmVersion, ModelID: model, PromptVersion: portPromptVersion, ExpectedVersion: old.Version, CandidateSetID: store.ScopedID("port-empty-set-v4", batchContext, old.EvidenceID), ContextID: batchContext, SourceID: sourceID, SourceCursor: ev.Cursor, ScopeRevision: revision}
+		}
+	}
+	input.Results = nil
+	return &attributionRunPublication{store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
+}
+
+// Publish only after SaveAttributionBatch atomically binds every selection and
+// measured usage. A restart can replay the validated response and each batch
+// of decisions without another provider invocation.
+func (p *attributionRunPublication) publish(ctx context.Context, record portBatchRecord) (int, error) {
+	input := p.input
+	input.Results = record.Results
+	if len(p.reused) > 0 {
+		fresh := map[string]attributionprovider.BatchDecision{}
+		for _, d := range record.Results {
+			fresh[d.ID] = d
+		}
+		input.Results = make([]attributionprovider.BatchDecision, 0, len(p.fullCases))
+		for _, c := range p.fullCases {
+			d, ok := fresh[c.ID]
+			if !ok {
+				d, ok = p.reused[c.ID]
+			}
+			if !ok {
+				return 0, errors.New("missing incremental decision")
+			}
+			input.Results = append(input.Results, d)
+		}
+	}
+	if len(p.cases) != 0 {
+		if record.Model != p.model || record.WireSHA256 == "" || len(record.Results) != len(p.cases) {
+			return 0, errors.New("batch result does not match the prepared request")
+		}
+		batch := p.query
+		batch.Cases = make([]activitystore.AttributionBatchCase, len(p.query.Cases))
+		for i, candidate := range p.query.Cases {
+			batch.Cases[i] = activitystore.AttributionBatchCase{ID: candidate.ID, Offers: append([]activitystore.AttributionBatchOffer(nil), candidate.Offers...)}
+		}
+		batch.InputTokens, batch.OutputTokens = record.InputTokens, record.OutputTokens
+		for i, decision := range record.Results {
+			if decision.ID != p.cases[i].ID {
+				return 0, errors.New("batch decision order differs from request")
+			}
+			selected := map[string]bool{}
+			for _, alias := range decision.SelectedTaskIDs {
+				selected[alias] = true
+			}
+			for j, alias := range p.cases[i].TaskOptions {
+				task := input.Tasks[alias]
+				choice := p.store.ScopedID("python-port-abstain-v4", batch.ContextID, batch.Cases[i].ID, task.TaskID)
+				if selected[alias] {
+					choice = task.TaskID
+				}
+				batch.Cases[i].Offers[j].ChoiceID = choice
+			}
+		}
+		if err := p.store.SaveAttributionBatch(ctx, batch); err != nil {
+			return 0, err
+		}
+		query := p.query
+		stored, ok, err := p.store.ReadAttributionBatch(ctx, query)
+		if err != nil || !ok || stored.InputTokens != batch.InputTokens || stored.OutputTokens != batch.OutputTokens {
+			return 0, fmt.Errorf("batch usage and choices not durable: found=%t read=%v input_match=%t output_match=%t", ok, err, stored.InputTokens == batch.InputTokens, stored.OutputTokens == batch.OutputTokens)
+		}
+	}
+	var trace struct {
+		Offers map[string]map[string]json.RawMessage `json:"offers"`
+	}
+	if json.Unmarshal(input.Trace, &trace) != nil {
+		return 0, errors.New("prepared offers unavailable")
+	}
+	input.Overrides = map[string]map[string]bool{}
+	for alias, offers := range trace.Offers {
+		evidence, ok := input.Evidence[alias]
+		if !ok {
+			return 0, errors.New("override evidence unavailable")
+		}
+		contextID := p.store.ScopedID("port-override-v4", input.ScopeID, evidence.ID)
+		for taskAlias := range offers {
+			task, ok := input.Tasks[taskAlias]
+			if !ok {
+				return 0, errors.New("override task unavailable")
+			}
+			candidateID := p.store.ScopedID("port-candidate-v4", evidence.ID, task.TaskID)
+			decision, found, e := p.store.AttributionDecision(ctx, activitystore.AttributionPrediction{ContextID: contextID, CandidateID: candidateID, ModelID: input.ModelID, PromptVersion: input.PromptVersion, TaskRevision: task.Revision})
+			if e != nil {
+				return 0, e
+			}
+			if !found || !decision.Manual {
+				continue
+			}
+			choice := decision.ChoiceID
+			if choice != task.TaskID && choice != p.store.ScopedID("port-override-abstain-v4", contextID, candidateID) {
+				return 0, errors.New("invalid candidate-scoped manual choice")
+			}
+			if input.Overrides[alias] == nil {
+				input.Overrides[alias] = map[string]bool{}
+			}
+			input.Overrides[alias][taskAlias] = choice == task.TaskID
+		}
+	}
+	rows, err := TranslatePortDecisions(p.store, input)
+	if err != nil {
+		return 0, err
+	}
+	// Reused choices have no new provider invocation. Their old invocation
+	// belongs to the old publication context, so do not misattribute usage.
+	// The newly inferred cases retain the one durable subset invocation.
+	if len(p.reused) > 0 {
+		for i := range rows {
+			row := &rows[i]
+			alias := ""
+			for id, ev := range input.Evidence {
+				if ev.ID == row.EvidenceID {
+					alias = id
+					break
+				}
+			}
+			if _, ok := p.reused[alias]; !ok || row.InvocationID == "" {
+				continue
+			}
+			row.InvocationID = ""
+			row.ID = p.store.ScopedID("port-decision-v4", row.ContextID, row.TaskID, row.CandidateSetID, strconv.FormatInt(row.TaskRevision, 10), strconv.FormatInt(row.ScopeRevision, 10), row.SourceCursor.Fingerprint, row.Outcome, strings.Join(row.Links, "\x00"), row.InvocationID)
+		}
+	}
+	for _, row := range rows {
+		publication, ok := p.publications[row.EvidenceID]
+		if !ok || publication.CandidateSetID != row.CandidateSetID || publication.ContextID != row.ContextID || publication.SourceID != row.SourceID {
+			return 0, errors.New("prepared candidate set changed before publication")
+		}
+		publication.Decisions = append(publication.Decisions, row)
+		p.publications[row.EvidenceID] = publication
+	}
+	ids := make([]string, 0, len(p.publications))
+	for id := range p.publications {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	published := 0
+	for _, id := range ids {
+		publication := p.publications[id]
+		if err := p.store.PublishReconciliationCandidateSet(ctx, publication); err != nil {
+			return published, err
+		}
+		published += len(publication.Decisions)
+		publication.Decisions = nil // repeated publish reconstructs the same full set
+		p.publications[id] = publication
+	}
+	for _, row := range rows {
+		got, found, err := p.store.ReconciliationDecision(ctx, row)
+		if err != nil || !found || got.ID != row.ID {
+			return 0, errors.New("published decision read-back failed")
+		}
+	}
+	return published, nil
+}

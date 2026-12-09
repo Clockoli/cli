@@ -11,6 +11,12 @@ import (
 
 const hermesDiscoveryEntryLimit = 4096
 
+// HermesMainFileIdentity derives the transient physical identity from a held
+// main file handle; unsupported platforms fail closed rather than use a path.
+func HermesMainFileIdentity(f *os.File, info os.FileInfo) (string, error) {
+	return clockoliJSONLFileID(f, info)
+}
+
 // LocalHermesSQLiteSources returns a complete bounded inventory for reconciliation.
 // Paths are transient read targets, never persisted in activity records or reports.
 // An unstable or unreadable inventory is an error, never an empty inventory.
@@ -38,8 +44,8 @@ func localHermesSQLiteSourcesWithStat(ctx context.Context, root string, stat fun
 		entries          map[string]os.FileMode
 	}
 	type candidate struct {
-		alias, canonical string
-		info             os.FileInfo
+		alias, canonical, identity string
+		info                       os.FileInfo
 	}
 	var dirs []directory
 	var candidates []candidate
@@ -180,7 +186,20 @@ func localHermesSQLiteSourcesWithStat(ctx context.Context, root string, stat fun
 				return failed
 			}
 		}
-		candidates = append(candidates, candidate{alias, canonical, target})
+		openedFile, e := os.Open(canonical)
+		if e != nil {
+			return failed
+		}
+		openedInfo, e := openedFile.Stat()
+		identity := ""
+		if e == nil && os.SameFile(target, openedInfo) {
+			identity, e = clockoliJSONLFileID(openedFile, openedInfo)
+		}
+		_ = openedFile.Close()
+		if e != nil || identity == "" || openedInfo == nil || !os.SameFile(target, openedInfo) {
+			return failed
+		}
+		candidates = append(candidates, candidate{alias, canonical, identity, target})
 		seen[canonical] = true
 		return nil
 	}
@@ -327,7 +346,12 @@ func localHermesSQLiteSourcesWithStat(ctx context.Context, root string, stat fun
 	sort.Strings(paths)
 	sources := make([]LocalActivitySource, 0, len(paths))
 	for _, path := range paths {
-		sources = append(sources, LocalActivitySource{Harness: "hermes", Type: "sqlite", Path: path})
+		for _, c := range candidates {
+			if c.canonical == path {
+				sources = append(sources, LocalActivitySource{Harness: "hermes", Type: "sqlite", Path: path, FileIdentity: c.identity})
+				break
+			}
+		}
 	}
 	return sources, nil
 }

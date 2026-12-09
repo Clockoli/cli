@@ -249,7 +249,7 @@ func parseAttributionRecord(line []byte, month, user string) (Record, error) {
 		return Record{}, errors.New("conflicting URL-derived task identity")
 	}
 	title, ok := item["title"].(string)
-	if !ok || len([]rune(title)) > 300 || strings.TrimSpace(strings.Join(strings.Fields(title), " ")) != title {
+	if !ok || !validStoredWorkTitle(title) {
 		return Record{}, errors.New("invalid title")
 	}
 	a, e := obj(root["activity"])

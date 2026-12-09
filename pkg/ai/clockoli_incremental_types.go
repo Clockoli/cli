@@ -9,6 +9,9 @@ type LocalActivitySource struct {
 	Harness string `json:"harness"`
 	Type    string `json:"type"`
 	Path    string `json:"-"`
+	// FileIdentity binds Hermes discovery to the physical main file, not its path.
+	// Transient: never include local inode metadata in serialized observations.
+	FileIdentity string `json:"-"`
 }
 
 // LocalActivityUsage preserves provider counters independently. Nil means

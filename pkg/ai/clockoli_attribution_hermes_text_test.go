@@ -26,6 +26,16 @@ func hermesTextFixture(t *testing.T) (*sql.DB, string) {
 	t.Helper()
 	return hermesPageTestDB(t, `CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, created_source TEXT, parent_session_id TEXT, end_reason TEXT, model_config TEXT, origin_json TEXT)`, `CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, timestamp REAL, content TEXT, display_kind TEXT, message_uid TEXT, _compressed_summary INTEGER)`)
 }
+func hermesSealedTextFixture(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	db, path := hermesTextFixture(t)
+	for _, statement := range []string{"PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode=DELETE"} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db, path
+}
 func TestHermesTextProvenanceFailClosedAndPrivacy(t *testing.T) {
 	db, path := hermesTextFixture(t)
 	for _, q := range []string{
@@ -74,6 +84,161 @@ func TestHermesTextProvenanceFailClosedAndPrivacy(t *testing.T) {
 		}
 	}
 }
+
+func TestCuratedHermesRootOnlyDoesNotInventTurns(t *testing.T) {
+	db, path := hermesSealedTextFixture(t)
+	for _, q := range []string{
+		`INSERT INTO sessions VALUES ('root','cli','cli',NULL,NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('child','cli','cli','root',NULL,NULL,NULL)`,
+		`INSERT INTO messages VALUES (1,'root','user',1795626000,'Fix private task title',NULL,'u1',0)`,
+		`INSERT INTO messages VALUES (2,'child','user',1795626001,'Fix private task title',NULL,'u2',0)`,
+		`INSERT INTO messages VALUES (3,'root','user',1795626002,'[System:] fake',NULL,'u3',0)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ordinary, err := ReadLocalHermesDirectText(context.Background(), path, "task")
+	if err != nil || len(ordinary) != 3 || ordinary[0].IndependentHuman {
+		t.Fatalf("default fail-closed: %v", err)
+	}
+	curated, err := ReadLocalHermesDirectTextCurated(context.Background(), path, map[int64]bool{1: true, 2: true, 3: true}, "task")
+	if err != nil || len(curated) != 3 || curated[0].Classification != "curated_direct" || !curated[0].IndependentHuman || curated[0].Snippet == "" || curated[1].IndependentHuman || curated[2].IndependentHuman || curated[1].Snippet != "" || curated[2].Snippet != "" {
+		t.Fatalf("curated provenance was not bounded: %v", err)
+	}
+}
+func TestCuratedNativeRootUserMetadataWithoutFabricatedSteer(t *testing.T) {
+	db, path := hermesSealedTextFixture(t)
+	for _, q := range []string{
+		`INSERT INTO sessions VALUES ('cli','cli',NULL,NULL,NULL,'{"model":"example"}',NULL)`,
+		`INSERT INTO sessions VALUES ('tui','tui',NULL,NULL,NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('delegate','cli',NULL,NULL,NULL,'{"_delegate_from":"root"}',NULL)`,
+		`INSERT INTO sessions VALUES ('local','local','tui',NULL,NULL,NULL,'{"platform":"relay"}')`,
+		`INSERT INTO messages VALUES (1,'cli','user',1795626000,'Fix task workflow',NULL,'u1',0)`,
+		`INSERT INTO messages VALUES (2,'tui','user',1795626001,'Fix task workflow',NULL,'u2',0)`,
+		`INSERT INTO messages VALUES (3,'delegate','user',1795626002,'Fix task workflow',NULL,'u3',0)`,
+		`INSERT INTO messages VALUES (4,'local','user',1795626003,'Fix task workflow',NULL,'u4',0)`,
+		`INSERT INTO messages VALUES (5,'cli','user',1795626004,'[System:] Fix task workflow',NULL,'u5',0)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ReadLocalHermesDirectTextCurated(context.Background(), path, map[int64]bool{1: true, 2: true, 3: true, 4: true, 5: true}, "task")
+	if err != nil || len(got) != 5 {
+		t.Fatalf("native read: rows=%d err=%v", len(got), err)
+	}
+	for i, row := range got {
+		if i < 2 && (!row.IndependentHuman || row.Classification != "curated_direct" || row.Snippet == "") || i >= 2 && (row.IndependentHuman || row.Snippet != "") {
+			t.Fatalf("native root provenance at %d: classification=%s human=%v", i, row.Classification, row.IndependentHuman)
+		}
+	}
+}
+func TestCuratedLocalTUICompressionLineage(t *testing.T) {
+	db, path := hermesSealedTextFixture(t)
+	for _, q := range []string{
+		`INSERT INTO sessions VALUES ('root','local','tui',NULL,'compression',NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('child','local','tui','root','compression',NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('grandchild','local','tui','child',NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('delegate','subagent','tui','root',NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('plain','local','tui',NULL,NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('pointer','local','tui','plain',NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('orphan','local','tui','missing',NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('config','local','tui','root',NULL,'{"_delegate_from":"root"}',NULL)`,
+		`INSERT INTO sessions VALUES ('origin','local','tui','root',NULL,NULL,'{"platform":"relay"}')`,
+		`INSERT INTO sessions VALUES ('branch','local','tui','root',NULL,'{"_branched_from":"root"}',NULL)`,
+		`INSERT INTO sessions VALUES ('reset','local','tui','root',NULL,'{"_reset_from":"root"}',NULL)`,
+		`INSERT INTO sessions VALUES ('uncurated-root','local','tui',NULL,'compression',NULL,NULL)`,
+		`INSERT INTO sessions VALUES ('uncurated-child','local','tui','uncurated-root',NULL,NULL,NULL)`,
+		`INSERT INTO messages VALUES (1,'root','user',1,'Fix task root',NULL,'same',0)`,
+		`INSERT INTO messages VALUES (2,'child','user',2,'Fix task root',NULL,'same',0)`,
+		`INSERT INTO messages VALUES (3,'child','user',3,'Fix task continuation',NULL,'new',0)`,
+		`INSERT INTO messages VALUES (4,'grandchild','user',4,'Fix task next',NULL,'next',0)`,
+		`INSERT INTO messages VALUES (5,'delegate','user',5,'Fix task delegated',NULL,'delegate',0)`,
+		`INSERT INTO messages VALUES (6,'pointer','user',6,'Fix task pointer',NULL,'pointer',0)`,
+		`INSERT INTO messages VALUES (7,'orphan','user',7,'Fix task orphan',NULL,'orphan',0)`,
+		`INSERT INTO messages VALUES (8,'config','user',8,'Fix task config',NULL,'config',0)`,
+		`INSERT INTO messages VALUES (9,'origin','user',9,'Fix task origin',NULL,'origin',0)`,
+		`INSERT INTO messages VALUES (10,'grandchild','user',10,'[System:] Fix task synthetic',NULL,'synthetic',0)`,
+		`INSERT INTO messages VALUES (11,'grandchild','user',11,'Fix task notification','notification','notification',0)`,
+		`INSERT INTO messages VALUES (12,'grandchild','user',12,'Fix task relay','relay','relay',0)`,
+		`INSERT INTO messages VALUES (13,'grandchild','user',13,'Fix task summary',NULL,'summary',1)`,
+		`INSERT INTO messages VALUES (14,'grandchild','user',14,'Fix task unapproved',NULL,'unapproved',0)`,
+		`INSERT INTO messages VALUES (15,'root','user',15,'Fix task root',NULL,'same',0)`,
+		`INSERT INTO messages VALUES (16,'branch','user',16,'Fix task branch',NULL,'branch',0)`,
+		`INSERT INTO messages VALUES (17,'reset','user',17,'Fix task reset',NULL,'reset',0)`,
+		`INSERT INTO messages VALUES (18,'uncurated-root','user',18,'Fix task original',NULL,'inherited',0)`,
+		`INSERT INTO messages VALUES (19,'uncurated-child','user',19,'Fix task original',NULL,'inherited',0)`,
+		`INSERT INTO messages VALUES (20,'child','user',20,'Fix task unknown UID',NULL,NULL,0)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ordinary, err := ReadLocalHermesDirectText(context.Background(), path, "task")
+	if err != nil || len(ordinary) != 20 || ordinary[0].IndependentHuman || ordinary[2].IndependentHuman {
+		t.Fatalf("uncurated local TUI: rows=%d err=%v", len(ordinary), err)
+	}
+	approved := map[int64]bool{}
+	for id := int64(1); id <= 13; id++ {
+		approved[id] = true
+	}
+	approved[15] = true
+	approved[16], approved[17], approved[19] = true, true, true
+	approved[20] = true
+	rows, err := ReadLocalHermesDirectTextCurated(context.Background(), path, approved, "task")
+	if err != nil || len(rows) != 20 {
+		t.Fatalf("curated read: rows=%d err=%v", len(rows), err)
+	}
+	for _, id := range []int{1, 3, 4} {
+		if r := rows[id-1]; !r.IndependentHuman || r.Classification != "curated_direct" || r.Snippet == "" {
+			t.Errorf("attested direct row %d: %+v", id, r)
+		}
+	}
+	for _, id := range []int{2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20} {
+		if r := rows[id-1]; r.IndependentHuman || r.Snippet != "" {
+			t.Errorf("excluded row %d: %+v", id, r)
+		}
+	}
+	if rows[1].Classification != "copy" || rows[14].Classification != "copy" || rows[5].Classification != "unresolved_parent" || rows[6].Classification != "missing_parent" {
+		t.Errorf("lineage rejection or UID suppression: %s %s %s %s", rows[1].Classification, rows[14].Classification, rows[5].Classification, rows[6].Classification)
+	}
+	if rows[18].Classification != "copy" {
+		t.Errorf("approved child inherited UID from unapproved root: %s", rows[18].Classification)
+	}
+}
+
+func TestCuratedHermesReaderRequiresSealedSQLite(t *testing.T) {
+	db, path := hermesTextFixture(t)
+	if _, err := db.Exec(`INSERT INTO sessions VALUES ('root','cli','cli',NULL,NULL,NULL,NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO messages VALUES (1,'root','user',1,'Review task',NULL,'uid',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA journal_mode=DELETE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-wal", []byte("unverified sidecar"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLocalHermesDirectTextCurated(context.Background(), path, map[int64]bool{1: true}, "task"); err == nil || strings.Contains(err.Error(), path) {
+		t.Fatalf("curated reader must reject sidecars without leaking the path: %v", err)
+	}
+	if err := os.Remove(path + "-wal"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := ReadLocalHermesDirectTextCurated(context.Background(), path, map[int64]bool{1: true}, "task"); err != nil || len(rows) != 1 || !rows[0].IndependentHuman {
+		t.Fatalf("sealed curated reader rejected: rows=%d err=%v", len(rows), err)
+	}
+}
+
 func TestHermesTextMissingAnchorsAndLimits(t *testing.T) {
 	db, path := hermesTextFixture(t)
 	for _, q := range []string{`INSERT INTO sessions VALUES ('orphan','cli','cli','gone',NULL,NULL,NULL)`, `INSERT INTO sessions VALUES ('parent','cli','cli',NULL,NULL,NULL,NULL)`, `INSERT INTO sessions VALUES ('unverified','cli','cli','parent',NULL,NULL,NULL)`, `INSERT INTO messages VALUES (1,'orphan','user',1795626000,'private','steer',NULL,0)`, `INSERT INTO messages VALUES (2,'unverified','user',1795626001,'private','steer',NULL,0)`} {

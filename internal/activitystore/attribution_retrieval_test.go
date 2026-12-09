@@ -4,6 +4,7 @@ package activitystore
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -75,5 +76,43 @@ func TestRankedTasksAndExactOutsideLexicalBudget(t *testing.T) {
 	}
 	if hits[0].Text != "" || hits[1].Text != "" {
 		t.Fatal("private text returned")
+	}
+}
+
+func TestRankedTaskEligibilityAppliedBeforeGlobalFTSLimit(t *testing.T) {
+	s, _, _ := fixture(t)
+	ctx := context.Background()
+	all := make([]string, 0, 121)
+	for i := 0; i < 121; i++ {
+		id := s.ScopedID("scoped-task", strconv.Itoa(i))
+		if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: id, Text: "cache background"}, 0); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, id)
+	}
+	global, truncated, err := s.SearchRankedAttributionTasks(ctx, "cache", 100, nil)
+	if err != nil || !truncated || len(global) != 100 {
+		t.Fatalf("global fixture: hits=%d truncated=%v err=%v", len(global), truncated, err)
+	}
+	seen := make(map[string]bool, len(global))
+	for _, hit := range global {
+		seen[hit.ID] = true
+	}
+	var eligible string
+	for _, id := range all {
+		if !seen[id] {
+			eligible = id
+			break
+		}
+	}
+	if eligible == "" {
+		t.Fatal("no task beyond global cap")
+	}
+	hits, truncated, err := s.SearchRankedAttributionTasksEligible(ctx, "cache", 2, []string{eligible})
+	if err != nil || truncated || len(hits) != 1 || hits[0].ID != eligible || hits[0].Rank != 1 {
+		t.Fatalf("eligible task omitted: hits=%d truncated=%v err=%v", len(hits), truncated, err)
+	}
+	if _, _, err := s.SearchRankedAttributionTasksEligible(ctx, "cache", 2, []string{eligible, eligible}); err == nil {
+		t.Fatal("duplicate eligible IDs accepted")
 	}
 }

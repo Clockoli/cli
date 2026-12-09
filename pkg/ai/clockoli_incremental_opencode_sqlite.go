@@ -51,8 +51,39 @@ func readLocalOpenCodeSQLiteWithHooks(ctx context.Context, source LocalActivityS
 }
 
 func readLocalOpenCodeSQLiteWithOpeningHooks(ctx context.Context, source LocalActivitySource, beforeSQLiteOpen, afterSQLiteOpen, afterSchema, afterRead func()) (LocalActivityRead, error) {
-	fail := func() (LocalActivityRead, error) {
-		return LocalActivityRead{}, errors.New("OpenCode SQLite metadata reconciliation failed")
+	read, _, err := readLocalOpenCodeSQLiteSnapshot(ctx, source, false, beforeSQLiteOpen, afterSQLiteOpen, afterSchema, afterRead)
+	return read, err
+}
+
+// OpenCodeDirectUserKey binds the native message and session IDs to the
+// collector's deterministic full-snapshot ordinal. It is not a turn identity.
+type OpenCodeDirectUserKey struct {
+	SessionID string
+	MessageID string
+	Ordinal   int64
+}
+
+// OpenCodeDirectUserRead is transient and must never be persisted or serialized.
+// Its cursor is the same source cursor as the metadata snapshot.
+type OpenCodeDirectUserRead struct {
+	Read LocalActivityRead                `json:"-"`
+	Text map[OpenCodeDirectUserKey]string `json:"-"`
+}
+
+// ReadLocalOpenCodeSQLiteDirectUserText opts into bounded text only for native
+// user messages and their text parts. It reuses the validated pinned metadata
+// transaction; failure discards both the metadata and text candidates.
+func ReadLocalOpenCodeSQLiteDirectUserText(ctx context.Context, source LocalActivitySource) (OpenCodeDirectUserRead, error) {
+	read, text, err := readLocalOpenCodeSQLiteSnapshot(ctx, source, true, nil, nil, nil, nil)
+	if err != nil {
+		return OpenCodeDirectUserRead{}, err
+	}
+	return OpenCodeDirectUserRead{Read: read, Text: text}, nil
+}
+
+func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySource, withText bool, beforeSQLiteOpen, afterSQLiteOpen, afterSchema, afterRead func()) (LocalActivityRead, map[OpenCodeDirectUserKey]string, error) {
+	fail := func() (LocalActivityRead, map[OpenCodeDirectUserKey]string, error) {
+		return LocalActivityRead{}, nil, errors.New("OpenCode SQLite metadata reconciliation failed")
 	}
 	if source.Harness != "opencode" || source.Type != "sqlite" || source.Path == "" || ctx.Err() != nil {
 		return fail()
@@ -121,7 +152,7 @@ func readLocalOpenCodeSQLiteWithOpeningHooks(ctx context.Context, source LocalAc
 			return fail()
 		}
 		switch name {
-		case "session", "session_v2", "message", "session_message":
+		case "session", "session_v2", "message", "session_message", "part":
 			tables[name] = true
 		default:
 			// Conservative name heuristic; arbitrary future renames cannot be
@@ -149,8 +180,8 @@ func readLocalOpenCodeSQLiteWithOpeningHooks(ctx context.Context, source LocalAc
 		return fail()
 	}
 	schemaCount, schemaBytes := 0, 0
-	for table, cols := range map[string][]string{"session": {"id"}, "session_v2": {"id"}, "message": {"id", "session_id", "time_created", "data"}, "session_message": {"id", "session_id", "type", "seq", "time_created", "data"}} {
-		if !tables[table] {
+	for table, cols := range map[string][]string{"session": {"id"}, "session_v2": {"id"}, "message": {"id", "session_id", "time_created", "data"}, "session_message": {"id", "session_id", "type", "seq", "time_created", "data"}, "part": {"id", "message_id", "session_id", "data", "time_created"}} {
+		if !tables[table] || (table == "part" && !withText) {
 			continue
 		}
 		present := map[string]bool{}
@@ -354,6 +385,14 @@ func readLocalOpenCodeSQLiteWithOpeningHooks(ctx context.Context, source LocalAc
 		o.record.Offset = int64(len(records) + 1)
 		records = append(records, o.record)
 	}
+	var text map[OpenCodeDirectUserKey]string
+	if withText {
+		var textErr error
+		text, textErr = openCodeDirectTextInSnapshot(ctx, tx, tables["part"], records)
+		if textErr != nil {
+			return fail()
+		}
+	}
 	if ctx.Err() != nil {
 		return fail()
 	}
@@ -372,7 +411,7 @@ func readLocalOpenCodeSQLiteWithOpeningHooks(ctx context.Context, source LocalAc
 	}
 	return LocalActivityRead{Records: records, Reset: true, Cursor: ClockoliJSONLCursor{
 		SourceID: hex.EncodeToString(digest[:]), SourceSize: initial.Size(),
-	}}, nil
+	}}, text, nil
 }
 
 func openCodeSQLiteOpenedMainFileMatches(driverConn any, heldIdentity string) error {

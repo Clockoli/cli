@@ -22,3 +22,7 @@ var ErrHermesDirectTextBudget = errors.New("Hermes direct text unavailable: snap
 func ReadLocalHermesDirectText(context.Context, string, ...string) ([]LocalHermesDirectText, error) {
 	return nil, errors.New("Hermes direct text unavailable on this platform")
 }
+
+func ReadLocalHermesDirectTextCurated(context.Context, string, map[int64]bool, ...string) ([]LocalHermesDirectText, error) {
+	return nil, errors.New("Hermes direct text unavailable on this platform")
+}

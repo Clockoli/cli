@@ -7,5 +7,7 @@ import (
 	"os/exec"
 )
 
-func sandboxedCommand(context.Context, string, string) (*exec.Cmd, error) { return nil, ErrUnavailable }
-func killSandboxGroup(*exec.Cmd)                                          {}
+func sandboxedCommand(ctx context.Context, exe, work, model, schema string) (*exec.Cmd, error) {
+	return nil, ErrUnavailable
+}
+func killSandboxGroup(*exec.Cmd) {}

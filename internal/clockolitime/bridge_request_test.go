@@ -1,0 +1,178 @@
+package clockolitime
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func bridgeTestRoot(t *testing.T) string {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base
+}
+func bridgeTestRequest(t *testing.T, base, body string) {
+	t.Helper()
+	dir := filepath.Join(base, "clockoli", "bridge")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "request.json"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestBridgeRequestNewAndResumeAfterCancellation(t *testing.T) {
+	base := bridgeTestRoot(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := awaitBridgeTransport(ctx, base, 5*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline: %v", err)
+	}
+	path := filepath.Join(base, "clockoli", "bridge", "request.json")
+	first, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("request mode: %v %v", info, err)
+	}
+	m, err := transportExactFile(first, "version", "nonce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(m["version"]) != "1" || len(m["nonce"]) != 34 || !transportNonceRE.MatchString(string(m["nonce"])[1:33]) {
+		t.Fatalf("invalid request schema: %s", first)
+	}
+	for _, p := range []string{filepath.Dir(path), filepath.Dir(filepath.Dir(path))} {
+		i, e := os.Lstat(p)
+		if e != nil || i.Mode().Perm() != 0700 {
+			t.Fatalf("directory mode: %v %v", i, e)
+		}
+	}
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := awaitBridgeTransport(cancelled, base, time.Millisecond); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	second, err := os.ReadFile(path)
+	if err != nil || string(second) != string(first) {
+		t.Fatalf("pending request overwritten: %v", err)
+	}
+}
+func TestBridgeRequestCompleteAndExactMarker(t *testing.T) {
+	root, _ := transportFixture(t)
+	base := bridgeTestRoot(t)
+	if err := os.Mkdir(filepath.Join(base, "clockoli"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bridge := filepath.Join(base, "clockoli", "bridge")
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(root, bridge); err != nil {
+		t.Fatal(err)
+	}
+	bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+	if _, err := LoadTransport(bridge, transportNonce); err != nil {
+		t.Fatalf("fixture transport: %v", err)
+	}
+	snapshot, err := awaitBridgeTransport(context.Background(), base, time.Millisecond)
+	if err != nil || snapshot.Repository.ID != 42 {
+		t.Fatalf("complete: %v %+v", err, snapshot.Repository)
+	}
+	if _, err := os.Stat(filepath.Join(bridge, "request.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completed request retained: %v", err)
+	}
+	bridgeTestRequest(t, base, `{"version":1,"nonce":"`+strings.Repeat("f", 32)+`"}`+"\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := awaitBridgeTransport(ctx, base, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("accepted another nonce marker: %v", err)
+	}
+}
+func TestBridgeRequestMalformedCompletionPreservesRequest(t *testing.T) {
+	base := bridgeTestRoot(t)
+	bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+	bridge := filepath.Join(base, "clockoli", "bridge")
+	if err := os.WriteFile(filepath.Join(bridge, transportNonce+".complete.json"), []byte(`{"version":1,"nonce":"wrong","manifestSha256":"bad"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := awaitBridgeTransport(context.Background(), base, time.Millisecond)
+	if err == nil || strings.Contains(err.Error(), base) {
+		t.Fatalf("accepted or leaked malformed completion: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bridge, "request.json")); err != nil {
+		t.Fatalf("lost request: %v", err)
+	}
+}
+
+func TestBridgeRequestRejectsMalformedAndUnsafePaths(t *testing.T) {
+	for name, body := range map[string]string{"extra": `{"version":1,"nonce":"` + transportNonce + `","extra":1}` + "\n", "duplicate": `{"version":1,"nonce":"` + transportNonce + `","nonce":"` + transportNonce + `"}` + "\n", "uppercase": `{"version":1,"nonce":"` + strings.ToUpper(transportNonce) + `"}` + "\n", "oversize": strings.Repeat("x", 4096)} {
+		t.Run(name, func(t *testing.T) {
+			base := bridgeTestRoot(t)
+			bridgeTestRequest(t, base, body)
+			_, err := awaitBridgeTransport(context.Background(), base, time.Millisecond)
+			if err == nil || strings.Contains(err.Error(), base) {
+				t.Fatalf("malformed request accepted/leaked: %v", err)
+			}
+			b, _ := os.ReadFile(filepath.Join(base, "clockoli", "bridge", "request.json"))
+			if string(b) != body {
+				t.Fatal("mutated malformed request")
+			}
+		})
+	}
+	t.Run("symlink ancestor", func(t *testing.T) {
+		base := bridgeTestRoot(t)
+		target := bridgeTestRoot(t)
+		if err := os.Symlink(target, filepath.Join(base, "clockoli")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := awaitBridgeTransport(context.Background(), base, time.Millisecond)
+		if err == nil || strings.Contains(err.Error(), base) {
+			t.Fatalf("symlink accepted/leaked: %v", err)
+		}
+	})
+	t.Run("symlink bridge", func(t *testing.T) {
+		base := bridgeTestRoot(t)
+		target := bridgeTestRoot(t)
+		os.Mkdir(filepath.Join(base, "clockoli"), 0700)
+		if err := os.Symlink(target, filepath.Join(base, "clockoli", "bridge")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := awaitBridgeTransport(context.Background(), base, time.Millisecond)
+		if err == nil {
+			t.Fatal("symlink bridge accepted")
+		}
+	})
+	t.Run("symlink request", func(t *testing.T) {
+		base := bridgeTestRoot(t)
+		bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+		path := filepath.Join(base, "clockoli", "bridge", "request.json")
+		os.Rename(path, path+".old")
+		os.Symlink(path+".old", path)
+		if _, err := awaitBridgeTransport(context.Background(), base, time.Millisecond); err == nil {
+			t.Fatal("symlink request accepted")
+		}
+	})
+	t.Run("insecure permission", func(t *testing.T) {
+		base := bridgeTestRoot(t)
+		bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+		os.Chmod(filepath.Join(base, "clockoli", "bridge"), 0755)
+		if _, err := awaitBridgeTransport(context.Background(), base, time.Millisecond); err == nil {
+			t.Fatal("insecure directory accepted")
+		}
+		os.Chmod(filepath.Join(base, "clockoli", "bridge"), 0700)
+		os.Chmod(filepath.Join(base, "clockoli", "bridge", "request.json"), 0644)
+		if _, err := awaitBridgeTransport(context.Background(), base, time.Millisecond); err == nil {
+			t.Fatal("insecure request accepted")
+		}
+	})
+}

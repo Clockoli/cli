@@ -3,6 +3,7 @@ package clockoli
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,7 +12,102 @@ import (
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionprovider"
+	_ "modernc.org/sqlite"
 )
+
+type publicationFailureRunner struct {
+	t     *testing.T
+	db    string
+	calls int
+}
+
+func (p *publicationFailureRunner) Run(_ context.Context, r attributionprovider.Request) (attributionprovider.Result, error) {
+	p.calls++
+	if p.calls == 1 {
+		conn, err := sql.Open("sqlite", p.db)
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.Exec(`CREATE TRIGGER fail_reconcile_publication BEFORE INSERT ON reconciliation_decisions BEGIN SELECT RAISE(FAIL, 'injected'); END`); err != nil {
+			p.t.Fatal(err)
+		}
+	}
+	return attributionprovider.Result{Decision: attributionprovider.DecisionMatched, Selections: []string{r.Candidates[0].ID}, InputTokens: 7, OutputTokens: 3}, nil
+}
+
+func TestReconcileRetryAfterUsageBeforePublication(t *testing.T) {
+	dir := timeExport(t)
+	private := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(private, "activity.sqlite")
+	source := filepath.Join(t.TempDir(), "synthetic.jsonl")
+	content := `{"type":"session_meta","timestamp":"2026-08-26T08:20:00Z","payload":{"id":"session","source":"cli"}}` + "\n" + `{"type":"response_item","timestamp":"2026-08-26T08:20:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title"}]}}` + "\n"
+	if err := os.WriteFile(source, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"attribution", "reconcile", "--db", db, "--directory", dir, "--source", source, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--complete", "--attest-unfiltered", "--provider", "test"}
+	runner := &publicationFailureRunner{t: t, db: db}
+	old := reconciliationTestRunner
+	reconciliationTestRunner = runner
+	defer func() { reconciliationTestRunner = old }()
+	call := func() (int, reconciliationReport) {
+		t.Helper()
+		var out, diag bytes.Buffer
+		code := Run(args, &out, &diag)
+		if strings.Contains(out.String()+diag.String(), "Fix private") || strings.Contains(out.String()+diag.String(), source) {
+			t.Fatal("private output")
+		}
+		var report reconciliationReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		return code, report
+	}
+	if code, r := call(); code == 0 || r.Reason != "publication_conflict" || runner.calls != 1 {
+		t.Fatalf("injection: code=%d report=%+v calls=%d", code, r, runner.calls)
+	}
+	conn, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := conn.QueryRow(`SELECT count(*) FROM attribution_usage`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("usage after failure: rows=%d err=%v", rows, err)
+	}
+	if _, err := conn.Exec(`DROP TRIGGER fail_reconcile_publication`); err != nil {
+		t.Fatal(err)
+	}
+	if code, r := call(); code != 0 || r.Decisions != 1 || runner.calls != 1 {
+		t.Fatalf("retry: code=%d report=%+v calls=%d", code, r, runner.calls)
+	}
+	if err := conn.QueryRow(`SELECT count(*) FROM attribution_usage`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("usage after retry: rows=%d err=%v", rows, err)
+	}
+	if code, r := call(); code != 0 || r.Cached != 1 || runner.calls != 1 {
+		t.Fatalf("cached: code=%d report=%+v calls=%d", code, r, runner.calls)
+	}
+	// A changed direct-user source must not reuse the old invocation.
+	changed := `{"type":"response_item","timestamp":"2026-08-26T08:20:04Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title again"}]}}` + "\n"
+	if err := os.WriteFile(source, []byte(content+changed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, r := call(); code != 0 || runner.calls != 3 || r.Calls != 2 {
+		t.Fatalf("changed source: code=%d report=%+v calls=%d", code, r, runner.calls)
+	}
+	if err := conn.QueryRow(`SELECT count(*) FROM attribution_usage`).Scan(&rows); err != nil || rows != 3 {
+		t.Fatalf("distinct calls must have distinct usage: rows=%d err=%v", rows, err)
+	}
+	conn.Close()
+	for _, path := range []string{db, db + "-wal"} {
+		data, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(data, []byte("Fix private task title")) {
+			t.Fatal("raw text persisted")
+		}
+	}
+}
 
 type matchAllSynthetic struct{ calls int }
 
@@ -162,10 +258,20 @@ func TestReconcileMultiTaskFailureOrdering(t *testing.T) {
 	if code, out := call(graphArgs); code != 0 || !strings.Contains(out, `"graph":"offline_edges_traversed"`) || matcher.calls != 3 {
 		t.Fatalf("graph traversal: %d %s calls=%d", code, out, matcher.calls)
 	}
-	if err := os.WriteFile(graphPath, []byte(strings.Replace(graph, `"source":"github"`, `"source":"untrusted"`, 1)), 0600); err != nil {
+	changedGraph := strings.Replace(graph, `"strength":0.5`, `"strength":0.7`, 1)
+	if err := os.WriteFile(graphPath, []byte(changedGraph), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out := call(graphArgs); code == 0 || !strings.Contains(out, `"reason":"invalid_relationships"`) || matcher.calls != 3 {
+	if code, out := call(graphArgs); code != 0 || matcher.calls != 4 {
+		t.Fatalf("graph-only edit reused stale decisions: %d %s calls=%d", code, out, matcher.calls)
+	}
+	if code, out := call(graphArgs); code != 0 || !strings.Contains(out, `"cached":4`) || matcher.calls != 4 {
+		t.Fatalf("changed graph cache: %d %s calls=%d", code, out, matcher.calls)
+	}
+	if err := os.WriteFile(graphPath, []byte(strings.Replace(changedGraph, `"source":"github"`, `"source":"untrusted"`, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := call(graphArgs); code == 0 || !strings.Contains(out, `"reason":"invalid_relationships"`) || matcher.calls != 4 {
 		t.Fatalf("invalid graph accepted: %d %s calls=%d", code, out, matcher.calls)
 	}
 	for _, path := range []string{db, db + "-wal"} {

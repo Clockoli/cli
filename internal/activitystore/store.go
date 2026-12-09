@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 14
+const schemaVersion = 16
 
 type Options struct {
 	ConfigDir string
@@ -1036,6 +1036,35 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=14`); e != nil {
 			return errors.New("activitystore: time provenance migration failed")
+		}
+	}
+	if v < 15 {
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS reconciliation_publications (scope_id TEXT NOT NULL,evidence_id TEXT NOT NULL,algorithm_version TEXT NOT NULL,model_id TEXT NOT NULL,prompt_version TEXT NOT NULL,version INTEGER NOT NULL CHECK(version>0),candidate_set_id TEXT NOT NULL,context_id TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(scope_id,evidence_id,algorithm_version,model_id,prompt_version))`,
+			`CREATE INDEX IF NOT EXISTS idx_reconciliation_publication_rows ON reconciliation_decisions(scope_id,evidence_id,algorithm_version,model_id,prompt_version)`,
+			`PRAGMA user_version=15`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: reconciliation publication migration failed")
+			}
+		}
+		var columns int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('reconciliation_publications') WHERE name IN ('scope_id','evidence_id','algorithm_version','model_id','prompt_version','version','candidate_set_id','context_id','row_count')`).Scan(&columns); e != nil || columns != 9 {
+			return errors.New("activitystore: reconciliation publication migration failed")
+		}
+	}
+	if v < 16 {
+		// A missing or partial discovery hides decisions through the source
+		// cursor join; it must not physically discard a recoverable publication.
+		// Returning with an unchanged cursor makes those decisions live again.
+		for _, q := range []string{
+			`DROP TRIGGER IF EXISTS reconciliation_source_changed`,
+			`CREATE TRIGGER reconciliation_source_changed AFTER UPDATE OF generation,offset,fingerprint,status,source_size,source_identity ON sources WHEN new.status='complete' AND (old.generation!=new.generation OR old.offset!=new.offset OR old.fingerprint!=new.fingerprint OR old.source_size!=new.source_size OR old.source_identity!=new.source_identity) BEGIN DELETE FROM reconciliation_decisions WHERE source_id=old.source_id; END`,
+			`PRAGMA user_version=16`,
+		} {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return errors.New("activitystore: reconciliation source migration failed")
+			}
 		}
 	}
 	var verifier string

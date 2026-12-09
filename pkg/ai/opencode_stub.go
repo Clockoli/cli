@@ -35,3 +35,21 @@ func LocalOpenCodeSQLiteSources(context.Context) ([]LocalActivitySource, error) 
 func ReadLocalOpenCodeSQLite(context.Context, LocalActivitySource) (LocalActivityRead, error) {
 	return LocalActivityRead{}, errors.New("OpenCode SQLite reader unsupported on this platform")
 }
+
+// OpenCodeDirectUserKey is an unavailable native-message join on this target.
+type OpenCodeDirectUserKey struct {
+	SessionID string
+	MessageID string
+	Ordinal   int64
+}
+
+// OpenCodeDirectUserRead is never populated on unsupported platforms.
+type OpenCodeDirectUserRead struct {
+	Read LocalActivityRead                `json:"-"`
+	Text map[OpenCodeDirectUserKey]string `json:"-"`
+}
+
+// ReadLocalOpenCodeSQLiteDirectUserText fails closed without the validated reader.
+func ReadLocalOpenCodeSQLiteDirectUserText(context.Context, LocalActivitySource) (OpenCodeDirectUserRead, error) {
+	return OpenCodeDirectUserRead{}, errors.New("OpenCode SQLite reader unsupported on this platform")
+}

@@ -1,0 +1,142 @@
+package clockoli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/Clockoli/cli/internal/attributioncorpus"
+	"github.com/Clockoli/cli/internal/attributionnative"
+	"github.com/Clockoli/cli/internal/attributionsource"
+)
+
+// All three Python stages must observe one sealed Hermes state. A live WAL
+// database cannot be pinned by hashing only its main file. This is a safety
+// gate, not an activity-selection rule or a change to the translated pipeline.
+func sealedHermesDigest(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("sealed Hermes snapshot must be a regular file")
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); !os.IsNotExist(err) {
+			return "", fmt.Errorf("sealed Hermes snapshot has a sidecar")
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	closeErr := f.Close()
+	if err != nil {
+		return "", err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); !os.IsNotExist(err) {
+			return "", fmt.Errorf("sealed Hermes snapshot changed during read")
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// The original Python experiment has one explicit source inventory, identity
+// key, alias key and task cohort. The port keeps those inputs explicit: it
+// neither invents another selection rule nor reads the production time store.
+func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("attribution port-prepare", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	sourceMap := flags.String("source-map", "", "local selected source map")
+	idKey := flags.String("identity-key", "", "existing source identity key")
+	aliasKey := flags.String("alias-key", "", "existing private event alias key")
+	state := flags.String("hermes-state", "", "read-only native Hermes state")
+	manifest := flags.String("manifest", "", "task cohort")
+	graph := flags.String("graph", "", "retrospective relationships")
+	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound for retrieval")
+	cutoff := flags.String("cutoff-utc", "", "UTC exclusive upper bound for source and retrieval")
+	output := flags.String("output", "", "new private output directory")
+	if flags.Parse(args) != nil || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, "Invalid port-prepare arguments")
+		return 2
+	}
+	for _, path := range []string{*sourceMap, *idKey, *aliasKey, *state, *manifest, *graph, *output} {
+		if !filepath.IsAbs(path) {
+			fmt.Fprintln(stderr, "Port-prepare requires absolute private input and output paths")
+			return 2
+		}
+	}
+	parent, err := os.Lstat(filepath.Dir(*output))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+		fmt.Fprintln(stderr, "Port-prepare requires an existing owner-only output parent")
+		return 2
+	}
+	if _, err := os.Lstat(*output); !os.IsNotExist(err) {
+		fmt.Fprintln(stderr, "Port-prepare refuses an existing output")
+		return 1
+	}
+	initial, err := sealedHermesDigest(*state)
+	if err != nil {
+		fmt.Fprintln(stderr, "Port-prepare requires a sealed Hermes snapshot without SQLite sidecars")
+		return 2
+	}
+	checkSnapshot := func() bool {
+		current, err := sealedHermesDigest(*state)
+		return err == nil && current == initial
+	}
+	if err := os.Mkdir(*output, 0700); err != nil {
+		fmt.Fprintln(stderr, "Unable to create private port output")
+		return 1
+	}
+	ctx := context.Background()
+	index := filepath.Join(*output, "index.sqlite")
+	if _, err := attributionsource.BuildSealed(ctx, attributionsource.Config{
+		SourceMap: *sourceMap, IdentityKey: *idKey, HermesState: *state,
+		Output: index, TitlesOutput: filepath.Join(*output, "titles.sqlite"), CutoffUTC: *cutoff,
+	}); err != nil {
+		fmt.Fprintln(stderr, "Offline source index incomplete; private output retained")
+		return 1
+	}
+	if !checkSnapshot() {
+		fmt.Fprintln(stderr, "Sealed Hermes snapshot changed during source indexing; private output retained")
+		return 1
+	}
+	corpus := filepath.Join(*output, "segments.sqlite")
+	if _, err := attributioncorpus.BuildSealed(ctx, attributioncorpus.Config{
+		SourceIndex: index, Inventory: *sourceMap, HermesState: *state,
+		IdentityKey: *idKey, AliasKey: *aliasKey, Output: corpus, CutoffUTC: *cutoff,
+	}); err != nil {
+		fmt.Fprintln(stderr, "Offline corpus incomplete; private output retained")
+		return 1
+	}
+	if !checkSnapshot() {
+		fmt.Fprintln(stderr, "Sealed Hermes snapshot changed during corpus preparation; private output retained")
+		return 1
+	}
+	activity := filepath.Join(*output, "activity.sqlite")
+	if _, err := attributionnative.BuildSealed(ctx, attributionnative.Config{
+		Corpus: corpus, SourceIndex: index, Inventory: *sourceMap,
+		HermesState: *state, IdentityKey: *idKey, AliasKey: *aliasKey, Output: activity, CutoffUTC: *cutoff,
+	}); err != nil {
+		fmt.Fprintln(stderr, "Offline native activity incomplete; private output retained")
+		return 1
+	}
+	if !checkSnapshot() {
+		fmt.Fprintln(stderr, "Sealed Hermes snapshot changed during native activity preparation; private output retained")
+		return 1
+	}
+	// This reuses the single tested request writer; it invokes no model.
+	return runAttributionPortOffline([]string{
+		"--activity-db", activity, "--manifest", *manifest,
+		"--graph", *graph, "--output", filepath.Join(*output, "batch"),
+		"--cohort-start-utc", *cohortStart, "--cutoff-utc", *cutoff,
+	}, stdout, stderr)
+}

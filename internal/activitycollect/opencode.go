@@ -121,6 +121,27 @@ func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, s
 	return Outcome{Status: "unavailable", ErrorCode: "io"}, activitystore.ErrConflict
 }
 
+// OpenCodeMetadataFingerprint is the collector's canonical HMAC-normalized
+// metadata projection, shared with the exact native mapping verifier.
+func OpenCodeMetadataFingerprint(store *activitystore.Store, sourceID string, records []ai.LocalActivityRecord) (string, error) {
+	if store == nil || sourceID == "" {
+		return "", errors.New("invalid OpenCode source")
+	}
+	b := activitystore.Batch{}
+	if err := projectOpenCode(store, sourceID, records, &b); err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(struct {
+		Observations []activitystore.Observation
+		Usage        []activitystore.UsageEvent
+	}{b.Observations, b.Usage})
+	if err != nil {
+		return "", err
+	}
+	fingerprint := sha256.Sum256(encoded)
+	return hex.EncodeToString(fingerprint[:]), nil
+}
+
 func openCodeSQLiteOffsetsValid(records []ai.LocalActivityRecord) bool {
 	for _, record := range records {
 		if record.Offset <= 0 {

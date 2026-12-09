@@ -19,6 +19,14 @@ import (
 	"unicode/utf16"
 )
 
+// Match the extension's normalizeTaskTitle predicate for stored v1 records:
+// only ASCII doubled spaces and CR/LF/TAB collapse inside the title. Unicode
+// whitespace such as an internal NBSP is preserved, and JS slices UTF-16 units.
+func validStoredWorkTitle(title string) bool {
+	return strings.TrimSpace(title) == title && !strings.ContainsAny(title, "\r\n	") &&
+		!strings.Contains(title, "  ") && len(utf16.Encode([]rune(title))) <= 300
+}
+
 type Entry struct {
 	RecordID, ActorKind, ActorID, TaskKind, TaskID, TaskURL, Repository, UpdatedAt string
 	StartMS, EndMS                                                                 int64
@@ -241,7 +249,7 @@ func parseRecord(line []byte, month, login, expectedState string) (Entry, error)
 		}
 	}
 	var title string
-	if json.Unmarshal(item["title"], &title) != nil || len(item["title"]) == 0 || item["title"][0] != '"' || strings.TrimSpace(title) != title || strings.ContainsAny(title, "\r\n	") || strings.Contains(title, "  ") || len(utf16.Encode([]rune(title))) > 300 {
+	if json.Unmarshal(item["title"], &title) != nil || len(item["title"]) == 0 || item["title"][0] != '"' || !validStoredWorkTitle(title) {
 		return e, errInvalid
 	}
 	activity, err := object(m["activity"])

@@ -423,6 +423,19 @@ func (s *Store) SearchAttributionTasks(ctx context.Context, q string, n int) ([]
 
 // SearchRankedAttributionTasks ranks keyed task terms with exact IDs outside budget.
 func (s *Store) SearchRankedAttributionTasks(ctx context.Context, query string, budget int, exactIDs []string) ([]RankedTaskHit, bool, error) {
+	return s.searchRankedAttributionTasks(ctx, query, budget, exactIDs, nil)
+}
+
+// SearchRankedAttributionTasksEligible filters a bounded task allowlist before
+// applying the FTS limit, rather than losing hits to unrelated catalog tasks.
+func (s *Store) SearchRankedAttributionTasksEligible(ctx context.Context, query string, budget int, eligibleIDs []string) ([]RankedTaskHit, bool, error) {
+	if len(eligibleIDs) == 0 || len(eligibleIDs) > 20 || validateRankedQuery(query, budget, eligibleIDs) != nil {
+		return nil, false, errors.New("activitystore: invalid eligible task query")
+	}
+	return s.searchRankedAttributionTasks(ctx, query, budget, nil, eligibleIDs)
+}
+
+func (s *Store) searchRankedAttributionTasks(ctx context.Context, query string, budget int, exactIDs, eligibleIDs []string) ([]RankedTaskHit, bool, error) {
 	if err := validateRankedQuery(query, budget, exactIDs); err != nil {
 		return nil, false, err
 	}
@@ -448,6 +461,12 @@ func (s *Store) SearchRankedAttributionTasks(ctx context.Context, query string, 
 	if term := s.lexicalQuery(query); term != "" {
 		statement := `SELECT t.id,t.revision,bm25(attribution_task_fts) FROM attribution_task_fts JOIN attribution_tasks t ON t.rowid=attribution_task_fts.rowid WHERE attribution_task_fts MATCH ?`
 		args := []any{term}
+		if len(eligibleIDs) > 0 {
+			statement += ` AND t.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(eligibleIDs)), ",") + `)`
+			for _, id := range eligibleIDs {
+				args = append(args, id)
+			}
+		}
 		statement, args = excludeExact(statement, args, "t.id", exactIDs)
 		statement += ` ORDER BY bm25(attribution_task_fts),t.id LIMIT ?`
 		args = append(args, budget+1)
@@ -691,6 +710,73 @@ func (s *Store) SaveAttributionInvocation(ctx context.Context, call AttributionI
 		return errors.New("activitystore: invocation commit failed")
 	}
 	return nil
+}
+
+// ReconciliationInvocation returns an exact, durable candidate selection for a
+// caller-keyed publication context. Incomplete or mixed rows fail closed; the
+// caller must bind that context to its source, scope, candidate set and revisions.
+func (s *Store) ReconciliationInvocation(ctx context.Context, contextID, modelID, promptVersion string, candidates []AttributionPrediction) (AttributionInvocation, bool, error) {
+	if !digest(contextID) || !validLabel(modelID) || !validLabel(promptVersion) || len(candidates) == 0 || len(candidates) > 100 {
+		return AttributionInvocation{}, false, errors.New("activitystore: invalid invocation lookup")
+	}
+	want := make(map[string]int64, len(candidates))
+	for _, p := range candidates {
+		if !digest(p.CandidateID) || p.TaskRevision < 1 || want[p.CandidateID] != 0 {
+			return AttributionInvocation{}, false, errors.New("activitystore: invalid invocation candidates")
+		}
+		want[p.CandidateID] = p.TaskRevision
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return AttributionInvocation{}, false, errors.New("activitystore: invocation lookup begin failed")
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT candidate_id,task_revision,choice_id,invocation_id FROM attribution_predictions WHERE context_id=? AND model_id=? AND prompt_version=?`, contextID, modelID, promptVersion)
+	if err != nil {
+		return AttributionInvocation{}, false, errors.New("activitystore: invocation lookup failed")
+	}
+	var call AttributionInvocation
+	seen := map[string]bool{}
+	conflict := false
+	for rows.Next() {
+		var p AttributionPrediction
+		var invocationID string
+		if err = rows.Scan(&p.CandidateID, &p.TaskRevision, &p.ChoiceID, &invocationID); err != nil {
+			break
+		}
+		if want[p.CandidateID] != p.TaskRevision || seen[p.CandidateID] || !digest(p.ChoiceID) || !digest(invocationID) || call.ID != "" && call.ID != invocationID {
+			conflict = true
+			break
+		}
+		seen[p.CandidateID] = true
+		call.ID = invocationID
+		call.Predictions = append(call.Predictions, p)
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+	if err != nil {
+		return AttributionInvocation{}, false, errors.New("activitystore: invocation lookup failed")
+	}
+	if conflict || len(call.Predictions) != 0 && len(call.Predictions) != len(want) {
+		return AttributionInvocation{}, false, ErrConflict
+	}
+	if len(call.Predictions) == 0 {
+		return AttributionInvocation{}, false, nil
+	}
+	call.ContextID, call.ModelID, call.PromptVersion = contextID, modelID, promptVersion
+	err = tx.QueryRowContext(ctx, `SELECT input_tokens,output_tokens FROM attribution_usage WHERE id=? AND context_id=? AND model_id=? AND prompt_version=?`, call.ID, contextID, modelID, promptVersion).Scan(&call.InputTokens, &call.OutputTokens)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AttributionInvocation{}, false, ErrConflict
+	}
+	if err != nil {
+		return AttributionInvocation{}, false, errors.New("activitystore: invocation usage read failed")
+	}
+	if err = tx.Commit(); err != nil {
+		return AttributionInvocation{}, false, errors.New("activitystore: invocation lookup commit failed")
+	}
+	return call, true, nil
 }
 func (s *Store) SetAttributionOverride(ctx context.Context, contextID, choiceID string) error {
 	return s.SetAttributionCandidateOverride(ctx, contextID, choiceID, choiceID)

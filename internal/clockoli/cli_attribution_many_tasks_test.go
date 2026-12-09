@@ -2,6 +2,7 @@ package clockoli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Clockoli/cli/internal/activitystore"
 )
 
 func TestReconcileTaskCatalogBeyondOneHundred(t *testing.T) {
@@ -70,5 +73,69 @@ func TestReconcileTaskCatalogBeyondOneHundred(t *testing.T) {
 	args := []string{"attribution", "reconcile", "--db", db, "--directory", dir, "--source", source, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--complete", "--attest-unfiltered", "--provider", "test"}
 	if code := Run(args, &out, &diag); code != 0 || !strings.Contains(out.String(), `"decisions":1`) || !strings.Contains(out.String(), `"exact_only":1`) {
 		t.Fatalf("catalog cap: %d %s", code, out.String())
+	}
+}
+
+func TestRankedTokenTasksScopesBeforeSharedTermLimit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := activitystore.Open(context.Background(), activitystore.Options{DBPath: filepath.Join(dir, "activity.sqlite"), ConfigDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ids := make([]string, 0, 121)
+	for i := 0; i < 121; i++ {
+		id := s.ScopedID("shared-word-task", fmt.Sprint(i))
+		if _, err := s.UpsertAttributionTask(ctx, activitystore.AttributionTask{ID: id, Text: "background cache"}, 0); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	global, truncated, err := s.SearchRankedAttributionTasks(ctx, "cache", 100, nil)
+	if err != nil || !truncated {
+		t.Fatalf("global fixture: hits=%d truncated=%v err=%v", len(global), truncated, err)
+	}
+	seen := make(map[string]bool, len(global))
+	for _, hit := range global {
+		seen[hit.ID] = true
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			ranks, atLimit, err := rankedTokenTasks(ctx, s, "cache", map[string]bool{id: true})
+			if err != nil || atLimit || ranks[id] != 1 || len(ranks) != 1 {
+				t.Fatalf("eligible task lost: ranks=%d atLimit=%v err=%v", len(ranks), atLimit, err)
+			}
+			return
+		}
+	}
+	t.Fatal("no task beyond global FTS cap")
+}
+
+func TestRankedTokenTasksLongBoundedExcerptStillFindsEligible(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := activitystore.Open(context.Background(), activitystore.Options{DBPath: filepath.Join(dir, "activity.sqlite"), ConfigDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id := s.ScopedID("bounded-long-task", "cache")
+	if _, err := s.UpsertAttributionTask(context.Background(), activitystore.AttributionTask{ID: id, Text: "repair cache"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	for i := 0; i < 150; i++ {
+		fmt.Fprintf(&text, "word%d ", i)
+	}
+	text.WriteString("cache")
+	ranks, atLimit, err := rankedTokenTasks(context.Background(), s, text.String(), map[string]bool{id: true})
+	if err != nil || atLimit || ranks[id] == 0 {
+		t.Fatalf("bounded excerpt lost task: found=%v limit=%v err=%v", ranks[id] != 0, atLimit, err)
 	}
 }

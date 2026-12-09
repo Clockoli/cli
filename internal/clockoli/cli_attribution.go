@@ -103,16 +103,33 @@ func runTimeAttribution(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// Experimental attribution never invokes a provider. The installed provider
-// tools can read authentication files; an opt-in flag does not sandbox them.
+// Only reconcile's explicitly acknowledged Codex mode can invoke a provider.
+// Read-only execution is not a credential or unrelated-file boundary.
 func runAttribution(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 2 {
 		fmt.Fprintln(stderr, "Attribution requires a subcommand")
 		return 2
 	}
 	if args[1] == "run" {
-		fmt.Fprintln(stderr, "Provider inference unavailable: credential isolation has not been verified")
-		return 1
+		return runAttributionRun(args[2:], stdout, stderr)
+	}
+	if args[1] == "sync" {
+		return runAttributionSync(args[2:], stdout, stderr)
+	}
+	if args[1] == "init" {
+		return runAttributionInit(args[2:], stdout, stderr)
+	}
+	if args[1] == "discover" {
+		return runAttributionDiscover(args[2:], stdout, stderr)
+	}
+	if args[1] == "port-offline" {
+		return runAttributionPortOffline(args[2:], stdout, stderr)
+	}
+	if args[1] == "port-prepare" {
+		return runAttributionPortPrepare(args[2:], stdout, stderr)
+	}
+	if args[1] == "port-infer" {
+		return runAttributionPortInfer(args[2:], stdout, stderr)
 	}
 	if args[1] == "reconcile" {
 		return runAttributionReconcile(args[2:], stdout, stderr)
@@ -142,6 +159,37 @@ func runAttribution(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// Initialize only a fresh, explicitly named store in a private directory;
+// unlike collect, this command never discovers or reads agent history.
+func runAttributionInit(args []string, stdout, stderr io.Writer) int {
+	f := flag.NewFlagSet("attribution init", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	db := f.String("db", "", "new private activity database")
+	if f.Parse(args) != nil || f.NArg() != 0 || !filepath.IsAbs(*db) {
+		fmt.Fprintln(stderr, "Init requires an absolute --db in a private directory")
+		return 2
+	}
+	parent, err := os.Lstat(filepath.Dir(*db))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+		fmt.Fprintln(stderr, "Init requires an existing owner-only directory")
+		return 2
+	}
+	if _, err := os.Lstat(*db); !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(stderr, "Init refuses to replace existing storage")
+		return 1
+	}
+	store, err := activitystore.Open(context.Background(), attributionOptions(*db))
+	if err != nil {
+		fmt.Fprintln(stderr, "Unable to initialize private activity storage")
+		return 1
+	}
+	if err := store.Close(); err != nil {
+		fmt.Fprintln(stderr, "Unable to close private activity storage")
+		return 1
+	}
+	return attributionResult(stdout, stderr, attributionReport{State: "initialized"}, 0)
+}
+
 func attributionOptions(db string) activitystore.Options {
 	opts := activitystore.Options{DBPath: db}
 	if db != "" {
@@ -151,11 +199,13 @@ func attributionOptions(db string) activitystore.Options {
 }
 
 type attributionReport struct {
-	State       string `json:"state"`
-	Reason      string `json:"reason,omitempty"`
-	Indexed     int    `json:"indexed"`
-	AtLimit     bool   `json:"at_limit,omitempty"`
-	UsageTokens int64  `json:"provider_usage_tokens,omitempty"`
+	State             string   `json:"state"`
+	Reason            string   `json:"reason,omitempty"`
+	Histories         []string `json:"histories,omitempty"`
+	InferenceProvider string   `json:"inference_provider,omitempty"`
+	Indexed           int      `json:"indexed"`
+	AtLimit           bool     `json:"at_limit,omitempty"`
+	UsageTokens       int64    `json:"provider_usage_tokens,omitempty"`
 }
 
 func attributionResult(stdout, stderr io.Writer, report attributionReport, code int) int {
@@ -279,7 +329,11 @@ func runAttributionRead(command string, args []string, stdin io.Reader, stdout, 
 	ctx := context.Background()
 	store, err := activitystore.OpenExisting(ctx, attributionOptions(*db))
 	if errors.Is(err, activitystore.ErrUninitialized) {
-		return attributionResult(stdout, stderr, attributionReport{State: "unavailable", Reason: "uninitialized"}, 0)
+		state := "unavailable"
+		if command == "usage" {
+			state = "uninitialized"
+		}
+		return attributionResult(stdout, stderr, attributionReport{State: state, Reason: "uninitialized"}, 0)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "Unable to read local activity storage")

@@ -64,7 +64,10 @@ func reconcileMissingWithHook(ctx context.Context, store *activitystore.Store, h
 		return result, err
 	}
 	for _, source := range stored {
-		if !validSourceType(source.Type) || found[source.ID] {
+		if !validSourceType(source.Type) {
+			return result, errors.New("unsupported stored activity source type")
+		}
+		if found[source.ID] {
 			continue
 		}
 		for attempt := 0; attempt < 5; attempt++ {

@@ -1,0 +1,290 @@
+package attributionparity
+
+import (
+	"database/sql"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+var refClause = regexp.MustCompile(`(?i)\b(?:please|read|review|fix|implement|work on|investigate|look at|check|analy[sz]e|evaluate)\b|(?:почитай|посмотри|изучи|проверь|сделай|исправь|разбери|оцен[иь]|подтверди)`)
+var related = regexp.MustCompile(`(?i)\b(?:depends? on|dependency|related|see also|compare|similar to|linked to|blocks?)\b|(?:зависит|связан|похож|сравни)`)
+var review = regexp.MustCompile(`(?i)\b(?:review|audit|evaluate|read|look at|check)\b|(?:почитай|посмотри|изучи|проверь|оцен[иь]|подтверди)`)
+var synthetic = regexp.MustCompile(`(?i)^\s*(?:\[IMPORTANT:|\[INTERNAL NOTIFICATION|\[ASYNC DELEGATION|\[CONTEXT COMPACTION|\[System:|#\s*AGENTS\.md instructions|Write a Git commit message for the supplied changes\.)`)
+var machine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:|\+\s+(?:export|token=|source=|set\s+-)|Waiting for the cluster test|\{\s*"(?:card|data|results)"\s*:)`)
+var localPath = regexp.MustCompile(`(?i)(?:file://)?/(?:Users|home|private|var|tmp|opt|root|Volumes)/(?:[^\s,;"<>\]\)]+)`)
+var privateRepo = regexp.MustCompile(`(?i)\bmanticoresoftware/clockoli-data\b`)
+var continuation = regexp.MustCompile(`(?i)^\s*(?:ок\b|давай\b|продолж|сделай\b|исправь\b|посмотри\b|проверь\b|fix\b|continue\b|proceed\b|implement\s+the\s+proposed)`)
+
+func russianContinuation(text string) bool {
+	s := strings.ToLower(strings.TrimLeft(text, " \t\r\n"))
+	if strings.HasPrefix(s, "продолж") {
+		return true
+	}
+	for _, prefix := range []string{"ок", "давай", "сделай", "исправь", "посмотри", "проверь"} {
+		if strings.HasPrefix(s, prefix) {
+			rest := []rune(strings.TrimPrefix(s, prefix))
+			if len(rest) == 0 || !(unicode.IsLetter(rest[0]) || unicode.IsDigit(rest[0]) || rest[0] == '_') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scrub(s string) string {
+	return localPath.ReplaceAllString(privateRepo.ReplaceAllString(s, "[private repository omitted]"), "[private_path omitted]")
+}
+func exactDecision(text, url string, refs []string) string {
+	seen := stringSet(refs)
+	if !seen[url] || len(seen) > 1 || !strings.Contains(text, url) {
+		return "no_strong_exact_instruction"
+	}
+	for _, loc := range regexp.MustCompile(regexp.QuoteMeta(url)).FindAllStringIndex(text, -1) {
+		start, end := utf8.RuneCountInString(text[:loc[0]])-140, utf8.RuneCountInString(text[:loc[1]])+220
+		runes := []rune(text)
+		if start < 0 {
+			start = 0
+		}
+		if end > len(runes) {
+			end = len(runes)
+		}
+		clause := string(runes[start:end])
+		if related.MatchString(clause) {
+			continue
+		}
+		if refClause.MatchString(clause) {
+			if review.MatchString(clause) {
+				return "direct_review_or_investigation"
+			}
+			return "direct_implementation"
+		}
+	}
+	return "mention_or_ambiguous"
+}
+func salient(chunks []string, terms map[string]bool, limit int) ([]string, bool) {
+	type scored struct{ i, n int }
+	scores := make([]scored, len(chunks))
+	chosen := map[int]bool{}
+	for i, s := range chunks {
+		scores[i] = scored{i, intersection(terms, allTokens(s, 2))}
+	}
+	if len(chunks) > 0 {
+		chosen[0] = true
+		chosen[len(chunks)-1] = true
+	}
+	sort.Slice(scores, func(i, j int) bool {
+		if scores[i].n != scores[j].n {
+			return scores[i].n > scores[j].n
+		}
+		return scores[i].i < scores[j].i
+	})
+	for _, s := range scores {
+		if s.n > 0 {
+			chosen[s.i] = true
+		}
+		if len(chosen) >= 5 {
+			break
+		}
+	}
+	out := []string{}
+	total := 0
+	partial := len(chosen) < len(chunks)
+	for i, s := range chunks {
+		if !chosen[i] {
+			continue
+		}
+		length := utf8.RuneCountInString(s)
+		if total+length > limit {
+			partial = true
+			continue
+		}
+		out = append(out, s)
+		total += length
+	}
+	return out, partial
+}
+func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
+	records, e := readActivities(db, false)
+	if e != nil {
+		return nil, nil, e
+	}
+	tasks := retr["tasks"].(map[string]any)
+	offers := map[string]map[string]any{}
+	rankMaps := map[string]map[string]map[string]any{}
+	for task, raw := range tasks {
+		info := raw.(map[string]any)
+		ranks := map[string]map[string]any{}
+		for _, v := range info["ranked_all"].([]map[string]any) {
+			ranks[v["activity_alias"].(string)] = v
+		}
+		rankMaps[task] = ranks
+	}
+	counts := map[string]int{}
+	pruned := map[string]int{}
+	for _, task := range sortedKeys(tasks) {
+		info := tasks[task].(map[string]any)
+		url := info["canonical_url"].(string)
+		parts := strings.Split(url, "/")
+		project := ""
+		if len(parts) >= 5 {
+			project = strings.TrimSuffix(strings.ToLower(parts[4]), "-issues")
+		}
+		title := info["title"].(string)
+		for _, a := range info["offers"].(map[string][]string)["200"] {
+			h := rankMaps[task][a]
+			r := records[a]
+			text := strings.Join(stringsJSON(r.Chunks), " ")
+			titleTokens := allTokens(title, 4)
+			contents := allTokens(text, 2)
+			strongTitle := intersection(titleTokens, contents) >= 2
+			projectMention := project != "" && strings.Contains(strings.ToLower(text), project)
+			metaRelated := h["repository_hint"].(bool) || h["branch_hint"].(bool)
+			explicit := h["explicit_reference"].(bool)
+			if synthetic.MatchString(text) || machine.MatchString(text) {
+				pruned["synthetic_or_machine_output_not_direct_instruction"]++
+				continue
+			}
+			trim := strings.Trim(text, " \n\t")
+			if trim == "" || text == "[fenced code omitted]" || text == "[inline code omitted]" || text == "[diff truncated]" {
+				pruned["content_redacted_no_instruction_left"]++
+				continue
+			}
+			relatedEnough := explicit || (metaRelated && h["term_overlap"].(int) >= 1) || (strongTitle && (projectMention || h["title_overlap"].(int) >= 2) && h["term_overlap"].(int) >= 3)
+			if r.Repository.Valid && !metaRelated && !explicit && !(projectMention && strongTitle && h["term_overlap"].(int) >= 4) {
+				relatedEnough = false
+			}
+			if !relatedEnough {
+				pruned["insufficient_relevance_for_private_transmission"]++
+				continue
+			}
+			resolution := "no_strong_exact_instruction"
+			if explicit {
+				resolution = exactDecision(text, url, stringsJSON(r.Refs))
+			}
+			status := "model_candidate"
+			evidence := "ranked_lexical_temporal"
+			if strings.HasPrefix(resolution, "direct_") {
+				status = "deterministic"
+				evidence = resolution
+				counts["deterministic_pairs"]++
+			} else {
+				if explicit {
+					evidence = "reference_mention"
+				}
+				counts["model_pairs"]++
+			}
+			if offers[a] == nil {
+				offers[a] = map[string]any{}
+			}
+			offers[a][task] = map[string]any{"status": status, "rank": h["rank"], "evidence": evidence}
+			counts["eligible_pairs"]++
+		}
+	}
+	counts["eligible_unique_activities"] = len(offers)
+	aliases := sortedKeys(offers)
+	sort.Slice(aliases, func(i, j int) bool {
+		x, y := records[aliases[i]], records[aliases[j]]
+		if x.UTC != y.UTC {
+			return x.UTC < y.UTC
+		}
+		return aliases[i] < aliases[j]
+	})
+	cases := []any{}
+	for _, a := range aliases {
+		r := records[a]
+		taskmap := offers[a]
+		remaining := []string{}
+		for _, t := range sortedKeys(taskmap) {
+			if taskmap[t].(map[string]any)["status"] == "model_candidate" {
+				remaining = append(remaining, t)
+			}
+		}
+		if len(remaining) == 0 {
+			counts["fully_bypassed_activities"]++
+			continue
+		}
+		terms := map[string]bool{}
+		for _, task := range remaining {
+			info := tasks[task].(map[string]any)
+			for x := range allTokens(info["title"].(string)+" "+info["description_retrieval_only"].(string), 3) {
+				terms[x] = true
+			}
+		}
+		chunks := stringsJSON(r.Chunks)
+		snippets, partial := salient(chunks, terms, 1250)
+		prior := []any{}
+		if utf8.RuneCountInString(strings.Join(chunks, " ")) < 180 || continuation.MatchString(strings.Join(chunks, " ")) || russianContinuation(strings.Join(chunks, " ")) {
+			previous := stringsJSON(r.Prior)
+			if len(previous) > 2 {
+				previous = previous[len(previous)-2:]
+			}
+			for _, prev := range previous {
+				p, ok := records[prev]
+				if !ok || p.Logical != r.Logical {
+					continue
+				}
+				selected, pPartial := salient(stringsJSON(p.Chunks), terms, 420)
+				if len(selected) > 0 && !synthetic.MatchString(strings.Join(selected, " ")) && !machine.MatchString(strings.Join(selected, " ")) {
+					clean := []string{}
+					for _, s := range selected {
+						clean = append(clean, scrub(s))
+					}
+					prior = append(prior, map[string]any{"redacted_context": clean, "partial": pPartial || p.Partial != 0})
+				}
+			}
+		}
+		cleanSnippets := []string{}
+		for _, s := range snippets {
+			cleanSnippets = append(cleanSnippets, scrub(s))
+		}
+		cases = append(cases, map[string]any{"case_id": a, "task_options": remaining, "activity": map[string]any{"agent": r.Agent, "utc": r.UTC, "logical_session_alias": r.Logical, "native_status": r.Status, "native_turn_alias": null(r.Turn), "repository": null(r.Repository), "branch": scrub(value(r.Branch)), "source_title": scrub(value(r.Title)), "typed_refs": stringsJSON(r.Refs), "direct_user_segments": cleanSnippets, "preceding_user_context": prior, "partial": r.Partial != 0 || partial}})
+		counts["provider_cases"]++
+		if r.Partial != 0 || partial {
+			counts["partial_provider_cases"]++
+		}
+		if len(prior) > 0 {
+			counts["context_predecessor_cases"]++
+		}
+	}
+	catalog := []any{}
+	ids := map[string]string{}
+	for _, task := range sortedKeys(tasks) {
+		info := tasks[task].(map[string]any)
+		url := info["canonical_url"].(string)
+		ids[url] = task
+		kind := "pull_request"
+		if strings.Contains(url, "/issues/") {
+			kind = "issue"
+		}
+		catalog = append(catalog, map[string]any{"id": task, "title": scrub(info["title"].(string)), "url": url, "kind": kind, "description_excerpt": scrub(truncateRunes(info["description_retrieval_only"].(string), 900)), "description_retrospective": true})
+	}
+	var graph graphData
+	if e = readJSON(graphPath, &graph); e != nil {
+		return nil, nil, e
+	}
+	relationships := []any{}
+	for _, edge := range graph.Edges {
+		f, fok := ids[edge.From]
+		t, tok := ids[edge.To]
+		if fok && tok && allowedEdge(edge.Kind) {
+			relationships = append(relationships, map[string]any{"from_id": f, "to_id": t, "kind": edge.Kind, "retrospective_evidence_only": true})
+		}
+	}
+	deterministic := []any{}
+	for _, a := range aliases {
+		for _, task := range sortedKeys(offers[a]) {
+			entry := offers[a][task].(map[string]any)
+			if entry["status"] == "deterministic" {
+				deterministic = append(deterministic, map[string]any{"activity_alias": a, "task_id": task, "kind": entry["evidence"], "rank": entry["rank"]})
+			}
+		}
+	}
+	trace := map[string]any{"version": 4, "deterministic": deterministic, "offers": offers, "privacy_gate_exclusions": pruned, "counts": counts, "policy": "Fixed Nov17-Dec2 activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"}
+	if bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string); bounds[0] != frozenCohortStart || bounds[1] != frozenCutoff {
+		trace["policy"] = "Caller-bounded activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"
+	}
+	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": instruction}, trace, nil
+}

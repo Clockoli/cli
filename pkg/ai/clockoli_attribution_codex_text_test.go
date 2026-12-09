@@ -272,6 +272,21 @@ func TestCodexTextNativeEchoDeduplicated(t *testing.T) {
 	}
 }
 
+func TestCodexSyntheticUserRoleRetainsCollectorIdentityWithoutText(t *testing.T) {
+	source := codexTextFixture(t, textMeta, textStart,
+		`{"type":"event_msg","timestamp":"2026-11-25T10:00:02Z","payload":{"type":"user_message","message":"[CONTEXT COMPACTION — REFERENCE ONLY] Earlier activity must not be inferred"}}`,
+		`{"type":"response_item","timestamp":"2026-11-25T10:00:03Z","payload":{"type":"message","role":"user","content":[{"type":"input_image","text":"not an instruction"}]}}`,
+		textUser("Fix synthetic task"), textEnd)
+	read, err := ReadCodexDirectUserContext(context.Background(), source, ClockoliJSONLCursor{})
+	if err != nil || len(read.Records) != 5 {
+		t.Fatalf("synthetic collector identity omitted: rows=%d err=%v", len(read.Records), err)
+	}
+	contexts := CodexDirectUserContextsIncludingEchoes("source", read.Records)
+	if len(contexts) != 3 || contexts[0].Text != "" || contexts[1].Text != "" || contexts[2].Text != "Fix synthetic task" {
+		t.Fatalf("synthetic text was exposed or later request lost: rows=%d", len(contexts))
+	}
+}
+
 func TestCodexTextNoExcerptRetainsIdentityWithoutIndexingOrLeaking(t *testing.T) {
 	const fenced = "~~~go\nPRIVATE-CANARY()\n~~~"
 	source := codexTextFixture(t, textMeta, textStart,

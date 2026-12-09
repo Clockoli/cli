@@ -9,6 +9,9 @@ import (
 )
 
 func TestMVPAndExperimentalAttributionCommandsStayDistinct(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	var out, diag bytes.Buffer
 	if code := Run([]string{"--help"}, &out, &diag); code != 0 {
 		t.Fatalf("help exited %d: %s", code, diag.String())
@@ -32,9 +35,9 @@ func TestMVPAndExperimentalAttributionCommandsStayDistinct(t *testing.T) {
 		{[]string{"attribution", "import"}, 2, ""},
 		{[]string{"explain"}, 2, ""},
 		{[]string{"attribution", "explain", "--destination", "scope"}, 2, ""},
-		{[]string{"attribution", "preview"}, 2, ""},
+		{[]string{"attribution", "preview"}, 0, `"state":"uninitialized"`},
 		{[]string{"attribution", "reconcile", "--provider", "real"}, 2, ""},
-		{[]string{"attribution", "run", "--allow-provider-context"}, 1, ""},
+		{[]string{"attribution", "run", "--allow-provider-context"}, 2, ""},
 	} {
 		out.Reset()
 		diag.Reset()

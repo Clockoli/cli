@@ -45,6 +45,21 @@ func TestSnapshotKeepsValidatedDescriptionTransient(t *testing.T) {
 	}
 }
 
+func TestSnapshotTitleMatchesStoredClockoliNormalization(t *testing.T) {
+	for _, title := range []string{"A\u00a0B", "A   B", strings.Repeat("😀", 150)} {
+		r := sample()
+		r["work_item"].(map[string]any)["title"] = title
+		_, err := LoadDirectory(fixture(t, r), "tester", Partial)
+		if title == "A   B" {
+			if err == nil {
+				t.Fatal("accepted unnormalized ASCII spaces")
+			}
+		} else if err != nil {
+			t.Fatalf("rejected extension-valid title: %v", err)
+		}
+	}
+}
+
 func TestRejectMismatchedURLDerivedTaskIdentity(t *testing.T) {
 	r := sample()
 	r["work_item"].(map[string]any)["url"] = "https://github.com/acme/foo/issues/124"

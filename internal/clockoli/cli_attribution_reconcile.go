@@ -27,8 +27,8 @@ import (
 	"github.com/Clockoli/cli/pkg/ai"
 )
 
-// The only runnable provider is the local synthetic runner. Tests replace this
-// seam to measure calls and force failure; no production model is reachable.
+// Tests replace this seam to measure calls and force failures. The Codex
+// provider is created only after an explicit local experimental opt-in.
 var reconciliationTestRunner attributionprovider.Runner = &attributionprovider.TestProvider{}
 
 const reconcileModel = "synthetic-test-v1"
@@ -36,18 +36,23 @@ const reconcilePrompt = "local-categorical-v1"
 const reconcileAlgorithm = "temporal-fts-exact-v1"
 
 type reconciliationReport struct {
-	State        string                      `json:"state"`
-	Reason       string                      `json:"reason,omitempty"`
-	Indexed      int                         `json:"indexed"`
-	Candidates   int                         `json:"candidates"`
-	Decisions    int                         `json:"decisions"`
-	Abstained    int                         `json:"abstained"`
-	Cached       int                         `json:"cached"`
-	Calls        int                         `json:"provider_calls"`
-	ExactOnly    int                         `json:"exact_only,omitempty"`
-	AtLimit      bool                        `json:"at_limit,omitempty"`
-	Graph        string                      `json:"graph"`
-	Explanations []reconciliationExplanation `json:"explanations,omitempty"`
+	State              string                      `json:"state"`
+	Reason             string                      `json:"reason,omitempty"`
+	Indexed            int                         `json:"indexed"`
+	Candidates         int                         `json:"candidates"`
+	Decisions          int                         `json:"decisions"`
+	Abstained          int                         `json:"abstained"`
+	UnsafeAbstained    int                         `json:"unsafe_abstained,omitempty"`
+	RelevanceAbstained int                         `json:"relevance_abstained,omitempty"`
+	Cached             int                         `json:"cached"`
+	Calls              int                         `json:"provider_calls"`
+	InputTokens        int64                       `json:"input_tokens,omitempty"`
+	OutputTokens       int64                       `json:"output_tokens,omitempty"`
+	LatencyMS          int64                       `json:"inference_latency_ms,omitempty"`
+	ExactOnly          int                         `json:"exact_only,omitempty"`
+	AtLimit            bool                        `json:"at_limit,omitempty"`
+	Graph              string                      `json:"graph"`
+	Explanations       []reconciliationExplanation `json:"explanations,omitempty"`
 }
 
 // All identifiers are keyed local digests. Never export native source IDs,
@@ -73,7 +78,9 @@ func reconcileResult(out, diag io.Writer, r reconciliationReport, code int) int 
 
 type reconcileFlags struct {
 	db, directory, source, relationships, login, destination, actorKind, actorID, provider, harness string
-	complete, attested                                                                              bool
+	codexExecutable, codexModel                                                                     string
+	taskAllowlist, hermesUserAllowlist                                                              string
+	complete, attested, ackCodexRisk                                                                bool
 }
 
 func parseReconcile(args []string) (reconcileFlags, bool) {
@@ -89,10 +96,24 @@ func parseReconcile(args []string) (reconcileFlags, bool) {
 	f.StringVar(&v.actorKind, "actor-kind", "", "")
 	f.StringVar(&v.actorID, "actor-id", "", "")
 	f.StringVar(&v.provider, "provider", "", "")
+	f.StringVar(&v.codexExecutable, "codex-executable", "", "")
+	f.StringVar(&v.codexModel, "codex-model", "", "")
+	f.StringVar(&v.taskAllowlist, "task-allowlist", "", "")
+	f.StringVar(&v.hermesUserAllowlist, "hermes-direct-user-allowlist", "", "")
+	f.BoolVar(&v.ackCodexRisk, "ack-codex-read-only-risk", false, "")
 	f.StringVar(&v.harness, "harness", "codex", "")
 	f.BoolVar(&v.complete, "complete", false, "")
 	f.BoolVar(&v.attested, "attest-unfiltered", false, "")
-	ok := f.Parse(args) == nil && f.NArg() == 0 && filepath.IsAbs(v.db) && filepath.IsAbs(v.directory) && filepath.IsAbs(v.source) && (v.relationships == "" || filepath.IsAbs(v.relationships)) && v.login != "" && safeImportScopeValue(v.destination, 2048) && safeImportScopeValue(v.actorKind, 96) && safeImportScopeValue(v.actorID, 256) && v.complete && v.attested && v.provider == "test" && (v.harness == "codex" || v.harness == "hermes")
+	ok := f.Parse(args) == nil && f.NArg() == 0 && filepath.IsAbs(v.db) && filepath.IsAbs(v.directory) && filepath.IsAbs(v.source) && (v.relationships == "" || filepath.IsAbs(v.relationships)) && v.login != "" && safeImportScopeValue(v.destination, 2048) && safeImportScopeValue(v.actorKind, 96) && safeImportScopeValue(v.actorID, 256) && v.complete && v.attested && (v.harness == "codex" || v.harness == "hermes")
+	if v.provider == "test" {
+		ok = ok && v.codexExecutable == "" && v.codexModel == "" && v.taskAllowlist == "" && v.hermesUserAllowlist == "" && !v.ackCodexRisk
+	} else if v.provider == "codex" {
+		ok = ok && filepath.IsAbs(v.codexExecutable) && filepath.IsAbs(v.taskAllowlist) && (v.hermesUserAllowlist == "" || v.harness == "hermes" && filepath.IsAbs(v.hermesUserAllowlist)) && v.codexModel != "" && len(v.codexModel) <= 64 && strings.IndexFunc(v.codexModel, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_')
+		}) == -1 && v.ackCodexRisk
+	} else {
+		ok = false
+	}
 	return v, ok
 }
 func scopeID(s *activitystore.Store, v reconcileFlags) string {
@@ -107,8 +128,16 @@ func reconcileFail(out, diag io.Writer, reason string, r reconciliationReport) i
 func runAttributionReconcile(args []string, out, diag io.Writer) int {
 	v, ok := parseReconcile(args)
 	if !ok {
-		fmt.Fprintln(diag, "Reconcile requires absolute --db --directory --source, explicit scope, --complete --attest-unfiltered, and --provider test; real providers disabled")
+		fmt.Fprintln(diag, "Reconcile requires absolute --db --directory --source, explicit scope, --complete --attest-unfiltered, and --provider test|codex; Codex requires absolute --codex-executable and --task-allowlist, --codex-model, and --ack-codex-read-only-risk")
 		return 2
+	}
+	runner := reconciliationTestRunner
+	model := reconcileModel
+	prompt := reconcilePrompt
+	if v.provider == "codex" {
+		runner = &attributionprovider.Provider{Executable: v.codexExecutable, Model: v.codexModel}
+		model = v.codexModel
+		prompt = "codex-local-categorical-v1"
 	}
 	// Validate the whole authorized snapshot and actor before any writable open.
 	snapshot, err := clockolitime.LoadDirectory(v.directory, v.login, clockolitime.Complete)
@@ -120,9 +149,18 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 			return reconcileFail(out, diag, "actor_scope_mismatch", reconciliationReport{})
 		}
 	}
+	allowedTasks, err := loadReconcileTaskAllowlist(v.taskAllowlist, snapshot)
+	if err != nil {
+		return reconcileFail(out, diag, "invalid_task_allowlist", reconciliationReport{})
+	}
 	edges, err := loadOfflineEdges(v.relationships, snapshot)
 	if err != nil {
 		return reconcileFail(out, diag, "invalid_relationships", reconciliationReport{Graph: "rejected"})
+	}
+	for _, edge := range edges {
+		if allowedTasks != nil && (!allowedTasks[edge.FromURL] || !allowedTasks[edge.ToURL]) {
+			return reconcileFail(out, diag, "invalid_relationships", reconciliationReport{Graph: "rejected"})
+		}
 	}
 	canonical, err := filepath.EvalSymlinks(v.source)
 	if err != nil {
@@ -133,6 +171,15 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		typ = "sqlite"
 	}
 	source := ai.LocalActivitySource{Harness: v.harness, Type: typ, Path: canonical}
+	var curatedHermesUsers map[int64]bool
+	var curatedSourceHash string
+	if v.hermesUserAllowlist != "" {
+		curatedHermesUsers, curatedSourceHash, err = loadCuratedHermesUsers(v.hermesUserAllowlist, canonical)
+		if err != nil {
+			return reconcileFail(out, diag, "invalid_hermes_attestation", reconciliationReport{})
+		}
+		prompt += "-curated-" + curatedSourceHash[:16]
+	}
 	ctx := context.Background()
 	if v.harness == "hermes" {
 		if _, err = ai.ReadLocalHermesDirectText(ctx, canonical); err != nil {
@@ -173,14 +220,32 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		unchanged = exists && cursor.Status == "complete" && cursor.Offset == cursor.SourceSize && reconcileCursorMatches(observedCursor, cursor)
 	}
 	if !unchanged {
-		var collected activitycollect.Outcome
-		var collectErr error
-		if v.harness == "hermes" {
-			collected, collectErr = activitycollect.CollectHermes(ctx, s, source)
-		} else {
-			collected, collectErr = activitycollect.Collect(ctx, s, source)
+		complete := false
+		for page := 0; page < 64; page++ {
+			before, progressErr := reconciliationCollectionOffset(ctx, s, sourceID)
+			if progressErr != nil {
+				break
+			}
+			var collected activitycollect.Outcome
+			var collectErr error
+			if v.harness == "hermes" {
+				collected, collectErr = activitycollect.CollectHermes(ctx, s, source)
+			} else {
+				collected, collectErr = activitycollect.Collect(ctx, s, source)
+			}
+			if collectErr == nil && collected.Status == "complete" {
+				complete = true
+				break
+			}
+			if v.harness != "codex" || collected.Status != "partial" || !errors.Is(collectErr, ai.ErrClockoliJSONLBudget) {
+				break
+			}
+			after, progressErr := reconciliationCollectionOffset(ctx, s, sourceID)
+			if progressErr != nil || after <= before {
+				break
+			}
 		}
-		if collectErr != nil || collected.Status != "complete" {
+		if !complete {
 			return reconcileFail(out, diag, "collector_incomplete", reconciliationReport{})
 		}
 		cursor, exists, err = s.Cursor(ctx, sourceID)
@@ -205,6 +270,14 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		defer s.Close() //nolint:errcheck
 	}
 	sid := scopeID(s, v)
+	decisionID := func(parts ...string) string {
+		if v.provider == "codex" {
+			// A model or prompt change must not collide with an immutable
+			// synthetic or previous Codex decision, even before cache lookup.
+			parts = append(parts, model, prompt)
+		}
+		return s.ScopedID(parts[0], parts[1:]...)
+	}
 	revision, complete, err := s.TimeScopeRevision(ctx, sid)
 	if err != nil || !complete {
 		return reconcileFail(out, diag, "scope_incomplete", reconciliationReport{})
@@ -216,6 +289,9 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 	}
 	tasks := map[string]taskMeta{}
 	for _, r := range snapshot.Records {
+		if allowedTasks != nil && !allowedTasks[r.URL] {
+			continue
+		}
 		id := s.ScopedID("clockoli-time-task", sid, r.TaskKind, r.TaskID)
 		if old, has := tasks[id]; has {
 			if old.task.URL != r.URL || r.StartUTC.Equal(old.lastStart) && (old.task.Title != r.Title || old.task.Description != r.Description) {
@@ -230,7 +306,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 
 	urlIDs := map[string]string{}
 	for _, r := range snapshot.Records {
-		if r.URL == "" {
+		if r.URL == "" || allowedTasks != nil && !allowedTasks[r.URL] {
 			continue
 		}
 		id := s.ScopedID("clockoli-time-task", sid, r.TaskKind, r.TaskID)
@@ -287,10 +363,16 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		for _, id := range ids {
 			titles = append(titles, tasks[id].task.Title)
 		}
-		hermes, e := readHermesReconcile(ctx, s, source, sourceID, cursor, hermesTaskTerms(titles))
+		hermes, e := readHermesReconcile(ctx, s, source, sourceID, cursor, hermesTaskTerms(titles), curatedHermesUsers)
 		if e != nil {
 			limited := errors.Is(e, ai.ErrHermesDirectTextBudget) || errors.Is(e, errHermesReconcileLimit)
 			return reconcileFail(out, diag, "source_read_or_limit", reconciliationReport{AtLimit: limited})
+		}
+		if v.hermesUserAllowlist != "" {
+			_, currentHash, e := loadCuratedHermesUsers(v.hermesUserAllowlist, canonical)
+			if e != nil || currentHash != curatedSourceHash {
+				return reconcileFail(out, diag, "invalid_hermes_attestation", reconciliationReport{})
+			}
 		}
 		items := make([]activitystore.IndexedActivity, 0, len(hermes))
 		for _, c := range hermes {
@@ -326,6 +408,11 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		}
 	}
 	result := reconciliationReport{State: "complete", Indexed: len(indexed), Graph: "absent"}
+	// Fail before inference if an older, unversioned diagnostic publication
+	// cannot be superseded safely. The new API cannot silently adopt it.
+	if _, err := s.ListCurrentReconciliationPublications(ctx, sourceID, sid, reconcileAlgorithm, model, prompt); err != nil {
+		return reconcileFail(out, diag, "publication_version", result)
+	}
 	if v.relationships != "" {
 		// The direct-user reader redacts URLs; loading offline edges alone does
 		// not establish an exact source anchor or prove graph traversal.
@@ -352,6 +439,10 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		result.AtLimit = true
 		return reconcileFail(out, diag, "evidence_mismatch", result)
 	}
+	relevanceTasks := make([]attribution.Task, 0, len(ids))
+	for _, id := range ids {
+		relevanceTasks = append(relevanceTasks, tasks[id].task)
+	}
 	for _, o := range obs {
 		if ineligible[o.ID] {
 			continue
@@ -363,6 +454,36 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		if !has || c.TimestampMS != o.TimestampMS {
 			return reconcileFail(out, diag, "evidence_mismatch", result)
 		}
+		publication := activitystore.ReconciliationCandidateSet{ScopeID: sid, EvidenceID: o.ID, AlgorithmVersion: reconcileAlgorithm, ModelID: model, PromptVersion: prompt, SourceID: sourceID, SourceCursor: cursor, ScopeRevision: revision}
+		version, versionErr := s.ReconciliationCandidateSetVersion(ctx, publication)
+		if versionErr != nil {
+			return reconcileFail(out, diag, "publication_version", result)
+		}
+		publication.ExpectedVersion = version
+		publish := func(rows []activitystore.ReconciliationDecision) error {
+			if len(rows) == 0 {
+				return errors.New("empty diagnostic candidate set")
+			}
+			current := publication
+			current.CandidateSetID, current.ContextID = rows[0].CandidateSetID, rows[0].ContextID
+			current.Decisions = rows
+			return s.PublishReconciliationCandidateSet(ctx, current)
+		}
+		if v.provider == "codex" && c.Text != "" {
+			exact := false
+			for _, ref := range c.ActionReferences {
+				if urlIDs[ref] != "" {
+					exact = true
+					break
+				}
+			}
+			c.Text = reconcileTaskRelevantExcerpt(c.Text, relevanceTasks, exact)
+			if c.Text == "" {
+				c.Text = ""
+				c.ActionReferences = nil
+				result.RelevanceAbstained++
+			}
+		}
 		if c.Text == "" {
 			// A Hermes direct-user row without a task-term snippet or a
 			// duplicated Codex echo cannot be independently assigned. Preserve
@@ -372,7 +493,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 			}
 			anchor := tasks[ids[0]]
 			contextID := s.ScopedID("reconcile-no-evidence-context", sourceID, o.ID, strconv.FormatInt(cursor.Generation, 10), cursor.Fingerprint)
-			d := activitystore.ReconciliationDecision{ID: s.ScopedID("reconcile-no-evidence", contextID, ids[0], strconv.FormatInt(revision, 10), strconv.FormatInt(anchor.revision, 10)), EvidenceID: o.ID, ContextID: contextID, TaskID: ids[0], CandidateID: s.ScopedID("reconcile-no-evidence-candidate", o.ID), CandidateSetID: s.ScopedID("reconcile-no-evidence-set"), ModelID: reconcileModel, PromptVersion: reconcilePrompt, AlgorithmVersion: reconcileAlgorithm, TaskRevision: anchor.revision, ScopeID: sid, ScopeRevision: revision, SourceID: sourceID, SourceCursor: cursor, Category: "unknown", Outcome: "abstained"}
+			d := activitystore.ReconciliationDecision{ID: decisionID("reconcile-no-evidence", contextID, ids[0], strconv.FormatInt(revision, 10), strconv.FormatInt(anchor.revision, 10)), EvidenceID: o.ID, ContextID: contextID, TaskID: ids[0], CandidateID: s.ScopedID("reconcile-no-evidence-candidate", o.ID), CandidateSetID: s.ScopedID("reconcile-no-evidence-set"), ModelID: model, PromptVersion: prompt, AlgorithmVersion: reconcileAlgorithm, TaskRevision: anchor.revision, ScopeID: sid, ScopeRevision: revision, SourceID: sourceID, SourceCursor: cursor, Category: "unknown", Outcome: "abstained"}
 			_, cached, cacheErr := s.ReconciliationDecision(ctx, d)
 			if cacheErr != nil {
 				return reconcileFail(out, diag, "cache_read", result)
@@ -381,7 +502,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 				result.Cached++
 				continue
 			}
-			if err := s.PublishReconciliationBatch(ctx, sid, []activitystore.ReconciliationDecision{d}, 0); err != nil {
+			if err := publish([]activitystore.ReconciliationDecision{d}); err != nil {
 				return reconcileFail(out, diag, "publication_conflict", result)
 			}
 			result.Decisions++
@@ -466,7 +587,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 			anchor := tasks[ids[0]]
 			contextID := s.ScopedID("reconcile-context", sourceID, o.ID, c.Text, strconv.FormatInt(cursor.Generation, 10), cursor.Fingerprint)
 			setID := s.ScopedID("reconcile-candidate-set", "empty")
-			d := activitystore.ReconciliationDecision{ID: s.ScopedID("reconcile-no-candidate", contextID, ids[0], strconv.FormatInt(revision, 10), strconv.FormatInt(anchor.revision, 10)), EvidenceID: o.ID, ContextID: contextID, TaskID: ids[0], CandidateID: s.ScopedID("reconcile-empty-candidate", o.ID), CandidateSetID: setID, ModelID: reconcileModel, PromptVersion: reconcilePrompt, AlgorithmVersion: reconcileAlgorithm, TaskRevision: anchor.revision, ScopeID: sid, ScopeRevision: revision, SourceID: sourceID, SourceCursor: cursor, Category: "unknown", Outcome: "abstained"}
+			d := activitystore.ReconciliationDecision{ID: decisionID("reconcile-no-candidate", contextID, ids[0], strconv.FormatInt(revision, 10), strconv.FormatInt(anchor.revision, 10)), EvidenceID: o.ID, ContextID: contextID, TaskID: ids[0], CandidateID: s.ScopedID("reconcile-empty-candidate", o.ID), CandidateSetID: setID, ModelID: model, PromptVersion: prompt, AlgorithmVersion: reconcileAlgorithm, TaskRevision: anchor.revision, ScopeID: sid, ScopeRevision: revision, SourceID: sourceID, SourceCursor: cursor, Category: "unknown", Outcome: "abstained"}
 			_, cached, cacheErr := s.ReconciliationDecision(ctx, d)
 			if cacheErr != nil {
 				return reconcileFail(out, diag, "cache_read", result)
@@ -475,7 +596,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 				result.Cached++
 				continue
 			}
-			if err := s.PublishReconciliationBatch(ctx, sid, []activitystore.ReconciliationDecision{d}, 0); err != nil {
+			if err := publish([]activitystore.ReconciliationDecision{d}); err != nil {
 				return reconcileFail(out, diag, "publication_conflict", result)
 			}
 			result.Decisions++
@@ -505,7 +626,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		allCached := true
 		for _, x := range candidates {
 			t := tasks[x.TaskID]
-			d := activitystore.ReconciliationDecision{ID: s.ScopedID("reconcile-decision", contextID, x.TaskID, setID, strconv.FormatInt(revision, 10), strconv.FormatInt(t.revision, 10), cursor.Fingerprint), EvidenceID: o.ID, ContextID: contextID, TaskID: x.TaskID, CandidateID: s.ScopedID("reconcile-candidate", o.ID, x.TaskID), CandidateSetID: setID, ModelID: reconcileModel, PromptVersion: reconcilePrompt, AlgorithmVersion: reconcileAlgorithm, TaskRevision: t.revision, ScopeID: sid, ScopeRevision: revision, SourceID: sourceID, SourceCursor: cursor}
+			d := activitystore.ReconciliationDecision{ID: decisionID("reconcile-decision", contextID, x.TaskID, setID, strconv.FormatInt(revision, 10), strconv.FormatInt(t.revision, 10), cursor.Fingerprint), EvidenceID: o.ID, ContextID: contextID, TaskID: x.TaskID, CandidateID: s.ScopedID("reconcile-candidate", o.ID, x.TaskID), CandidateSetID: setID, ModelID: model, PromptVersion: prompt, AlgorithmVersion: reconcileAlgorithm, TaskRevision: t.revision, ScopeID: sid, ScopeRevision: revision, SourceID: sourceID, SourceCursor: cursor}
 			_, found, e := s.ReconciliationDecision(ctx, d)
 			if e != nil {
 				return reconcileFail(out, diag, "cache_read", result)
@@ -529,53 +650,131 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		}
 		invocation := ""
 		if len(chosen) == 0 {
-			// One ledger identity per actual call. A retry after a post-inference
-			// crash is a second charge, not a replay of the previous invocation.
-			var nonce [16]byte
-			if _, e := rand.Read(nonce[:]); e != nil {
-				return reconcileFail(out, diag, "invocation_identity", result)
-			}
-			invocation = s.ScopedID("reconcile-invocation", contextID, setID, hex.EncodeToString(nonce[:]))
 			offered := []attributionprovider.Candidate{}
 			for _, x := range candidates {
 				t := tasks[x.TaskID]
-				offered = append(offered, attributionprovider.Candidate{ID: x.TaskID, Label: strings.TrimSpace(attribution.SanitizeDirectUser(t.task.Title, 120)), Description: strings.TrimSpace(attribution.SanitizeDirectUser(t.task.Description, 400))})
+				offered = append(offered, attributionprovider.Candidate{ID: x.TaskID, Label: attributionprovider.NormalizeSafeText(attribution.SanitizeDirectUser(t.task.Title, 120), 120), Description: attributionprovider.NormalizeSafeText(attribution.SanitizeDirectUser(t.task.Description, 400), 400)})
 			}
-			request := attributionprovider.Request{Consent: true, EvidenceID: o.ID, Activity: c.Text, Candidates: offered, Timeout: 15 * time.Second}
-			response, runErr := reconciliationTestRunner.Run(ctx, request)
-			result.Calls++
-			if runErr != nil {
-				return reconcileFail(out, diag, "provider_rejected_or_failed", result)
+			timeout := 15 * time.Second
+			if v.provider == "codex" {
+				timeout = 2 * time.Minute
 			}
-			for _, id := range response.Selections {
-				chosen[id] = true
+			request := attributionprovider.Request{Consent: true, EvidenceID: o.ID, Activity: attributionprovider.NormalizeSafeText(c.Text, 2048), Candidates: offered, Timeout: timeout}
+			if v.provider == "codex" && attributionprovider.InvalidReason(request) != "" {
+				// Preserve the evidence and its cache identity without sending
+				// unsafe context to the model or charging an invocation.
+				result.UnsafeAbstained++
+				for i := range keys {
+					keys[i].Category = "unknown"
+					keys[i].Outcome = "abstained"
+					result.Abstained++
+				}
+				if e := publish(keys); e != nil {
+					return reconcileFail(out, diag, "publication_conflict", result)
+				}
+				result.Decisions += len(keys)
+				continue
 			}
-			if (response.Decision == attributionprovider.DecisionMatched) != (len(chosen) > 0) || len(chosen) != len(response.Selections) || response.Decision != attributionprovider.DecisionMatched && response.Decision != attributionprovider.DecisionAbstain && response.Decision != attributionprovider.DecisionNoTask {
-				return reconcileFail(out, diag, "provider_invalid", result)
+			// The prediction ledger is the durable post-inference outbox. Its
+			// opaque context binds the exact source, scope and candidate revisions;
+			// never reuse a choice for a changed snapshot or candidate set.
+			publicationContext := s.ReconciliationInvocationContext(keys[0])
+			abstainID := s.ScopedID("reconcile-abstention-v1", publicationContext)
+			predictions := make([]activitystore.AttributionPrediction, 0, len(keys))
+			for _, key := range keys {
+				predictions = append(predictions, activitystore.AttributionPrediction{ContextID: publicationContext, CandidateID: key.TaskID, ModelID: model, PromptVersion: prompt, TaskRevision: key.TaskRevision})
 			}
-			for id := range chosen {
-				found := false
-				for _, x := range offered {
-					if x.ID == id {
-						found = true
-						break
+			stored, found, lookupErr := s.ReconciliationInvocation(ctx, publicationContext, model, prompt, predictions)
+			if lookupErr != nil {
+				return reconcileFail(out, diag, "invocation_conflict", result)
+			}
+			if found {
+				invocation = stored.ID
+				for _, prediction := range stored.Predictions {
+					switch prediction.ChoiceID {
+					case prediction.CandidateID:
+						chosen[prediction.CandidateID] = true
+					case abstainID:
+					default:
+						return reconcileFail(out, diag, "invocation_conflict", result)
 					}
 				}
-				if !found {
+			} else {
+				// One ledger identity per actual call; never fabricate a replay
+				// from usage alone or reuse an identity for another invocation.
+				var nonce [16]byte
+				if _, e := rand.Read(nonce[:]); e != nil {
+					return reconcileFail(out, diag, "invocation_identity", result)
+				}
+				invocation = s.ScopedID("reconcile-invocation", publicationContext, hex.EncodeToString(nonce[:]))
+				response, runErr := runner.Run(ctx, request)
+				result.Calls++
+				if runErr != nil {
+					reason := "provider_rejected_or_failed"
+					if v.provider == "codex" {
+						switch {
+						case errors.Is(runErr, attributionprovider.ErrInvalidRequest):
+							reason = "provider_input_rejected"
+							if field := attributionprovider.InvalidReason(request); field != "" {
+								reason += "_" + field
+							}
+						case errors.Is(runErr, attributionprovider.ErrInvalidOutput):
+							reason = "provider_invalid_output"
+						case errors.Is(runErr, attributionprovider.ErrUnavailable):
+							reason = "provider_unavailable"
+						case errors.Is(runErr, context.DeadlineExceeded):
+							reason = "provider_timeout"
+						case errors.Is(runErr, attributionprovider.ErrFailed):
+							reason = "provider_execution_failed"
+						}
+					}
+					return reconcileFail(out, diag, reason, result)
+				}
+				result.InputTokens += response.InputTokens
+				result.OutputTokens += response.OutputTokens
+				result.LatencyMS += response.Latency.Milliseconds()
+				for _, id := range response.Selections {
+					chosen[id] = true
+				}
+				if (response.Decision == attributionprovider.DecisionMatched) != (len(chosen) > 0) || len(chosen) != len(response.Selections) || response.Decision != attributionprovider.DecisionMatched && response.Decision != attributionprovider.DecisionAbstain && response.Decision != attributionprovider.DecisionNoTask {
 					return reconcileFail(out, diag, "provider_invalid", result)
 				}
-			}
-			if e = s.SaveAttributionInvocation(ctx, activitystore.AttributionInvocation{ID: invocation, ContextID: contextID, ModelID: reconcileModel, PromptVersion: reconcilePrompt, InputTokens: response.InputTokens, OutputTokens: response.OutputTokens}); e != nil {
-				return reconcileFail(out, diag, "invocation_conflict", result)
+				for id := range chosen {
+					found := false
+					for _, x := range offered {
+						if x.ID == id {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return reconcileFail(out, diag, "provider_invalid", result)
+					}
+				}
+				for i := range predictions {
+					predictions[i].ChoiceID = abstainID
+					if chosen[predictions[i].CandidateID] {
+						predictions[i].ChoiceID = predictions[i].CandidateID
+					}
+				}
+				if e = s.SaveAttributionInvocation(ctx, activitystore.AttributionInvocation{ID: invocation, ContextID: publicationContext, ModelID: model, PromptVersion: prompt, InputTokens: response.InputTokens, OutputTokens: response.OutputTokens, Predictions: predictions}); e != nil {
+					return reconcileFail(out, diag, "invocation_conflict", result)
+				}
 			}
 		}
 		for i := range keys {
 			keys[i].InvocationID = invocation
+			if invocation != "" {
+				keys[i].InvocationContextID = s.ReconciliationInvocationContext(keys[i])
+			}
 			if chosen[keys[i].TaskID] {
-				// Synthetic test selections are not semantic proof.
+				// Synthetic selections are not semantic evidence. A validated
+				// Codex selection is model-derived, not independent ground truth.
 				keys[i].Category = "unknown"
 				if invocation == "" {
 					keys[i].Category = "explicit"
+				} else if v.provider == "codex" {
+					keys[i].Category = "semantic"
 				}
 				keys[i].Outcome = "linked"
 				keys[i].Links = []string{keys[i].TaskID}
@@ -585,7 +784,7 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 				result.Abstained++
 			}
 		}
-		if e = s.PublishReconciliationBatch(ctx, sid, keys, 0); e != nil {
+		if e = publish(keys); e != nil {
 			return reconcileFail(out, diag, "publication_conflict", result)
 		}
 		result.Decisions += len(keys)
@@ -594,6 +793,51 @@ func runAttributionReconcile(args []string, out, diag io.Writer) int {
 		return reconcileFail(out, diag, "invalidation_conflict", result)
 	}
 	return reconcileResult(out, diag, result, 0)
+}
+
+// A complete time snapshot still validates and imports in its entirety; this
+// allowlist limits only the task metadata eligible for experimental inference.
+func loadReconcileTaskAllowlist(path string, snapshot clockolitime.AttributionSnapshot) (map[string]bool, error) {
+	if path == "" {
+		return nil, nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 16384 || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("invalid task allowlist")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("invalid task allowlist")
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return nil, errors.New("task allowlist changed")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 16385))
+	if err != nil || len(data) > 16384 {
+		return nil, errors.New("invalid task allowlist")
+	}
+	var payload struct {
+		URLs []string `json:"urls"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&payload) != nil || dec.Decode(new(any)) != io.EOF || len(payload.URLs) == 0 || len(payload.URLs) > 20 {
+		return nil, errors.New("invalid task allowlist")
+	}
+	available := make(map[string]bool, len(snapshot.Records))
+	for _, r := range snapshot.Records {
+		available[r.URL] = true
+	}
+	allowed := make(map[string]bool, len(payload.URLs))
+	for _, url := range payload.URLs {
+		if url == "" || !available[url] || allowed[url] {
+			return nil, errors.New("invalid task allowlist")
+		}
+		allowed[url] = true
+	}
+	return allowed, nil
 }
 
 type offlineEdge struct {
@@ -665,10 +909,22 @@ func rankedTokenTasks(ctx context.Context, s *activitystore.Store, text string, 
 			continue
 		}
 		seen[word] = true
-		if len(seen) > 64 || len(word) > 256 {
+		if len(seen) > 512 || len(word) > 256 {
 			return nil, true, nil
 		}
-		hits, truncated, err := s.SearchRankedAttributionTasks(ctx, word, 100, nil)
+		var hits []activitystore.RankedTaskHit
+		var truncated bool
+		var err error
+		if len(eligible) > 0 && len(eligible) <= 20 {
+			ids := make([]string, 0, len(eligible))
+			for id := range eligible {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			hits, truncated, err = s.SearchRankedAttributionTasksEligible(ctx, word, 100, ids)
+		} else {
+			hits, truncated, err = s.SearchRankedAttributionTasks(ctx, word, 100, nil)
+		}
 		if err != nil || truncated {
 			return nil, truncated, err
 		}
@@ -708,6 +964,18 @@ func readReconcileSource(ctx context.Context, source ai.LocalActivitySource) ([]
 }
 
 func runAttributionPreview(args []string, out, diag io.Writer) int {
+	if len(args) == 0 {
+		ctx := context.Background()
+		store, err := activitystore.OpenExisting(ctx, activitystore.Options{})
+		if errors.Is(err, activitystore.ErrUninitialized) {
+			return reconcileResult(out, diag, reconciliationReport{State: "uninitialized"}, 0)
+		}
+		if err != nil {
+			return reconcileFail(out, diag, "storage_unavailable", reconciliationReport{})
+		}
+		store.Close()
+		return reconcileFail(out, diag, "account_scope_unavailable", reconciliationReport{})
+	}
 	f := flag.NewFlagSet("attribution preview", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	var v reconcileFlags

@@ -1,0 +1,519 @@
+package clockoli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionprovider"
+	"github.com/Clockoli/cli/internal/attributionsource"
+	"github.com/Clockoli/cli/pkg/ai"
+)
+
+type incrementalEntry struct {
+	Key, SourceID, EvidenceID             string
+	SourcePath, SourceSHA, SourceIdentity string
+	SourceSize                            int64
+	TaskRevisions                         map[string]int64
+	Decision                              attributionprovider.BatchDecision
+}
+type incrementalIndex struct {
+	Workspace, WireSHA, ScopeID, Model, Prompt, DB, ProviderSource string
+	Entries                                                        map[string]incrementalEntry
+	// The exact original invocation, including its measured usage and every
+	// offered choice, is required before any entry may be reused.
+	Batch activitystore.AttributionBatch
+	Seal  string
+}
+
+func incrementalBatchMatches(p *attributionRunPublication, index incrementalIndex, cases []attributionprovider.BatchCase, stored activitystore.AttributionBatch) bool {
+	if stored.ID != index.Batch.ID || stored.ContextID != index.Batch.ContextID || stored.ModelID != index.Model || stored.PromptVersion != index.Prompt || stored.InputTokens != index.Batch.InputTokens || stored.OutputTokens != index.Batch.OutputTokens || len(stored.Cases) != len(index.Entries) || len(index.Batch.Cases) != len(stored.Cases) {
+
+		return false
+	}
+	byID := make(map[string]attributionprovider.BatchCase, len(cases))
+	for _, c := range cases {
+		byID[c.ID] = c
+	}
+	seen := map[string]bool{}
+	for i, original := range index.Batch.Cases {
+		actual := stored.Cases[i]
+		if actual.ID != original.ID || len(actual.Offers) != len(original.Offers) {
+			return false
+		}
+		var c attributionprovider.BatchCase
+		var entry incrementalEntry
+		found := false
+		for id, item := range index.Entries {
+			if p.store.ScopedID("python-port-case-v4", id) == original.ID {
+				c, found = byID[id]
+				entry = item
+				if seen[id] {
+					return false
+				}
+				seen[id] = true
+				break
+			}
+		}
+		if !found || len(c.TaskOptions) != len(actual.Offers) {
+
+			return false
+		}
+		selected := map[string]bool{}
+		for _, alias := range entry.Decision.SelectedTaskIDs {
+			selected[alias] = true
+		}
+		for j, alias := range c.TaskOptions {
+			task, ok := p.input.Tasks[alias]
+			if !ok || actual.Offers[j].TaskID != task.TaskID || actual.Offers[j].TaskRevision != task.Revision || actual.Offers[j].TaskID != original.Offers[j].TaskID || actual.Offers[j].TaskRevision != original.Offers[j].TaskRevision || actual.Offers[j].ChoiceID != original.Offers[j].ChoiceID {
+
+				return false
+			}
+			choice := p.store.ScopedID("python-port-abstain-v4", stored.ContextID, actual.ID, task.TaskID)
+			if selected[alias] {
+				choice = task.TaskID
+			}
+			if actual.Offers[j].ChoiceID != choice {
+
+				return false
+			}
+		}
+	}
+	return len(seen) == len(index.Entries)
+}
+
+func incrementalIndexDir(root string) string { return filepath.Join(root, ".incremental-index-v1") }
+
+func incrementalPrivateDir(path string) error {
+	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("unsafe incremental cache directory")
+	}
+	return nil
+}
+
+func incrementalSource(p *attributionRunPublication, inventory map[string]attributionsource.Entry, hermes, sourceID string) (string, int64, string, error) {
+	for _, e := range inventory {
+		path, typ := e.SourcePath, "jsonl"
+		if e.Agent == "hermes" {
+			path, typ = hermes, "sqlite"
+		} else if e.Agent == "opencode" {
+			typ = "sqlite"
+		}
+		id, err := p.store.SourceID(e.Agent, typ, path)
+		if err != nil {
+			return "", 0, "", err
+		}
+		if id != sourceID {
+			continue
+		}
+		if e.Agent == "opencode" {
+			snapshot, snapshotErr := attributionopencode.Read(context.Background(), path)
+			if snapshotErr != nil || !snapshot.Sessions[e.NativeSessionID] {
+				return "", 0, "", errors.New("OpenCode source unavailable")
+			}
+			return path, snapshot.Cursor.SourceSize, snapshot.Fingerprint, nil
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return "", 0, "", errors.New("source unavailable")
+		}
+		digest, err := runPreparationHash(path)
+		return path, info.Size(), digest, err
+	}
+	return "", 0, "", errors.New("source mapping unavailable")
+}
+func incrementalPrefix(path string, size int64, want string) bool {
+	if size < 0 || size > 1<<32 || !portDigest(want) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < size {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.CopyN(h, f, size)
+	return err == nil && n == size && hex.EncodeToString(h.Sum(nil)) == want
+}
+
+func incrementalSourceContentStable(path string, entry incrementalEntry, cursor activitystore.CursorState, size int64, sqlite bool) bool {
+	if cursor.Status != "complete" || cursor.SourceSize != size || cursor.SourceIdentity == "" || entry.SourceIdentity != cursor.SourceIdentity || !portDigest(entry.SourceSHA) {
+		return false
+	}
+	if cursor.Offset == 0 {
+		// OpenCode SQLite has no append-only byte cursor. Its bounded pinned
+		// content fingerprint is checked against the old and new index entries.
+		return entry.SourceSize == size
+	}
+	if cursor.Offset != cursor.SourceSize {
+		return false
+	}
+	if sqlite {
+		// SQLite page rewrites are not append-only. The exact case key and
+		// evidence ID, plus the newly mapped complete cursor and source hash,
+		// bind the same decision input without assuming byte-prefix stability.
+		return ai.CheckHermesSourceSealed(path) == nil
+	}
+	return incrementalPrefix(path, entry.SourceSize, entry.SourceSHA)
+}
+
+// An owner-private decision index is written only after the store transaction
+// and exact publication succeed. A prior seal and original wire must still
+// validate at reuse time. A changed source prefix cannot be treated as append.
+func incrementalSave(root string, p *attributionRunPublication, prepared AttributionRunPrepared, wire []byte, inventory map[string]attributionsource.Entry, hermes string, results []attributionprovider.BatchDecision) error {
+	if len(results) == 0 || len(p.query.Cases) == 0 {
+		return nil
+	}
+	keys, err := incrementalCaseKeys(wire)
+	if err != nil {
+		return err
+	}
+	index := incrementalIndex{Workspace: prepared.Workspace, ScopeID: p.input.ScopeID, Model: p.model, Prompt: portPromptVersion, DB: prepared.DB, ProviderSource: p.providerSource, Entries: map[string]incrementalEntry{}}
+	stored, ok, err := p.store.ReadAttributionBatch(context.Background(), p.query)
+	if err != nil || !ok {
+		return errors.New("original incremental invocation unavailable")
+	}
+	index.Batch = stored
+	h := sha256.Sum256(wire)
+	index.WireSHA = hex.EncodeToString(h[:])
+	for _, d := range results {
+		if _, reused := p.reused[d.ID]; reused {
+			continue // Its original invocation belongs to an earlier sealed index.
+		}
+		ev, ok := p.input.Evidence[d.ID]
+		if !ok {
+			return errors.New("index evidence unavailable")
+		}
+		path, size, digest, err := incrementalSource(p, inventory, hermes, ev.SourceID)
+		if err != nil {
+			return err
+		}
+		if p.sourceHashes[ev.SourceID] != digest || ev.Cursor.SourceSize != size {
+			return errors.New("source changed after exact preparation")
+		}
+		var options []string
+		for _, c := range p.fullCases {
+			if c.ID == d.ID {
+				options = c.TaskOptions
+				break
+			}
+		}
+		if len(options) == 0 {
+			return errors.New("index options unavailable")
+		}
+		revs := map[string]int64{}
+		for _, alias := range options {
+			revs[alias] = p.input.Tasks[alias].Revision
+		}
+		index.Entries[d.ID] = incrementalEntry{Key: keys[d.ID], SourceID: ev.SourceID, EvidenceID: ev.ID, SourcePath: path, SourceSHA: digest, SourceIdentity: ev.Cursor.SourceIdentity, SourceSize: size, TaskRevisions: revs, Decision: d}
+	}
+	oldCases, err := attributionprovider.ValidateBatchWire(wire)
+	if err != nil || !incrementalBatchMatches(p, index, oldCases, stored) {
+		return errors.New("incremental index differs from durable invocation")
+	}
+	dir := incrementalIndexDir(root)
+	if err := incrementalPrivateDir(dir); err != nil {
+		return err
+	}
+	unsigned, err := json.Marshal(index)
+	if err != nil {
+		return err
+	}
+	index.Seal = p.store.ScopedID("incremental-index-v1", string(unsigned))
+	data, err := json.Marshal(index)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, filepath.Base(prepared.Workspace)+".json")
+	if _, err := os.Lstat(path); err == nil {
+		previous, err := runPrivateJSON(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(previous, data) {
+			// Durable batch choices survive a missing private response, but its
+			// confidence/reason do not. Keep the already sealed original metadata
+			// when an exact categorical recovery republishes the same workspace.
+			var prior incrementalIndex
+			if json.Unmarshal(previous, &prior) == nil {
+				seal := prior.Seal
+				prior.Seal = ""
+				original, e := json.Marshal(prior)
+				if e == nil && portDigest(seal) && subtle.ConstantTimeCompare([]byte(seal), []byte(p.store.ScopedID("incremental-index-v1", string(original)))) == 1 && len(prior.Entries) == len(index.Entries) {
+					valid := true
+					for id, old := range prior.Entries {
+						current, ok := index.Entries[id]
+						if !ok || old.Decision.ID != current.Decision.ID || len(old.Decision.SelectedTaskIDs) != len(current.Decision.SelectedTaskIDs) {
+							valid = false
+							break
+						}
+						for i, selected := range old.Decision.SelectedTaskIDs {
+							if selected != current.Decision.SelectedTaskIDs[i] {
+								valid = false
+								break
+							}
+						}
+						if !valid {
+							break
+						}
+						old.Decision.Confidence = current.Decision.Confidence
+						old.Decision.ReasonCode = current.Decision.ReasonCode
+						prior.Entries[id] = old
+					}
+					if valid {
+						adjusted, e := json.Marshal(prior)
+						if e == nil && bytes.Equal(adjusted, unsigned) {
+							return nil
+						}
+					}
+				}
+			}
+			return errors.New("incremental index conflict")
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func incrementalReuse(root string, p *attributionRunPublication, prepared AttributionRunPrepared, wire []byte, inventory map[string]attributionsource.Entry, hermes string) (map[string]attributionprovider.BatchDecision, error) {
+	keys, err := incrementalCaseKeys(wire)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]attributionprovider.BatchDecision{}
+	picked := map[string]string{} // Preserve ReadDir's former filename-order preference.
+	hermesID, err := p.store.SourceID("hermes", "sqlite", hermes)
+	if err != nil {
+		return nil, err
+	}
+	dir := incrementalIndexDir(root)
+	if info, e := os.Lstat(dir); e == nil {
+		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return nil, errors.New("unsafe incremental cache directory")
+		}
+	} else if !os.IsNotExist(e) {
+		return nil, e
+	}
+	stream, err := os.Open(dir)
+	if os.IsNotExist(err) {
+		return result, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	// Scan historical indexes in bounded pages. Never delete sealed workspaces
+	// or pending batches to satisfy an arbitrary index count; all recoverable
+	// decisions remain eligible even when the directory grows past 1024.
+	for {
+		files, readErr := stream.ReadDir(128)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
+		}
+		for _, file := range files {
+			if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+				continue
+			}
+			raw, err := runPrivateJSON(filepath.Join(dir, file.Name()))
+			if err != nil {
+				continue
+			}
+			var old incrementalIndex
+			if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
+				continue
+			}
+			signature := old.Seal
+			old.Seal = ""
+			unsigned, err := json.Marshal(old)
+			if err != nil || !portDigest(signature) || subtle.ConstantTimeCompare([]byte(signature), []byte(p.store.ScopedID("incremental-index-v1", string(unsigned)))) != 1 {
+				continue
+			}
+			if info, err := os.Lstat(old.Workspace); err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+				continue
+			}
+			seal, err := runPrivateJSON(filepath.Join(old.Workspace, "complete.json"))
+			if err != nil {
+				continue
+			}
+			var complete runPreparationSeal
+			if json.Unmarshal(seal, &complete) != nil || len(complete.Artifacts) < 3 {
+				continue
+			}
+			artifacts, err := runPreparationArtifacts(old.Workspace)
+			if err != nil || len(artifacts) != len(complete.Artifacts) {
+				continue
+			}
+			valid := true
+			for k, v := range complete.Artifacts {
+				if artifacts[k] != v {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+			priorWire, err := runPrivateJSON(filepath.Join(old.Workspace, "port", "batch", "provider-wire-stdin.txt"))
+			if err != nil {
+				continue
+			}
+			h := sha256.Sum256(priorWire)
+			if old.WireSHA != hex.EncodeToString(h[:]) {
+				continue
+			}
+			oldKeys, err := incrementalCaseKeys(priorWire)
+			if err != nil {
+				continue
+			}
+			oldCases, err := attributionprovider.ValidateBatchWire(priorWire)
+			if err != nil {
+				continue
+			}
+			oldResults := make([]attributionprovider.BatchDecision, 0, len(old.Entries))
+			indexedCases := make([]attributionprovider.BatchCase, 0, len(old.Entries))
+			for _, c := range oldCases {
+				entry, ok := old.Entries[c.ID]
+				if !ok {
+					continue
+				}
+				if entry.Key != oldKeys[c.ID] {
+					valid = false
+					break
+				}
+				indexedCases = append(indexedCases, c)
+				oldResults = append(oldResults, entry.Decision)
+			}
+			if !valid || len(indexedCases) != len(old.Entries) || len(indexedCases) == 0 {
+				continue
+			}
+			body, _ := json.Marshal(struct {
+				Results []attributionprovider.BatchDecision `json:"results"`
+			}{oldResults})
+			if _, err = attributionprovider.DecodeBatchResponse(body, indexedCases); err != nil {
+				continue
+			}
+			// ReadAttributionBatch checks usage plus the complete invocation outbox
+			// atomically. A sealed file alone cannot survive a rolled-back store.
+			query := old.Batch
+			query.Cases = append([]activitystore.AttributionBatchCase(nil), old.Batch.Cases...)
+			for i := range query.Cases {
+				query.Cases[i].Offers = append([]activitystore.AttributionBatchOffer(nil), query.Cases[i].Offers...)
+				for j := range query.Cases[i].Offers {
+					query.Cases[i].Offers[j].ChoiceID = ""
+				}
+			}
+			stored, exists, err := p.store.ReadAttributionBatch(context.Background(), query)
+
+			if err != nil || !exists || !incrementalBatchMatches(p, old, indexedCases, stored) {
+				continue
+			}
+			for _, c := range p.fullCases {
+				if prior, ok := picked[c.ID]; ok && file.Name() >= prior {
+					continue
+				}
+				entry, ok := old.Entries[c.ID]
+				if !ok || entry.Key != keys[c.ID] {
+					continue
+				}
+				ev := p.input.Evidence[c.ID]
+				if ev.ID != entry.EvidenceID || ev.SourceID != entry.SourceID || len(entry.TaskRevisions) != len(c.TaskOptions) {
+					continue
+				}
+				path, size, digest, err := incrementalSource(p, inventory, hermes, ev.SourceID)
+				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !incrementalSourceContentStable(path, entry, ev.Cursor, size, ev.SourceID == hermesID) {
+					continue
+				}
+				match := true
+				for _, alias := range c.TaskOptions {
+					if entry.TaskRevisions[alias] != p.input.Tasks[alias].Revision {
+						match = false
+						break
+					}
+				}
+				if match {
+					result[c.ID] = entry.Decision
+					picked[c.ID] = file.Name()
+				}
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+	}
+	return result, nil
+}
+
+// Retain the port's exact instruction, catalog and relationship context; only
+// remove the cases already validated against the same decision inputs.
+func incrementalWire(wire []byte, fresh map[string]bool) ([]byte, error) {
+	var body struct {
+		Version           int               `json:"version"`
+		Instruction       string            `json:"instruction"`
+		TaskCatalog       json.RawMessage   `json:"task_catalog"`
+		TaskRelationships json.RawMessage   `json:"task_relationships"`
+		Cases             []json.RawMessage `json:"cases"`
+	}
+	if err := json.Unmarshal(wire[len(attributionprovider.BatchPreamble):], &body); err != nil {
+		return nil, err
+	}
+	chosen := []json.RawMessage{}
+	for _, raw := range body.Cases {
+		var item struct {
+			ID string `json:"case_id"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return nil, errors.New("invalid case")
+		}
+		if fresh[item.ID] {
+			chosen = append(chosen, raw)
+		}
+	}
+	partial, err := json.Marshal(struct {
+		Version           int               `json:"version"`
+		Instruction       string            `json:"instruction"`
+		TaskCatalog       json.RawMessage   `json:"task_catalog"`
+		TaskRelationships json.RawMessage   `json:"task_relationships"`
+		Cases             []json.RawMessage `json:"cases"`
+	}{body.Version, body.Instruction, body.TaskCatalog, body.TaskRelationships, chosen})
+	if err != nil {
+		return nil, err
+	}
+	result := append([]byte(attributionprovider.BatchPreamble), partial...)
+	if _, err = attributionprovider.ValidateBatchWire(result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}

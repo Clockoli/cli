@@ -1,0 +1,202 @@
+package clockoli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
+	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
+	t.Setenv("OPENCODE_HOME", filepath.Join(home, "absent-opencode"))
+	var out, diag bytes.Buffer
+	if code := Run([]string{"attribution", "sync"}, &out, &diag); code != 0 {
+		t.Fatalf("first sync code=%d diag=%q", code, diag.String())
+	}
+	var report struct {
+		State             string   `json:"state"`
+		Histories         []string `json:"histories"`
+		InferenceProvider string   `json:"inference_provider"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "consent_required" || report.InferenceProvider != "codex" || strings.Join(report.Histories, ",") != "codex,claude,hermes,opencode" {
+		t.Fatalf("first sync report=%q err=%v", out.String(), err)
+	}
+	path, err := attributionConsentPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatal("first sync wrote local attribution state before consent")
+	}
+}
+
+func TestAttributionSyncHistoryOnlyConsentDoesNotAuthorizeInference(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	consentPath, err := attributionConsentPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(consentPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "history-consent-v1.json"), []byte("{\"version\":1,\"history\":true}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	if code := Run([]string{"attribution", "sync"}, &out, &diag); code != 0 {
+		t.Fatalf("code=%d diag=%q", code, diag.String())
+	}
+	var report attributionReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "consent_required" || report.InferenceProvider != "codex" {
+		t.Fatalf("history-only consent unexpectedly authorized inference: report=%q err=%v", out.String(), err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "activity.sqlite")); !os.IsNotExist(err) {
+		t.Fatal("history-only consent initialized activity storage")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "history-inference-consent-v2.json")); !os.IsNotExist(err) {
+		t.Fatal("history-only consent silently granted inference")
+	}
+}
+
+func TestAttributionUserCommandsAppearInHelp(t *testing.T) {
+	var out, diag bytes.Buffer
+	if code := Run([]string{"--help"}, &out, &diag); code != 0 {
+		t.Fatalf("help code=%d diag=%q", code, diag.String())
+	}
+	for _, command := range []string{"clockoli attribution sync", "clockoli attribution preview", "clockoli attribution usage"} {
+		if !strings.Contains(out.String(), command) {
+			t.Fatalf("missing user command %q", command)
+		}
+	}
+	if strings.Contains(out.String(), "attribution sync [--consent-history] [advanced overrides]") {
+		t.Fatal("top-level help advertises unsupported sync overrides")
+	}
+	out.Reset()
+	diag.Reset()
+	if code := Run([]string{"attribution", "sync", "--help"}, &out, &diag); code != 0 || !strings.Contains(out.String(), "Codex, Claude Code, Hermes and OpenCode") || !strings.Contains(out.String(), "authenticated Codex CLI") {
+		t.Fatalf("sync help omitted informed scope: code=%d out=%q diag=%q", code, out.String(), diag.String())
+	}
+}
+
+func TestAttributionSyncRejectsSymlinkedClockoliAncestor(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
+	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
+	t.Setenv("OPENCODE_DATA_DIR", filepath.Join(home, "absent-opencode"))
+	path, err := attributionConsentPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clockoliDir := filepath.Dir(filepath.Dir(path))
+	if err := os.MkdirAll(filepath.Dir(clockoliDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(home, "shared")
+	if err := os.MkdirAll(filepath.Join(shared, "activity"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, clockoliDir); err != nil {
+		t.Skip("symlink aliases are unavailable")
+	}
+	var out, diag bytes.Buffer
+	if code := Run([]string{"attribution", "sync", "--consent-history"}, &out, &diag); code != 1 {
+		t.Fatalf("unsafe ancestor accepted: code=%d out=%q", code, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(shared, "activity", "history-inference-consent-v2.json")); !os.IsNotExist(err) {
+		t.Fatal("consent written through symlinked ancestor")
+	}
+}
+
+func TestAttributionPreviewAndUsageNoArgumentDefaults(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	for _, command := range []string{"preview", "usage"} {
+		var out, diag bytes.Buffer
+		if code := Run([]string{"attribution", command}, &out, &diag); code != 0 {
+			t.Fatalf("%s code=%d diag=%q", command, code, diag.String())
+		}
+		var report struct {
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "uninitialized" {
+			t.Fatalf("%s report=%q err=%v", command, out.String(), err)
+		}
+	}
+}
+
+func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
+	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
+	t.Setenv("OPENCODE_HOME", filepath.Join(home, "absent-opencode"))
+	consentPath, err := attributionConsentPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(consentPath)
+	var before []byte
+	for pass := 0; pass < 2; pass++ {
+		args := []string{"attribution", "sync"}
+		if pass == 0 {
+			args = append(args, "--consent-history")
+		}
+		var out, diag bytes.Buffer
+		if code := Run(args, &out, &diag); code != 1 {
+			t.Fatalf("pass %d: code=%d diag=%q report=%q", pass, code, diag.String(), out.String())
+		}
+		var report struct {
+			State             string   `json:"state"`
+			Reason            string   `json:"reason"`
+			Histories         []string `json:"histories"`
+			InferenceProvider string   `json:"inference_provider"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "partial" || report.InferenceProvider != "codex" || strings.Join(report.Histories, ",") != "codex,claude,hermes,opencode" {
+			t.Fatalf("pass %d: report=%q err=%v", pass, out.String(), err)
+		}
+		for _, name := range []string{"history-inference-consent-v2.json", "identity.key", "alias.key", "activity.sqlite"} {
+			info, err := os.Lstat(filepath.Join(root, name))
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+				t.Fatalf("pass %d: private %s unavailable", pass, name)
+			}
+		}
+		info, err := os.Lstat(filepath.Join(root, "cache"))
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+			t.Fatalf("pass %d: private cache unavailable", pass)
+		}
+		key, err := os.ReadFile(filepath.Join(root, "alias.key"))
+		if err != nil || len(key) != 32 {
+			t.Fatalf("pass %d: alias key unavailable", pass)
+		}
+		if pass == 0 {
+			before = key
+			consent, err := os.ReadFile(consentPath)
+			if err != nil || string(consent) != "{\"version\":2,\"histories\":[\"codex\",\"claude\",\"hermes\",\"opencode\"],\"inference_provider\":\"codex\"}\n" {
+				t.Fatal("one-time consent omitted the selected histories or inference provider")
+			}
+		} else if !bytes.Equal(before, key) {
+			t.Fatal("alias key changed across sync")
+		}
+	}
+}

@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -105,7 +107,7 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 				if item.State == "partial" || item.ErrorCode == "not_implemented" {
 					continue // discovery failed or this format has no collector
 				}
-				reconciled, err := activitycollect.ReconcileMissing(ctx, store, item.Harness, nil)
+				reconciled, err := reconcileCollectedSources(ctx, store, item.Harness, nil, *path)
 				if err != nil {
 					item.State, item.ErrorCode = "partial", "io"
 					continue
@@ -138,7 +140,7 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 		sources := found[item.Harness]
 		if len(sources) == 0 {
 			if item.State != "partial" && item.ErrorCode != "not_implemented" {
-				reconciled, reconcileErr := activitycollect.ReconcileMissing(ctx, store, item.Harness, nil)
+				reconciled, reconcileErr := reconcileCollectedSources(ctx, store, item.Harness, nil, *path)
 				if reconcileErr != nil {
 					item.State, item.ErrorCode = "partial", "io"
 				} else {
@@ -189,7 +191,7 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		reconciled, reconcileErr := activitycollect.ReconcileMissing(ctx, store, item.Harness, sources)
+		reconciled, reconcileErr := reconcileCollectedSources(ctx, store, item.Harness, sources, *path)
 		if reconcileErr != nil {
 			item.State, item.ErrorCode = "partial", "io"
 		} else {
@@ -213,6 +215,67 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return writeCollectionReport(report, stdout, stderr)
+}
+
+// Generated seals are not live Hermes discovery results. Preserve only those
+// already present in this store and still verified in the owner-private root;
+// absent seals and genuinely absent live sources retain normal missing semantics.
+func reconcileCollectedSources(ctx context.Context, store *activitystore.Store, harness string, discovered []ai.LocalActivitySource, dbPath string) (activitycollect.ReconcileOutcome, error) {
+	if harness != "hermes" || dbPath != "" {
+		return activitycollect.ReconcileMissing(ctx, store, harness, discovered)
+	}
+	consent, err := attributionConsentPath()
+	if err != nil {
+		return activitycollect.ReconcileOutcome{}, err
+	}
+	root := filepath.Dir(consent)
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return activitycollect.ReconcileMissing(ctx, store, harness, discovered)
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return activitycollect.ReconcileOutcome{}, errors.New("unsafe private seal directory")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) > 8192 {
+		return activitycollect.ReconcileOutcome{}, errors.New("private seal inventory unavailable")
+	}
+	stored, err := store.StoredSources(ctx, "hermes")
+	if err != nil {
+		return activitycollect.ReconcileOutcome{}, err
+	}
+	known := make(map[string]bool, len(stored))
+	for _, source := range stored {
+		known[source.ID] = true
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if len(name) != len("hermes-")+64+len(".sqlite") || !strings.HasPrefix(name, "hermes-") || !strings.HasSuffix(name, ".sqlite") {
+			continue
+		}
+		digest := strings.TrimSuffix(strings.TrimPrefix(name, "hermes-"), ".sqlite")
+		if strings.Trim(digest, "0123456789abcdef") != "" {
+			continue
+		}
+		path := filepath.Join(root, name)
+		id, err := store.SourceID("hermes", "sqlite", path)
+		if err != nil {
+			return activitycollect.ReconcileOutcome{}, err
+		}
+		if !known[id] {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() <= 0 || info.Size() > automaticHermesMaxBytes {
+			return activitycollect.ReconcileOutcome{}, errors.New("unsafe stored Hermes seal")
+		}
+		actual, err := sealedHermesDigest(path)
+		if err != nil || actual != digest {
+			return activitycollect.ReconcileOutcome{}, errors.New("stored Hermes seal changed")
+		}
+		discovered = append(discovered, ai.LocalActivitySource{Harness: "hermes", Type: "sqlite", Path: path})
+	}
+	return activitycollect.ReconcileMissing(ctx, store, harness, discovered)
 }
 
 func writeCollectionReport(report collectionReport, stdout, stderr io.Writer) int {

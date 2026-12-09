@@ -41,8 +41,14 @@ func hermesTaskTerms(titles []string) []string {
 	return terms
 }
 
-func readHermesReconcile(ctx context.Context, s *activitystore.Store, source ai.LocalActivitySource, sourceID string, cursor activitystore.CursorState, terms []string) ([]hermesReconcileContext, error) {
-	text, err := ai.ReadLocalHermesDirectText(ctx, source.Path, terms...)
+func readHermesReconcile(ctx context.Context, s *activitystore.Store, source ai.LocalActivitySource, sourceID string, cursor activitystore.CursorState, terms []string, curatedUsers map[int64]bool) ([]hermesReconcileContext, error) {
+	read := func() ([]ai.LocalHermesDirectText, error) {
+		if curatedUsers != nil {
+			return ai.ReadLocalHermesDirectTextCurated(ctx, source.Path, curatedUsers, terms...)
+		}
+		return ai.ReadLocalHermesDirectText(ctx, source.Path, terms...)
+	}
+	text, err := read()
 	if err != nil {
 		return nil, fmt.Errorf("Hermes text unavailable: %w", err)
 	}
@@ -57,6 +63,7 @@ func readHermesReconcile(ctx context.Context, s *activitystore.Store, source ai.
 		byNative[row.ID] = row
 	}
 	seen := make(map[int64]bool, len(text))
+	seenCurated := make(map[int64]bool, len(curatedUsers))
 	seenEvidence := make(map[string]bool)
 	contexts := make([]hermesReconcileContext, 0)
 	var info ai.LocalHermesSnapshotInfo
@@ -72,6 +79,12 @@ func readHermesReconcile(ctx context.Context, s *activitystore.Store, source ai.
 			}
 			if r.Role != "user" {
 				continue
+			}
+			if curatedUsers[r.ID] {
+				if t.Classification != "curated_direct" || !t.IndependentHuman {
+					return errors.New("curated Hermes classification mismatch")
+				}
+				seenCurated[r.ID] = true
 			}
 			var id string
 			if r.MessageUID != "" {
@@ -90,12 +103,12 @@ func readHermesReconcile(ctx context.Context, s *activitystore.Store, source ai.
 	if err != nil {
 		return nil, fmt.Errorf("Hermes metadata unavailable: %w", err)
 	}
-	if len(seen) != len(text) || info.SourceSize != cursor.SourceSize || s.ScopedID("hermes-file", info.SourceIdentity) != cursor.SourceIdentity {
+	if len(seen) != len(text) || len(seenCurated) != len(curatedUsers) || info.SourceSize != cursor.SourceSize || s.ScopedID("hermes-file", info.SourceIdentity) != cursor.SourceIdentity {
 		return nil, errors.New("Hermes snapshot mismatch")
 	}
 	// A separate pinned read must agree with the text snapshot before any
 	// publication. Collector cursor CAS is checked again by the index writer.
-	again, err := ai.ReadLocalHermesDirectText(ctx, source.Path, terms...)
+	again, err := read()
 	if err != nil || len(again) != len(text) {
 		return nil, errors.New("Hermes source changed")
 	}

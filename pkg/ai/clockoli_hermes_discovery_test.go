@@ -43,7 +43,16 @@ func TestLocalHermesSQLiteSourcesInventory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want = append(want, LocalActivitySource{Harness: "hermes", Type: "sqlite", Path: canonical})
+		identity := ""
+		for _, source := range got {
+			if source.Path == canonical {
+				identity = source.FileIdentity
+			}
+		}
+		want = append(want, LocalActivitySource{Harness: "hermes", Type: "sqlite", Path: canonical, FileIdentity: identity})
+		if want[len(want)-1].FileIdentity == "" {
+			t.Fatal("discovery omitted main file identity")
+		}
 	}
 	sort.Slice(want, func(i, j int) bool { return want[i].Path < want[j].Path })
 	// Sources are sorted by canonical absolute path.
