@@ -68,6 +68,13 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 			found[name], discoveryErr = ai.LocalHermesSQLiteSources(ctx)
 		case "opencode":
 			found[name], discoveryErr = ai.LocalOpenCodeSQLiteSources(ctx)
+			if discoveryErr == nil {
+				var legacy []ai.LocalActivitySource
+				legacy, discoveryErr = ai.LocalOpenCodeFileSources(ctx)
+				if discoveryErr == nil {
+					found[name] = append(found[name], legacy...)
+				}
+			}
 		default:
 			item.ErrorCode = "not_implemented"
 		}
@@ -140,6 +147,20 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 			}
 			continue
 		}
+		if item.Harness == "opencode" {
+			var sqlite, legacy bool
+			for _, source := range sources {
+				sqlite = sqlite || source.Type == "sqlite"
+				legacy = legacy || source.Type == "json"
+			}
+			if sqlite && legacy {
+				// The same native message may exist in both formats. Until
+				// ownership is reconciled, do not publish duplicate usage or
+				// infer disappearance from either inventory.
+				item.State, item.ErrorCode, item.Sources = "partial", "mixed_formats", len(sources)
+				continue
+			}
+		}
 		item.State = "complete"
 		item.Sources = len(sources)
 		for _, source := range sources {
@@ -147,7 +168,11 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 			var readErr error
 			switch item.Harness {
 			case "opencode":
-				out, readErr = activitycollect.CollectOpenCode(ctx, store, source)
+				if source.Type == "json" {
+					out, readErr = activitycollect.CollectOpenCodeFile(ctx, store, source)
+				} else {
+					out, readErr = activitycollect.CollectOpenCode(ctx, store, source)
+				}
 			case "hermes":
 				out, readErr = activitycollect.CollectHermes(ctx, store, source)
 			default:

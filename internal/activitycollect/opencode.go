@@ -38,7 +38,7 @@ func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, s
 			return Outcome{Status: "unavailable", ErrorCode: "io"}, e
 		}
 		read, readErr := reader(ctx, source)
-		if readErr != nil || read.Partial || !read.Reset || !sqliteIdentity(read.Cursor.SourceID) || read.Cursor.Offset != 0 || read.Cursor.PrefixSHA256 != "" || read.Cursor.SourceSize < 0 {
+		if readErr != nil || read.Partial || !read.Reset || !sqliteIdentity(read.Cursor.SourceID) || read.Cursor.Offset != 0 || read.Cursor.PrefixSHA256 != "" || read.Cursor.SourceSize < 0 || !openCodeSQLiteOffsetsValid(read.Records) {
 			code := "io"
 			if readErr == nil {
 				code = "invalid_data"
@@ -121,6 +121,15 @@ func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, s
 	return Outcome{Status: "unavailable", ErrorCode: "io"}, activitystore.ErrConflict
 }
 
+func openCodeSQLiteOffsetsValid(records []ai.LocalActivityRecord) bool {
+	for _, record := range records {
+		if record.Offset <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func sqliteIdentity(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -139,7 +148,7 @@ func projectOpenCode(store *activitystore.Store, sourceID string, records []ai.L
 	sessions := map[string]bool{}
 	messages := map[string]bool{}
 	for _, r := range records {
-		if r.Kind != "message" || (r.Role != "user" && r.Role != "assistant") || r.SessionID == "" || r.NativeKey == "" || r.Timestamp.IsZero() || r.Offset <= 0 || r.Usage != nil && (r.Role != "assistant" || r.Usage.Semantics != "delta") {
+		if r.Kind != "message" || (r.Role != "user" && r.Role != "assistant") || r.SessionID == "" || r.NativeKey == "" || r.Timestamp.IsZero() || r.Offset < 0 || r.Usage != nil && (r.Role != "assistant" || r.Usage.Semantics != "delta") {
 			return errors.New("invalid OpenCode metadata")
 		}
 		sid := store.ScopedID("session", "opencode", r.SessionID)

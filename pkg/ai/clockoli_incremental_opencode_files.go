@@ -24,70 +24,237 @@ func LocalOpenCodeFileSources(ctx context.Context) ([]LocalActivitySource, error
 	return localOpenCodeFileSources(ctx, roots)
 }
 
+const (
+	openCodeFileDiscoveryRootLimit   = 16
+	openCodeFileDiscoveryEntryLimit  = 4096
+	openCodeFileDiscoveryDepthLimit  = 16
+	openCodeFileDiscoverySourceLimit = 2048
+)
+
 func localOpenCodeFileSources(ctx context.Context, roots []string) ([]LocalActivitySource, error) {
+	return localOpenCodeFileSourcesWithStat(ctx, roots, os.Stat)
+}
+
+// The stat boundary also makes changes during a later root's scan testable.
+func localOpenCodeFileSourcesWithStat(ctx context.Context, roots []string, stat func(string) (os.FileInfo, error)) ([]LocalActivitySource, error) {
+	failed := errors.New("OpenCode file discovery failed")
+	if len(roots) > openCodeFileDiscoveryRootLimit || stat == nil {
+		return nil, failed
+	}
+	type directory struct {
+		alias, canonical string
+		info             os.FileInfo // nil means genuinely absent
+		entries          map[string]os.FileMode
+	}
+	type candidate struct {
+		alias, canonical string
+		info             os.FileInfo
+		sessionID        string // nonempty for session metadata
+	}
+	var dirs []directory
+	var candidates []candidate
 	var sources []LocalActivitySource
-	seen := make(map[string]bool)
+	var physical []os.FileInfo
+	count := 0
+	// Scan every directory through a handle in bounded chunks. Retain the full
+	// name/type set even for nonmatching entries; missing entries are inventory.
+	scan := func(alias string, original *directory, budget *int) (directory, []os.DirEntry, error) {
+		d := directory{alias: alias}
+		if ctx.Err() != nil {
+			return d, nil, failed
+		}
+		_, err := os.Lstat(alias)
+		if errors.Is(err, os.ErrNotExist) && aiDiscoveryPathAbsent(alias) {
+			if original != nil && original.info != nil {
+				return d, nil, failed
+			}
+			return d, nil, nil
+		}
+		if err != nil || (original != nil && original.info == nil) {
+			return d, nil, failed
+		}
+		d.canonical, err = filepath.EvalSymlinks(alias)
+		if err != nil {
+			return d, nil, failed
+		}
+		d.info, err = stat(alias)
+		if err != nil || d.info == nil || !d.info.IsDir() {
+			return d, nil, failed
+		}
+		fh, err := os.Open(d.canonical)
+		if err != nil {
+			return d, nil, failed
+		}
+		defer fh.Close()
+		opened, err := fh.Stat()
+		if err != nil || !sameOpenCodeFileMetadata(d.info, opened) {
+			return d, nil, failed
+		}
+		d.entries = make(map[string]os.FileMode)
+		var all []os.DirEntry
+		for {
+			if ctx.Err() != nil {
+				return d, nil, failed
+			}
+			chunk, readErr := fh.ReadDir(256)
+			for _, entry := range chunk {
+				*budget++
+				if *budget > openCodeFileDiscoveryEntryLimit {
+					return d, nil, failed
+				}
+				d.entries[entry.Name()] = entry.Type()
+				all = append(all, entry)
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return d, nil, failed
+			}
+		}
+		end, endErr := fh.Stat()
+		atPath, pathErr := stat(alias)
+		resolved, resolveErr := filepath.EvalSymlinks(alias)
+		if endErr != nil || pathErr != nil || resolveErr != nil || resolved != d.canonical || !sameOpenCodeFileMetadata(opened, end) || !sameOpenCodeFileMetadata(opened, atPath) {
+			return d, nil, failed
+		}
+		if original != nil {
+			if d.canonical != original.canonical || !sameOpenCodeFileMetadata(original.info, d.info) || len(d.entries) != len(original.entries) {
+				return d, nil, failed
+			}
+			for name, kind := range d.entries {
+				previous, ok := original.entries[name]
+				if !ok || previous != kind {
+					return d, nil, failed
+				}
+			}
+		}
+		return d, all, nil
+	}
 	for _, root := range roots {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, failed
 		}
 		sessions := filepath.Join(root, "storage", "session")
-		info, err := os.Stat(sessions)
-		if errors.Is(err, os.ErrNotExist) && aiDiscoveryPathAbsent(sessions) {
-			continue
-		}
-		if err != nil || !info.IsDir() {
-			return nil, errors.New("OpenCode session discovery failed")
-		}
-		err = filepath.WalkDir(sessions, func(path string, entry os.DirEntry, walkErr error) error {
-			if err := ctx.Err(); err != nil {
+		// walkSession binds the message root to this configured root.
+		var walkSession func(string, int) error
+		walkSession = func(alias string, depth int) error {
+			if depth > openCodeFileDiscoveryDepthLimit {
+				return failed
+			}
+			d, entries, err := scan(alias, nil, &count)
+			if err != nil {
 				return err
 			}
-			if walkErr != nil {
-				return errors.New("OpenCode session discovery failed")
-			}
-			if filepath.Ext(entry.Name()) != ".json" {
+			dirs = append(dirs, d)
+			if d.info == nil {
 				return nil
 			}
-			if entry.IsDir() {
-				return errors.New("invalid OpenCode session metadata")
-			}
-			sessionID := strings.TrimSuffix(entry.Name(), ".json")
-			if !localOpenCodeID(sessionID, "ses_") {
-				return errors.New("invalid OpenCode session filename")
-			}
-			if err := localOpenCodeSessionIdentity(path, sessionID); err != nil {
-				return errors.New("invalid OpenCode session metadata")
-			}
-			dir := filepath.Join(root, "storage", "message", sessionID)
-			messages, err := os.ReadDir(dir)
-			if errors.Is(err, os.ErrNotExist) && aiDiscoveryPathAbsent(dir) {
-				return nil
-			} // a session may not yet have messages
-			if err != nil {
-				return errors.New("OpenCode message discovery failed")
-			}
-			for _, message := range messages {
-				if message.IsDir() || filepath.Ext(message.Name()) != ".json" {
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return failed
+				}
+				path := filepath.Join(alias, entry.Name())
+				if entry.IsDir() {
+					if filepath.Ext(entry.Name()) == ".json" {
+						return failed
+					}
+					if err := walkSession(path, depth+1); err != nil {
+						return err
+					}
 					continue
 				}
-				id := strings.TrimSuffix(message.Name(), ".json")
-				if !localOpenCodeID(id, "msg_") {
-					return errors.New("invalid OpenCode message filename")
+				if filepath.Ext(entry.Name()) != ".json" {
+					continue
 				}
-				file := filepath.Join(dir, message.Name())
-				if !seen[file] {
-					sources = append(sources, LocalActivitySource{Harness: "opencode", Type: "json", Path: file})
-					seen[file] = true
+				id := strings.TrimSuffix(entry.Name(), ".json")
+				if !localOpenCodeID(id, "ses_") || localOpenCodeSessionIdentity(path, id) != nil {
+					return failed
+				}
+				info, err := stat(path)
+				if err != nil || info == nil || !info.Mode().IsRegular() {
+					return failed
+				}
+				canonical, err := filepath.EvalSymlinks(path)
+				if err != nil {
+					return failed
+				}
+				candidates = append(candidates, candidate{path, canonical, info, id})
+				messageDir := filepath.Join(root, "storage", "message", id)
+				md, messages, err := scan(messageDir, nil, &count)
+				if err != nil {
+					return err
+				}
+				dirs = append(dirs, md)
+				for _, message := range messages {
+					if message.IsDir() || filepath.Ext(message.Name()) != ".json" {
+						continue
+					}
+					mid := strings.TrimSuffix(message.Name(), ".json")
+					if !localOpenCodeID(mid, "msg_") {
+						return failed
+					}
+					file := filepath.Join(messageDir, message.Name())
+					canonical, err := filepath.EvalSymlinks(file)
+					if err != nil {
+						return failed
+					}
+					opened, err := stat(file)
+					resolved, resolvedErr := stat(canonical)
+					if err != nil || resolvedErr != nil || opened == nil || resolved == nil || !opened.Mode().IsRegular() || !os.SameFile(opened, resolved) {
+						return failed
+					}
+					candidates = append(candidates, candidate{file, canonical, opened, ""})
+					duplicate := false
+					for _, prior := range physical {
+						if os.SameFile(prior, opened) {
+							duplicate = true
+							break
+						}
+					}
+					if !duplicate {
+						if len(sources) >= openCodeFileDiscoverySourceLimit {
+							return failed
+						}
+						physical = append(physical, opened)
+						sources = append(sources, LocalActivitySource{Harness: "opencode", Type: "json", Path: canonical})
+					}
 				}
 			}
 			return nil
-		})
-		if err != nil {
-			return nil, err
+		}
+		if err := walkSession(sessions, 0); err != nil {
+			return nil, failed
 		}
 	}
+	finalCount := 0
+	for i := range dirs {
+		if _, _, err := scan(dirs[i].alias, &dirs[i], &finalCount); err != nil {
+			return nil, failed
+		}
+	}
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			return nil, failed
+		}
+		info, err := stat(c.alias)
+		resolved, resolveErr := filepath.EvalSymlinks(c.alias)
+		target, targetErr := stat(c.canonical)
+		if err != nil || resolveErr != nil || targetErr != nil || resolved != c.canonical || !sameOpenCodeFileMetadata(c.info, info) || !sameOpenCodeFileMetadata(c.info, target) {
+			return nil, failed
+		}
+		if c.sessionID != "" && localOpenCodeSessionIdentity(c.alias, c.sessionID) != nil {
+			return nil, failed
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, failed
+	}
 	return sources, nil
+}
+
+func sameOpenCodeFileMetadata(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // Read only allowlisted metadata, bounding the read even if no messages exist.

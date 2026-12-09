@@ -39,13 +39,18 @@ func reconcileMissingWithHook(ctx context.Context, store *activitystore.Store, h
 	if store == nil || (harness != "codex" && harness != "claude" && harness != "hermes" && harness != "opencode") {
 		return result, errors.New("invalid reconciliation harness")
 	}
-	sourceType := "jsonl"
-	if harness == "hermes" || harness == "opencode" {
-		sourceType = "sqlite"
+	validSourceType := func(typ string) bool {
+		if harness == "opencode" {
+			return typ == "sqlite" || typ == "json"
+		}
+		if harness == "hermes" {
+			return typ == "sqlite"
+		}
+		return typ == "jsonl"
 	}
 	found := make(map[string]bool, len(discovered))
 	for _, source := range discovered {
-		if source.Harness != harness || source.Type != sourceType || source.Path == "" {
+		if source.Harness != harness || !validSourceType(source.Type) || source.Path == "" {
 			return result, errors.New("invalid discovered source")
 		}
 		id, err := store.SourceID(source.Harness, source.Type, source.Path)
@@ -59,7 +64,7 @@ func reconcileMissingWithHook(ctx context.Context, store *activitystore.Store, h
 		return result, err
 	}
 	for _, source := range stored {
-		if source.Type != sourceType || found[source.ID] {
+		if !validSourceType(source.Type) || found[source.ID] {
 			continue
 		}
 		for attempt := 0; attempt < 5; attempt++ {

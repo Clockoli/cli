@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,12 +119,21 @@ func TestLocalOpenCodeDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	sources, err := localOpenCodeFileSources(context.Background(), []string{root})
-	if err != nil || len(sources) != 1 || sources[0].Path != filepath.Join(msg, "msg_test.json") || sources[0].Type != "json" {
+	canonical, canonicalErr := filepath.EvalSymlinks(filepath.Join(msg, "msg_test.json"))
+	if err != nil || canonicalErr != nil || len(sources) != 1 || sources[0].Path != canonical || sources[0].Type != "json" {
 		t.Fatalf("discovery: %d %v", len(sources), err)
 	}
 	encoded, _ := json.Marshal(sources)
 	if strings.Contains(string(encoded), root) {
 		t.Fatal("path leaked")
+	}
+	alias := filepath.Join(t.TempDir(), "same-open-code-root")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skip("symlink aliases are unavailable")
+	}
+	duplicates, err := localOpenCodeFileSources(context.Background(), []string{root, alias})
+	if err != nil || canonicalErr != nil || len(duplicates) != 1 || duplicates[0].Path != canonical {
+		t.Fatalf("alias roots duplicated a message source: count=%d err=%v", len(duplicates), err)
 	}
 	if err := os.RemoveAll(msg); err != nil {
 		t.Fatal(err)
@@ -251,5 +261,127 @@ func TestLocalOpenCodeDiscoveryRejectsBadSessionMetadata(t *testing.T) {
 	_, err := localOpenCodeFileSources(context.Background(), []string{root})
 	if err == nil || strings.Contains(err.Error(), root) {
 		t.Fatalf("unreadable session accepted: %v", err)
+	}
+}
+
+func TestLocalOpenCodeDiscoveryHardlinkDedup(t *testing.T) {
+	root := t.TempDir()
+	for _, id := range []string{"ses_first", "ses_second"} {
+		if err := os.MkdirAll(filepath.Join(root, "storage", "message", id), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "storage", "session"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "storage", "session", id+".json"), []byte(`{"id":"`+id+`"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := filepath.Join(root, "storage", "message", "ses_first", "msg_first.json")
+	if err := os.WriteFile(first, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(first, filepath.Join(root, "storage", "message", "ses_second", "msg_second.json")); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	got, err := localOpenCodeFileSources(context.Background(), []string{root})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("physical duplicate: %d %v", len(got), err)
+	}
+}
+
+func TestLocalOpenCodeDiscoveryBudgetNoPartialInventory(t *testing.T) {
+	root := t.TempDir()
+	sessions := filepath.Join(root, "storage", "session")
+	message := filepath.Join(root, "storage", "message", "ses_first")
+	for _, dir := range []string{sessions, message} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "ses_first.json"), []byte(`{"id":"ses_first"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(message, "msg_first.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < openCodeFileDiscoveryEntryLimit; i++ {
+		if err := os.WriteFile(filepath.Join(sessions, fmt.Sprintf("other-%05d", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := localOpenCodeFileSources(context.Background(), []string{root})
+	if got != nil || err == nil || strings.Contains(err.Error(), root) {
+		t.Fatalf("partial budget inventory: %v %v", got, err)
+	}
+}
+
+func TestLocalOpenCodeDiscoveryDepthAndRootLimits(t *testing.T) {
+	roots := make([]string, openCodeFileDiscoveryRootLimit+1)
+	for i := range roots {
+		roots[i] = t.TempDir()
+	}
+	got, err := localOpenCodeFileSources(context.Background(), roots)
+	if got != nil || err == nil || strings.Contains(err.Error(), roots[0]) {
+		t.Fatalf("root limit: %v %v", got, err)
+	}
+	root := t.TempDir()
+	deep := filepath.Join(root, "storage", "session")
+	for i := 0; i <= openCodeFileDiscoveryDepthLimit; i++ {
+		deep = filepath.Join(deep, "project")
+	}
+	if err := os.MkdirAll(deep, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, err = localOpenCodeFileSources(context.Background(), []string{root})
+	if got != nil || err == nil || strings.Contains(err.Error(), root) {
+		t.Fatalf("depth limit: %v %v", got, err)
+	}
+}
+
+func TestLocalOpenCodeDiscoverySourceLimit(t *testing.T) {
+	root := t.TempDir()
+	sessions := filepath.Join(root, "storage", "session")
+	messages := filepath.Join(root, "storage", "message", "ses_test")
+	for _, dir := range []string{sessions, messages} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "ses_test.json"), []byte(`{"id":"ses_test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= openCodeFileDiscoverySourceLimit; i++ {
+		if err := os.WriteFile(filepath.Join(messages, fmt.Sprintf("msg_%05d.json", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := localOpenCodeFileSources(context.Background(), []string{root})
+	if got != nil || err == nil || strings.Contains(err.Error(), root) {
+		t.Fatalf("source limit returned partial inventory: %d %v", len(got), err)
+	}
+}
+
+func TestLocalOpenCodeDiscoveryEarlierDirectoryMutation(t *testing.T) {
+	first, later := t.TempDir(), t.TempDir()
+	sessions := filepath.Join(first, "storage", "session")
+	if err := os.MkdirAll(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(later, "storage", "session"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	triggered := false
+	got, err := localOpenCodeFileSourcesWithStat(context.Background(), []string{first, later}, func(path string) (os.FileInfo, error) {
+		if path == filepath.Join(later, "storage", "session") && !triggered {
+			triggered = true
+			if e := os.WriteFile(filepath.Join(sessions, "ses_added.json"), []byte(`{"id":"ses_added"}`), 0600); e != nil {
+				t.Fatal(e)
+			}
+		}
+		return os.Stat(path)
+	})
+	if !triggered || got != nil || err == nil || strings.Contains(err.Error(), first) {
+		t.Fatalf("earlier inventory mutation accepted: %t %v %v", triggered, got, err)
 	}
 }
