@@ -67,6 +67,75 @@ func TestBridgeRequestNewAndResumeAfterCancellation(t *testing.T) {
 		t.Fatalf("pending request overwritten: %v", err)
 	}
 }
+func TestBridgeRequestSelectedPrivateDirectory(t *testing.T) {
+	base := bridgeTestRoot(t)
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bridge := filepath.Join(base, "bridge")
+	if err := os.Mkdir(bridge, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOCKOLI_BRIDGE_DIR", bridge)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := AwaitBridgeTransport(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("explicit bridge request: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(bridge, "request.json")); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("request not written to selected private directory: %v", err)
+	}
+}
+
+func TestBridgeRequestSelectedDirectoryRejectsUnsafePath(t *testing.T) {
+	for _, kind := range []string{"readable-parent", "readable-bridge", "symlink", "wrong-name"} {
+		t.Run(kind, func(t *testing.T) {
+			base := bridgeTestRoot(t)
+			if err := os.Chmod(base, 0700); err != nil {
+				t.Fatal(err)
+			}
+			bridge := filepath.Join(base, "bridge")
+			if err := os.Mkdir(bridge, 0700); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "readable-parent":
+				if err := os.Chmod(base, 0755); err != nil {
+					t.Fatal(err)
+				}
+			case "readable-bridge":
+				if err := os.Chmod(bridge, 0755); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				actualParent := filepath.Join(base, "actual")
+				if err := os.Mkdir(actualParent, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(bridge, filepath.Join(actualParent, "bridge")); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(base, "selected")
+				if err := os.Symlink(actualParent, link); err != nil {
+					t.Fatal(err)
+				}
+				bridge = filepath.Join(link, "bridge")
+			case "wrong-name":
+				bridge = base
+			}
+			t.Setenv("CLOCKOLI_BRIDGE_DIR", bridge)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			if _, err := AwaitBridgeTransport(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unsafe selected bridge accepted: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(base, "bridge", "request.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("unsafe selected bridge created a request")
+			}
+		})
+	}
+}
+
 func TestBridgeRequestCompleteAndExactMarker(t *testing.T) {
 	root, _ := transportFixture(t)
 	base := bridgeTestRoot(t)

@@ -20,6 +20,9 @@ var errBridgeRequest = errors.New("Clockoli bridge request unavailable")
 // folder in Options; this helper does not launch a browser or read GitHub.
 // A cancelled wait leaves request.json intact so the next call resumes it.
 func AwaitBridgeTransport(ctx context.Context) (TransportSnapshot, error) {
+	if bridgePath, selected := os.LookupEnv("CLOCKOLI_BRIDGE_DIR"); selected {
+		return awaitBridgeTransportDirectory(ctx, bridgePath, 100*time.Millisecond)
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return TransportSnapshot{}, errBridgeRequest
@@ -144,11 +147,43 @@ func awaitBridgeTransport(ctx context.Context, configDir string, interval time.D
 	if err = bridgeSyncDir(private); err != nil {
 		return TransportSnapshot{}, err
 	}
+	return awaitBridgeReady(ctx, bridge, filepath.Join(configDir, "clockoli", "bridge"), interval)
+}
+
+// An explicit local bridge changes only the transport directory. Agent
+// discovery, consent, keys, and the attribution store retain their defaults.
+// The caller supplies the canonical path: a symlinked ancestor (including
+// macOS /tmp) is rejected by authorizedRoot rather than silently followed.
+func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, interval time.Duration) (TransportSnapshot, error) {
+	if ctx == nil || ctx.Err() != nil || runtime.GOOS == "windows" || !filepath.IsAbs(bridgePath) || filepath.Clean(bridgePath) != bridgePath || filepath.Base(bridgePath) != "bridge" || interval <= 0 {
+		return TransportSnapshot{}, errBridgeRequest
+	}
+	parent, err := authorizedRoot(filepath.Dir(bridgePath))
+	if err != nil {
+		return TransportSnapshot{}, errBridgeRequest
+	}
+	defer parent.Close()
+	info, err := parent.Stat(".")
+	if err != nil || info.Mode().Perm() != 0700 {
+		return TransportSnapshot{}, errBridgeRequest
+	}
+	bridge, err := checkedChild(parent, "bridge", "")
+	if err != nil {
+		return TransportSnapshot{}, errBridgeRequest
+	}
+	defer bridge.Close()
+	info, err = bridge.Stat(".")
+	if err != nil || info.Mode().Perm() != 0700 {
+		return TransportSnapshot{}, errBridgeRequest
+	}
+	return awaitBridgeReady(ctx, bridge, bridgePath, interval)
+}
+
+func awaitBridgeReady(ctx context.Context, bridge *os.Root, bridgePath string, interval time.Duration) (TransportSnapshot, error) {
 	nonce, requestInfo, err := bridgePendingRequest(bridge)
 	if err != nil {
 		return TransportSnapshot{}, err
 	}
-	bridgePath := filepath.Join(configDir, "clockoli", "bridge")
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
