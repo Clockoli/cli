@@ -127,6 +127,20 @@ func TestExactCodexAndHermes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Irrelevant evidence must not affect the one selected native activity.
+	// The store lookup test also checks the ID-index query plan, not just output.
+	noiseSource, err := store.SourceID("codex", "jsonl", filepath.Join(dir, "irrelevant.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noiseSession := store.ScopedID("session", "irrelevant")
+	noise := activitystore.Batch{Source: activitystore.Source{ID: noiseSource, Harness: "codex", Type: "jsonl", CursorState: activitystore.CursorState{Generation: 1, Offset: 1, SourceSize: 1, Fingerprint: store.ScopedID("fingerprint", "irrelevant"), Status: "complete"}}, Outcome: activitystore.ScanOutcome{Status: "complete"}, Sessions: []activitystore.Session{{ID: noiseSession, Status: "unknown"}}}
+	for i := 0; i < 1200; i++ {
+		noise.Observations = append(noise.Observations, activitystore.Observation{ID: store.ScopedID("irrelevant", strconv.Itoa(i)), SessionID: noiseSession, Kind: "message", Role: "user", TimestampMS: 1795600802000 + int64(i)})
+	}
+	if err := store.Apply(ctx, noise); err != nil {
+		t.Fatal(err)
+	}
 	hash := func(path string) string {
 		b, e := os.ReadFile(path)
 		if e != nil {
@@ -227,5 +241,21 @@ func TestExactCodexAndHermes(t *testing.T) {
 	config.Sources["C1"] = Source{Agent: "codex", SourcePath: codex, SHA256: strings.Repeat("0", 64)}
 	if got, e := Build(ctx, config); e == nil || got != nil {
 		t.Fatal("unsealed source accepted")
+	}
+	config.Sources["C1"] = Source{Agent: "codex", SourcePath: codex, SHA256: hash(codex)}
+	mutate(`insert into activities values(?,?,?,?,?,?,?)`, ah, aH, "hermes", "S1", "2026-11-25T10:00:02.000Z", nil, "H1")
+	config.ActivitySHA256 = hash(activity)
+	old, ok, err := store.Cursor(ctx, hs)
+	if err != nil || !ok {
+		t.Fatalf("Hermes cursor: %v %v", ok, err)
+	}
+	replacement := activitystore.Batch{Source: activitystore.Source{ID: hs, Harness: "hermes", Type: "sqlite", CursorState: old}, Expected: &old, Replace: true, Outcome: activitystore.ScanOutcome{Status: "complete"}, Sessions: []activitystore.Session{{ID: store.ScopedID("session", "hermes", hs, "native-h"), Status: "unknown"}}}
+	replacement.Source.Generation++
+	replacement.Observations = []activitystore.Observation{{ID: store.ScopedID("replacement", "unrelated"), SessionID: replacement.Sessions[0].ID, Kind: "message", Role: "user", TimestampMS: 1795600802000}}
+	if err := store.Apply(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if got, e := Build(ctx, config); !errors.Is(e, ErrMismatch) || got != nil {
+		t.Fatalf("replaced evidence accepted: %v", e)
 	}
 }

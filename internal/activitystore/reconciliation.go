@@ -845,6 +845,25 @@ func (s *Store) AckReconciledTimeInvalidations(ctx context.Context, scopeID stri
 	return nil
 }
 
+const reconciliationObservationByIDQuery = `SELECT o.id,o.timestamp_ms,o.source_id,o.kind,o.role,s.generation,s.offset,s.fingerprint,s.status,s.source_size,s.source_identity FROM observations o JOIN sources s ON s.source_id=o.source_id WHERE o.id=? AND s.status='complete'`
+
+// ReconciliationObservationByID resolves one live observation through its primary
+// key. Missing or non-complete sources do not expose evidence to mapping.
+func (s *Store) ReconciliationObservationByID(ctx context.Context, id string) (ReconciliationObservation, bool, error) {
+	if !digest(id) {
+		return ReconciliationObservation{}, false, errors.New("activitystore: invalid observation ID")
+	}
+	var v ReconciliationObservation
+	err := s.db.QueryRowContext(ctx, reconciliationObservationByIDQuery, id).Scan(&v.ID, &v.TimestampMS, &v.SourceID, &v.Kind, &v.Role, &v.SourceCursor.Generation, &v.SourceCursor.Offset, &v.SourceCursor.Fingerprint, &v.SourceCursor.Status, &v.SourceCursor.SourceSize, &v.SourceCursor.SourceIdentity)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReconciliationObservation{}, false, nil
+	}
+	if err != nil {
+		return ReconciliationObservation{}, false, errors.New("activitystore: observation lookup failed")
+	}
+	return v, true, nil
+}
+
 // ListReconciliationObservations is a bounded keyset scan over live complete
 // sources. Timestamp and opaque ID together avoid skipped same-ms evidence.
 func (s *Store) ListReconciliationObservations(ctx context.Context, afterStamp int64, afterID string, n int) ([]ReconciliationObservation, error) {

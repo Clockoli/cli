@@ -92,6 +92,55 @@ func TestReconciliationMigrationRestartAndDecisionCAS(t *testing.T) {
 	}
 }
 
+func TestReconciliationObservationByIDUsesPrimaryKey(t *testing.T) {
+	s, _, source := fixture(t)
+	ctx := context.Background()
+	b := batch(source)
+	if err := s.Apply(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	id := b.Observations[0].ID
+	got, ok, err := s.ReconciliationObservationByID(ctx, id)
+	if err != nil || !ok || got.ID != id || got.SourceID != source || got.TimestampMS != b.Observations[0].TimestampMS || got.SourceCursor != b.Source.CursorState {
+		t.Fatalf("exact observation: %+v %v %v", got, ok, err)
+	}
+	missing, ok, err := s.ReconciliationObservationByID(ctx, s.ScopedID("missing", id))
+	if err != nil || ok || missing != (ReconciliationObservation{}) {
+		t.Fatalf("missing: %+v %v %v", missing, ok, err)
+	}
+	if _, _, err := s.ReconciliationObservationByID(ctx, "not-a-digest"); err == nil {
+		t.Fatal("invalid ID accepted")
+	}
+	plan, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+reconciliationObservationByIDQuery, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+	indexed := false
+	for plan.Next() {
+		var step, parent, unused int
+		var detail string
+		if err := plan.Scan(&step, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(detail, "SEARCH o USING INDEX sqlite_autoindex_observations_1 (id=?)") {
+			indexed = true
+		}
+		if strings.Contains(detail, "SCAN o") {
+			t.Fatalf("full observation scan: %s", detail)
+		}
+	}
+	if !indexed || plan.Err() != nil {
+		t.Fatalf("no primary-key lookup: indexed=%v err=%v", indexed, plan.Err())
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE sources SET status='partial' WHERE source_id=?`, source); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := s.ReconciliationObservationByID(ctx, id); err != nil || ok || row != (ReconciliationObservation{}) {
+		t.Fatalf("partial source exposed evidence: %+v %v %v", row, ok, err)
+	}
+}
+
 func TestReconciliationFailedWritePreservesQueue(t *testing.T) {
 	s, _, source := fixture(t)
 	ctx := context.Background()

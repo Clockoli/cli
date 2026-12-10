@@ -232,6 +232,9 @@ func (*Store) SourceMatchingFingerprint(context.Context, string, CursorState) (s
 func (*Store) ListReconciliationObservations(context.Context, int64, string, int) ([]ReconciliationObservation, error) {
 	return nil, errUnsupported
 }
+func (*Store) ReconciliationObservationByID(context.Context, string) (ReconciliationObservation, bool, error) {
+	return ReconciliationObservation{}, false, errUnsupported
+}
 func (*Store) ReconciliationDecision(context.Context, ReconciliationDecision) (ReconciliationDecision, bool, error) {
 	return ReconciliationDecision{}, false, errUnsupported
 }

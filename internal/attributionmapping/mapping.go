@@ -154,28 +154,6 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 	if err != nil {
 		return nil, ErrMismatch
 	}
-	// The store's keyset scan is stable within each page. Index complete native
-	// evidence once; rescanning the entire store per alias is quadratic on a
-	// normal multi-source cohort and can stall publication after inference.
-	observations := map[string]activitystore.ReconciliationObservation{}
-	afterMS, afterID := int64(0), ""
-	for {
-		page, e := c.Store.ListReconciliationObservations(ctx, afterMS, afterID, 100)
-		if e != nil {
-			return nil, ErrUnsupported
-		}
-		for _, row := range page {
-			observations[row.ID] = row
-			if len(observations) > 1000000 {
-				return nil, ErrUnsupported
-			}
-		}
-		if len(page) < 100 {
-			break
-		}
-		last := page[len(page)-1]
-		afterMS, afterID = last.TimestampMS, last.ID
-	}
 	result := map[string]Mapping{}
 	matched := map[string]bool{}
 	for native, group := range activities {
@@ -296,7 +274,10 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 				return nil, ErrMismatch
 			}
 			expected := stamp.UnixMilli()
-			o, found := observations[id]
+			o, found, e := c.Store.ReconciliationObservationByID(ctx, id)
+			if e != nil {
+				return nil, ErrUnsupported
+			}
 			if !found || o.SourceID != sourceID || o.TimestampMS != expected || o.Kind != "message" || o.Role != "user" || o.SourceCursor != cursor {
 				return nil, ErrMismatch
 			}

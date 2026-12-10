@@ -154,6 +154,25 @@ func distanceHours(stamp string, ivs []interval) float64 {
 	}
 	return d / 3600
 }
+func sortTemporalAliases(aliases []string, items map[string]activity, ivs []interval) map[string]float64 {
+	distances := make(map[string]float64, len(aliases))
+	for _, alias := range aliases {
+		distances[alias] = distanceHours(items[alias].UTC, ivs)
+	}
+	sort.Slice(aliases, func(i, j int) bool {
+		dx, dy := distances[aliases[i]], distances[aliases[j]]
+		if dx != dy {
+			return dx < dy
+		}
+		x, y := items[aliases[i]], items[aliases[j]]
+		if x.UTC != y.UTC {
+			return x.UTC < y.UTC
+		}
+		return aliases[i] < aliases[j]
+	})
+	return distances
+}
+
 func round(x float64, n int) float64 {
 	v, _ := strconv.ParseFloat(strconv.FormatFloat(x, 'f', n, 64), 64)
 	return v
@@ -352,17 +371,7 @@ func retrieve(db *sql.DB, in Inputs) (map[string]any, error) {
 			}
 		}
 		aliases := sortedKeys(items)
-		sort.Slice(aliases, func(i, j int) bool {
-			x, y := items[aliases[i]], items[aliases[j]]
-			dx, dy := distanceHours(x.UTC, info.Intervals), distanceHours(y.UTC, info.Intervals)
-			if dx != dy {
-				return dx < dy
-			}
-			if x.UTC != y.UTC {
-				return x.UTC < y.UTC
-			}
-			return aliases[i] < aliases[j]
-		})
+		distances := sortTemporalAliases(aliases, items, info.Intervals)
 		if len(aliases) > 400 {
 			aliases = aliases[:400]
 		}
@@ -389,7 +398,7 @@ func retrieve(db *sql.DB, in Inputs) (map[string]any, error) {
 			content := strings.Join(stringsJSON(r.Chunks), " ")
 			overlap := intersection(terms, words(content))
 			titleHit := intersection(titleTerms, words(value(r.Title)))
-			hours := distanceHours(r.UTC, info.Intervals)
+			hours := distances[a]
 			ref := refs[a][info.URL]
 			repo := strings.ToLower(value(r.Repository))
 			parts := strings.Split(info.URL, "/")
