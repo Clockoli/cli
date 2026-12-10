@@ -133,10 +133,10 @@ func reconcileMissingWithHook(ctx context.Context, store *activitystore.Store, h
 // committed in one CAS batch; an incomplete reset retains the old generation.
 func Collect(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource) (Outcome, error) {
 	if source.Harness == "codex" && source.Type == "jsonl" {
-		return collectWithReader(ctx, store, source, ai.ReadLocalCodexSource)
+		return collectVerifiedJSONL(ctx, store, source, ai.ReadLocalCodexSource)
 	}
 	if source.Harness == "claude" && source.Type == "jsonl" {
-		return collectWithReader(ctx, store, source, ai.ReadLocalClaudeSource)
+		return collectVerifiedJSONL(ctx, store, source, ai.ReadLocalClaudeSource)
 	}
 	return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("unsupported local activity source")
 }

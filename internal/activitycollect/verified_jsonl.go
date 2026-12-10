@@ -1,0 +1,92 @@
+package activitycollect
+
+import (
+	"context"
+	"errors"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
+)
+
+// collectVerifiedJSONL skips the expensive reader only when the same physical
+// version was fully read, published, and bound to this store's complete cursor.
+// A missing/changed marker falls back to the existing prefix-hash reader.
+func collectVerifiedJSONL(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader) (Outcome, error) {
+	if store == nil || source.Path == "" || reader == nil || source.Type != "jsonl" || source.Harness != "codex" && source.Harness != "claude" {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid local activity source")
+	}
+	if err := ctx.Err(); err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "unknown"}, err
+	}
+	version, supported := fileVersion(store, source.Path)
+	if !supported {
+		return collectWithReader(ctx, store, source, reader)
+	}
+	id, err := store.SourceID(source.Harness, source.Type, source.Path)
+	if err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
+	}
+	previous, exists, err := store.Cursor(ctx, id)
+	if err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+	}
+	_, staged, err := store.Stage(ctx, id)
+	if err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+	}
+
+	if exists && !staged && previous.Status == "complete" && previous.Offset == previous.SourceSize {
+		verified, err := store.VerifiedSourceVersion(ctx, id, previous, version)
+		if err != nil {
+			return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+		}
+		if verified {
+			// Recheck after the database lookup: a concurrent append or rewrite
+			// must fall through to the normal collector, never look complete.
+			if current, ok := fileVersion(store, source.Path); ok && current == version {
+				return Outcome{Status: "complete"}, nil
+			}
+		}
+	}
+	out, readErr := collectWithReader(ctx, store, source, reader)
+	if readErr != nil || out.Status != "complete" {
+		return out, readErr
+	}
+	current, ok := fileVersion(store, source.Path)
+	if !ok || current != version {
+		return out, nil // validated read, but physical version is no longer cacheable
+	}
+	cursor, exists, err := store.Cursor(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	if exists && cursor.Status == "complete" && cursor.Offset == cursor.SourceSize {
+		if err := store.RecordVerifiedSourceVersion(ctx, id, cursor, version); err != nil && !errors.Is(err, activitystore.ErrConflict) {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// VerifiedJSONLSource is an optional fast proof for a previously collected
+// complete source. A false result means the caller must validate its prefix
+// against the committed cursor before using the source for matching.
+func VerifiedJSONLSource(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, cursor activitystore.CursorState) (bool, error) {
+	if store == nil || source.Path == "" || source.Type != "jsonl" || source.Harness != "codex" && source.Harness != "claude" || cursor.Status != "complete" || cursor.Offset != cursor.SourceSize {
+		return false, nil
+	}
+	version, ok := fileVersion(store, source.Path)
+	if !ok {
+		return false, nil
+	}
+	id, err := store.SourceID(source.Harness, source.Type, source.Path)
+	if err != nil {
+		return false, err
+	}
+	verified, err := store.VerifiedSourceVersion(ctx, id, cursor, version)
+	if err != nil || !verified {
+		return false, err
+	}
+	after, ok := fileVersion(store, source.Path)
+	return ok && after == version, nil
+}

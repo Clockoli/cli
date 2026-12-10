@@ -1,0 +1,354 @@
+package clockoli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Clockoli/cli/internal/attributionsource"
+	"github.com/Clockoli/cli/pkg/ai"
+)
+
+type automaticMapCheckpoint struct {
+	Cursor       ai.ClockoliJSONLCursor       `json:"cursor"`
+	Native       string                       `json:"native"`
+	SessionSeed  string                       `json:"session_seed,omitempty"`
+	SeedKnown    bool                         `json:"seed_known,omitempty"`
+	Verification ai.ClockoliJSONLVerification `json:"verification,omitempty"`
+}
+
+func automaticMapStatePath(root, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(root, "map-"+hex.EncodeToString(sum[:])+".json")
+}
+
+func automaticMapRoot(root string) error {
+	if !filepath.IsAbs(root) {
+		return errAutomaticSourceMap
+	}
+	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return errAutomaticSourceMap
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return errAutomaticSourceMap
+	}
+	return nil
+}
+
+func automaticMapLoad(path string, target any) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
+		return errAutomaticSourceMap
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(raw, target) != nil {
+		return errAutomaticSourceMap
+	}
+	return nil
+}
+
+func automaticMapSave(root, path string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw) > 4096 {
+		return errAutomaticSourceMap
+	}
+	if info, e := os.Lstat(path); e == nil {
+		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+			return errAutomaticSourceMap
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return errAutomaticSourceMap
+	}
+	f, err := os.CreateTemp(root, ".map-*")
+	if err != nil {
+		return errAutomaticSourceMap
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil || os.Rename(f.Name(), path) != nil {
+		return errAutomaticSourceMap
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return errAutomaticSourceMap
+	}
+	defer dir.Close()
+	if dir.Sync() != nil {
+		return errAutomaticSourceMap
+	}
+	return nil
+}
+
+type automaticAgedPosition struct {
+	Last     string `json:"last"`
+	CutoffNS int64  `json:"cutoff_ns"`
+}
+
+// Rotate the reserved aged slot within a fixed age cohort by path, not
+// index. Sources arriving during a cycle are handled by recent slots and
+// cannot endlessly leap ahead of an older unfinished source.
+func automaticMapAgedRotation(root string, sources []ai.LocalActivitySource) ([]ai.LocalActivitySource, error) {
+	if err := automaticMapRoot(root); err != nil {
+		return nil, err
+	}
+	if len(sources) < 2 {
+		return sources, nil
+	}
+	path := automaticMapStatePath(root, "aged-rotation")
+	var position automaticAgedPosition
+	if err := automaticMapLoad(path, &position); err != nil {
+		return nil, err
+	}
+	if position.CutoffNS <= 0 {
+		position.CutoffNS = time.Now().UTC().UnixNano()
+	}
+	aged := make([]ai.LocalActivitySource, 0, len(sources))
+	for _, source := range sources {
+		info, err := os.Stat(source.Path)
+		if err != nil {
+			return nil, errAutomaticSourceMap
+		}
+		if info.ModTime().UnixNano() <= position.CutoffNS {
+			aged = append(aged, source)
+		}
+	}
+	if len(aged) == 0 {
+		position.CutoffNS = time.Now().UTC().UnixNano()
+		aged = append(aged, sources...)
+	}
+	sortSourcesByPath(aged)
+	index := 0
+	for i, source := range aged {
+		if source.Harness+"\x00"+source.Path > position.Last {
+			index = i
+			break
+		}
+		if i == len(aged)-1 {
+			index = 0
+			position.CutoffNS = time.Now().UTC().UnixNano()
+		}
+	}
+	chosen := aged[index]
+	position.Last = chosen.Harness + "\x00" + chosen.Path
+	if err := automaticMapSave(root, path, position); err != nil {
+		return nil, err
+	}
+	result := []ai.LocalActivitySource{chosen}
+	for _, source := range sources {
+		if source.Harness != chosen.Harness || source.Path != chosen.Path {
+			result = append(result, source)
+		}
+	}
+	return result, nil
+}
+
+func sortSourcesByPath(s []ai.LocalActivitySource) {
+	sort.Slice(s, func(i, j int) bool {
+		return s[i].Harness+"\x00"+s[i].Path < s[j].Harness+"\x00"+s[j].Path
+	})
+}
+
+// One native reader batch per source per invocation. No prefix is ever
+// published to the provider: only a stable, complete reader return can map.
+func automaticMapReadIncrement(ctx context.Context, root string, source ai.LocalActivitySource, info os.FileInfo, remaining *int64) (attributionsource.Entry, bool, error) {
+	var empty attributionsource.Entry
+	if err := automaticMapRoot(root); err != nil {
+		return empty, false, err
+	}
+	path := automaticMapStatePath(root, source.Harness+"\x00"+source.Path)
+	var checkpoint automaticMapCheckpoint
+	if err := automaticMapLoad(path, &checkpoint); err != nil {
+		return empty, false, err
+	}
+	cursor := checkpoint.Cursor
+	if cursor.Offset < 0 || cursor.SourceSize < 0 || cursor.Offset > cursor.SourceSize || (cursor.Offset > 0 && len(cursor.PrefixSHA256) != 64) || len(checkpoint.Native) > 256 || len(checkpoint.SessionSeed) > 256 || (!checkpoint.SeedKnown && checkpoint.SessionSeed != "") || (cursor.Offset == 0 && checkpoint.SeedKnown) {
+		return empty, false, errAutomaticSourceMap
+	}
+	// The same owner-private key creation/check used by attribution sync is
+	// stable across process restarts. Never persist its bytes in the map JSON.
+	keyPath := filepath.Join(root, "verification.key")
+	if err := attributionPrivateKey(keyPath); err != nil {
+		return empty, false, errAutomaticSourceMap
+	}
+	key, err := os.ReadFile(keyPath)
+	if err != nil || len(key) != 32 {
+		return empty, false, errAutomaticSourceMap
+	}
+	proof := checkpoint.Verification
+	verified := false
+	// A shorter physical source cannot contain the committed prefix. This is
+	// definitive truncation, unlike a transient proof read failure.
+	if info.Size() < cursor.Offset {
+		cursor = ai.ClockoliJSONLCursor{}
+		proof = ai.ClockoliJSONLVerification{}
+		checkpoint = automaticMapCheckpoint{}
+		if err := automaticMapSave(root, path, checkpoint); err != nil {
+			return empty, false, err
+		}
+	}
+	// A changed version, bad MAC or changed digest invalidates the entire
+	// generation (including its native identity), never just the hash state.
+	// On unsupported platforms the strict reader remains the only fallback.
+	if *remaining > 0 {
+		chunk := *remaining / 2
+		if chunk > 32<<20 {
+			chunk = 32 << 20
+		}
+		if chunk > 0 {
+			next, done, verifyErr := ai.VerifyClockoliJSONLPrefixChunk(ctx, source.Path, cursor, proof, key, chunk)
+			if errors.Is(verifyErr, ai.ErrClockoliJSONLVerificationStale) {
+				// An append changes the physical version but need not change
+				// the committed prefix. Reverify that exact old cursor in
+				// bounded chunks before parsing only the appended records.
+				proof = ai.ClockoliJSONLVerification{}
+				next, done, verifyErr = ai.VerifyClockoliJSONLPrefixChunk(ctx, source.Path, cursor, proof, key, chunk)
+			}
+			if verifyErr == nil {
+				cost := next.Offset - proof.Offset
+				if cost < 0 {
+					return empty, false, errAutomaticSourceMap
+				}
+				*remaining -= 2 * cost
+				proof = next
+				verified = done
+				if !done {
+					checkpoint.Verification = proof
+					if err := automaticMapSave(root, path, checkpoint); err != nil {
+						return empty, false, err
+					}
+					return empty, true, nil
+				}
+			} else if errors.Is(verifyErr, ai.ErrClockoliJSONLVerificationUnavailable) {
+				// Unsupported change clocks cannot use a physical proof;
+				// preserve the cursor for the strict reader's full prefix
+				// validation rather than restarting it on every call.
+				proof = ai.ClockoliJSONLVerification{}
+			} else if errors.Is(verifyErr, ai.ErrClockoliJSONLVerificationInvalid) || errors.Is(verifyErr, ai.ErrClockoliJSONLPrefixMismatch) {
+				// Invalid authentication or a rewritten prefix is definitive:
+				// replay from zero, never inherit the old lineage.
+				cursor = ai.ClockoliJSONLCursor{}
+				proof = ai.ClockoliJSONLVerification{}
+				checkpoint = automaticMapCheckpoint{}
+				if err := automaticMapSave(root, path, checkpoint); err != nil {
+					return empty, false, err
+				}
+			} else {
+				// Transient I/O or cancellation does not invalidate the
+				// committed generation, and must not publish an old identity.
+				return empty, false, errAutomaticSourceMap
+			}
+		}
+	}
+	// Reader validates a full prefix and rechecks its accepted bytes. Respect
+	// the bounded per-invocation work allowance, rather than charging 4*size
+	// for each resumed batch. A prefix beyond this allowance is deferred.
+	prefix := cursor.Offset
+	pending := info.Size() - cursor.Offset
+	if pending < 0 {
+		prefix, pending = 0, info.Size() // truncation: reader will reset
+	}
+	if pending > 32<<20 {
+		pending = 32 << 20
+	}
+	if pending == 0 {
+		// An unchanged complete source still needs one EOF-confirming reader
+		// call before its native identity can enter a new source map.
+		pending = 1
+	}
+	seededClaude := source.Harness == "claude" && cursor.Offset > 0 && checkpoint.SeedKnown
+	if verified && (source.Harness == "codex" || seededClaude || cursor.Offset == 0) {
+		prefix = 0
+		// The verified adapters accept a caller-sized new-byte allowance.
+		// Reserve the same conservative fourfold charge, but do not let a
+		// fixed 32 MiB reader batch prevent a fresh source from starting.
+		if capacity := (*remaining - 2*prefix) / 4; pending > capacity {
+			pending = capacity
+		}
+	}
+	if prefix > *remaining/2 || pending <= 0 || pending > (*remaining-2*prefix)/4 {
+		if proof != checkpoint.Verification {
+			checkpoint.Verification = proof
+			if err := automaticMapSave(root, path, checkpoint); err != nil {
+				return empty, false, err
+			}
+		}
+		return empty, true, nil
+	}
+	*remaining -= 2*prefix + 4*pending
+	var read ai.LocalActivityRead
+	err = nil
+	if source.Harness == "codex" {
+		if verified {
+			read, err = ai.ReadLocalCodexSourceVerifiedWithBudget(ctx, source, cursor, proof, key, pending)
+		} else {
+			read, err = ai.ReadLocalCodexSource(ctx, source, cursor)
+		}
+	} else {
+		if verified {
+			read, err = ai.ReadLocalClaudeSourceVerifiedWithKnownSessionSeedAndBudget(ctx, source, cursor, proof, key, checkpoint.SessionSeed, checkpoint.SeedKnown, pending)
+		} else {
+			read, err = ai.ReadLocalClaudeSource(ctx, source, cursor)
+		}
+	}
+	if ctx.Err() != nil || (err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget)) || (err != nil && !read.Partial) {
+		return empty, false, errAutomaticSourceMap
+	}
+	native := checkpoint.Native
+	seed, seedKnown := checkpoint.SessionSeed, checkpoint.SeedKnown
+	if read.Reset {
+		native, seed, seedKnown = "", "", false
+	}
+	if source.Harness == "claude" {
+		if read.Cursor.Offset > 0 && !read.SessionSeedKnown {
+			return empty, false, errAutomaticSourceMap
+		}
+		seed, seedKnown = read.SessionSeed, read.SessionSeedKnown
+		if len(seed) > 256 || strings.ContainsRune(seed, 0) || (native != "" && seed != "" && seed != native) {
+			return empty, false, errAutomaticSourceMap
+		}
+	}
+	for _, record := range read.Records {
+		if record.SessionID == "" || (native != "" && record.SessionID != native) {
+			return empty, false, errAutomaticSourceMap
+		}
+		native = record.SessionID
+	}
+	if read.Cursor.Offset < 0 || (read.Partial && read.Cursor.Offset <= cursor.Offset && !read.Reset) {
+		return empty, false, errAutomaticSourceMap
+	}
+	if read.Reset && read.Partial && read.Cursor.Offset == 0 {
+		return empty, false, errAutomaticSourceMap
+	}
+	if read.Cursor.PrefixSHA256 != "" && (read.Cursor != cursor || native != checkpoint.Native || seed != checkpoint.SessionSeed || seedKnown != checkpoint.SeedKnown || proof != checkpoint.Verification) {
+		newProof := read.Verification
+		if newProof == (ai.ClockoliJSONLVerification{}) && read.Cursor == cursor {
+			newProof = proof
+		}
+		if err := automaticMapSave(root, path, automaticMapCheckpoint{Cursor: read.Cursor, Native: native, SessionSeed: seed, SeedKnown: seedKnown, Verification: newProof}); err != nil {
+			return empty, false, err
+		}
+	}
+	if read.Partial || native == "" {
+		return empty, true, nil
+	}
+	if strings.ContainsRune(native, 0) {
+		return empty, false, errAutomaticSourceMap
+	}
+	return attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path, NativeSessionID: native}, false, nil
+}

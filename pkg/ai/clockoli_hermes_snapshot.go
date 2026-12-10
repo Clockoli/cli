@@ -4,10 +4,13 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 )
 
@@ -29,6 +32,9 @@ func StreamLocalHermesSnapshot(ctx context.Context, path string, messages func([
 type LocalHermesSnapshotInfo struct {
 	SourceSize     int64
 	SourceIdentity string
+	// PhysicalStamp is provisional; only a second pinned probe after EOF can
+	// establish that the main file and WAL remained physically unchanged.
+	PhysicalStamp string
 }
 
 // StreamLocalHermesSnapshotWithInfo reports the held, opened-file-verified
@@ -112,7 +118,11 @@ func streamLocalHermesSnapshotWithInfo(ctx context.Context, path string, info fu
 		return err
 	}
 	if info != nil {
-		if err := info(LocalHermesSnapshotInfo{SourceSize: initial.Size(), SourceIdentity: identity}); err != nil {
+		stamp, err := localHermesPhysicalStamp(path)
+		if err != nil {
+			return err
+		}
+		if err := info(LocalHermesSnapshotInfo{SourceSize: initial.Size(), SourceIdentity: identity, PhysicalStamp: stamp}); err != nil {
 			return err
 		}
 	}
@@ -134,6 +144,135 @@ func streamLocalHermesSnapshotWithInfo(ctx context.Context, path string, info fu
 		return err
 	}
 	return tx.Commit()
+}
+
+// localHermesPhysicalStamp includes main and WAL file identity, size, mtime
+// and platform stat metadata (notably ctime on Unix). Only its keyed digest
+// may be persisted. It is an invalidation hint, never an incremental cursor.
+func localHermesPhysicalStamp(path string) (string, error) {
+	h := sha256.New()
+	for _, name := range []string{path, path + "-wal"} {
+		f, err := os.Open(name)
+		if os.IsNotExist(err) && name != path {
+			fmt.Fprint(h, "absent;")
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		st, err := f.Stat()
+		if err == nil && !st.Mode().IsRegular() {
+			err = ErrLocalHermesSnapshotChanged
+		}
+		if err == nil {
+			current, e := os.Stat(name)
+			if e != nil || !os.SameFile(st, current) {
+				err = ErrLocalHermesSnapshotChanged
+			}
+		}
+		if err == nil {
+			fmt.Fprintf(h, "%d:%d;", st.Size(), st.ModTime().UnixNano())
+			v := reflect.ValueOf(st.Sys())
+			if v.Kind() == reflect.Pointer && !v.IsNil() {
+				v = v.Elem()
+			}
+			changeClock := false
+			if v.Kind() == reflect.Struct {
+				for _, field := range []string{"Dev", "Ino", "Ctimespec", "Ctim", "Ctime", "FileIndexHigh", "FileIndexLow", "VolumeSerialNumber", "CreationTime"} {
+					f := v.FieldByName(field)
+					if f.IsValid() && f.CanInterface() {
+						if field == "Ctimespec" || field == "Ctim" || field == "Ctime" {
+							changeClock = true
+						}
+						fmt.Fprintf(h, "%s=%v;", field, f.Interface())
+					}
+				}
+			}
+			if !changeClock {
+				// An mtime-restored in-place WAL edit is invisible to size and
+				// creation time. Keep collection available but disable the cache.
+				_ = f.Close()
+				return "", nil
+			}
+		}
+		_ = f.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ProbeLocalHermesPhysicalSnapshot avoids projecting rows only when the main
+// and WAL match a prior EOF sweep. Verify SQLite's opened main file under a
+// pinned read transaction, checking the physical state again before commit.
+func ProbeLocalHermesPhysicalSnapshot(ctx context.Context, path string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	before, err := localHermesPhysicalStamp(path)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	identity, err := clockoliJSONLFileID(f, st)
+	if err != nil {
+		return "", err
+	}
+	db, err := openAISQLiteDB(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	check := func() error {
+		return conn.Raw(func(driverConn any) error { return openCodeSQLiteOpenedMainFileMatches(driverConn, identity) })
+	}
+	if err = check(); err != nil {
+		return "", err
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var n int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('messages','sessions')`).Scan(&n); err != nil {
+		return "", err
+	}
+	if n != 2 {
+		return "", nil
+	}
+	if err = check(); err != nil {
+		return "", err
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(st, current) {
+		return "", ErrLocalHermesSnapshotChanged
+	}
+	after, err := localHermesPhysicalStamp(path)
+	if err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	if before != after {
+		return "", nil
+	}
+	return before, nil
 }
 
 // The one full-table ID check is pinned with all message pages. The optional

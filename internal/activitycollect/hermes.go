@@ -19,10 +19,36 @@ type hermesSnapshotReader func(context.Context, string, func(ai.LocalHermesSnaps
 
 var errHermesInvalidMetadata = errors.New("invalid Hermes metadata")
 
-// CollectHermes stages a pinned full snapshot privately before reporting
-// committed evidence. Lost WAL transactions cannot be resumed: every CLI
-// invocation restarts the stage, even when an earlier stage reached EOF.
+// CollectHermes uses a store-bound physical EOF marker for unchanged files.
+// Any physical change, including an append, takes the pinned full replacement
+// path: native ID paging cannot detect edits/deletions of earlier rows or
+// session usage updates, so an id>max incremental tail is not safe.
 func CollectHermes(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource) (Outcome, error) {
+	if store != nil && source.Harness == "hermes" && source.Type == "sqlite" && source.Path != "" {
+		id, err := store.SourceID("hermes", "sqlite", source.Path)
+		if err == nil {
+			old, exists, err := store.Cursor(ctx, id)
+			if err != nil {
+				return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+			}
+			if exists && old.Status == "complete" && old.Generation > 0 && old.Offset == old.SourceSize && old.SourceIdentity != "" {
+				stamp, ok, err := store.HermesPhysicalMarker(ctx, id, old)
+				if err != nil {
+					return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+				}
+				if ok {
+					// Stamp is store-keyed. The raw physical stamp is never persisted.
+					physical, err := ai.ProbeLocalHermesPhysicalSnapshot(ctx, source.Path)
+					if err == nil && physical != "" && store.ScopedID("hermes-physical", physical) == stamp {
+						if err := store.ConfirmHermesPhysicalMarker(ctx, id, old, stamp); err == nil {
+							return Outcome{Status: "complete"}, nil
+						}
+					}
+					// Unstable or changed files are swept through the ordinary pinned reader.
+				}
+			}
+		}
+	}
 	return collectHermesWithRetry(ctx, store, source, ai.StreamLocalHermesSnapshotWithInfo)
 }
 
@@ -61,6 +87,7 @@ func collectHermesWithHooks(ctx context.Context, store *activitystore.Store, sou
 	}
 	var base activitystore.CursorState
 	var identity string
+	var physicalStamp string
 	var size int64
 	var current activitystore.StagedReplacement
 	started := false
@@ -107,6 +134,7 @@ func collectHermesWithHooks(ctx context.Context, store *activitystore.Store, sou
 			return errHermesInvalidMetadata
 		}
 		size = info.SourceSize
+		physicalStamp = info.PhysicalStamp
 		identity = store.ScopedID("hermes-file", info.SourceIdentity)
 		if !exists {
 			// A private stage needs a base row; this publishes no evidence. A failed
@@ -291,9 +319,31 @@ func collectHermesWithHooks(ctx context.Context, store *activitystore.Store, sou
 			}
 			return Outcome{Status: "partial", ErrorCode: "io"}, err
 		}
+		// Physical state is only a cache hint, recorded after the stage CAS.
+		recordHermesPhysical(ctx, store, sourceID, source.Path, physicalStamp)
 		return Outcome{Status: "complete"}, nil
 	}
-	return promoteWithCounts(ctx, store, current)
+	out, err := promoteWithCounts(ctx, store, current)
+	if err == nil {
+		recordHermesPhysical(ctx, store, sourceID, source.Path, physicalStamp)
+	}
+	return out, err
+}
+
+// A changed WAL (including a checkpoint during the sweep) withholds the
+// marker. The next invocation falls back to the full pinned replacement.
+func recordHermesPhysical(ctx context.Context, store *activitystore.Store, sourceID, path, stamp string) {
+	if stamp == "" {
+		return
+	}
+	physical, err := ai.ProbeLocalHermesPhysicalSnapshot(ctx, path)
+	if err != nil || physical != stamp {
+		return
+	}
+	cursor, ok, err := store.Cursor(ctx, sourceID)
+	if err == nil && ok && cursor.Status == "complete" {
+		_ = store.RecordHermesPhysicalMarker(ctx, sourceID, cursor, store.ScopedID("hermes-physical", physical))
+	}
 }
 
 func hermesMillis(v sql.NullFloat64) (*int64, error) {

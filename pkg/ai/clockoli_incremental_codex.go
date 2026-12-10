@@ -141,6 +141,29 @@ func ReadLocalCodexSource(ctx context.Context, source LocalActivitySource, curso
 	return readLocalCodexSourceWithReader(ctx, source, cursor, ReadClockoliJSONLSource)
 }
 
+// ReadLocalCodexSourceVerified requires a complete prefix proof produced by
+// VerifyClockoliJSONLPrefixChunk for this cursor and authentication key.
+// A stale or forged proof fails closed; no records are returned.
+func ReadLocalCodexSourceVerified(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte) (LocalActivityRead, error) {
+	return ReadLocalCodexSourceVerifiedWithBudget(ctx, source, cursor, proof, key, defaultClockoliJSONLBudget().Bytes)
+}
+
+// ReadLocalCodexSourceVerifiedWithBudget projects at most maxNewBytes of new
+// complete JSONL lines (1..32 MiB) and at most 10,000 records. The caller
+// must commit the returned cursor and records together; a budget stop is
+// partial and retryable. Prefix proof validation is unchanged.
+func ReadLocalCodexSourceVerifiedWithBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte, maxNewBytes int64) (LocalActivityRead, error) {
+	budget := defaultClockoliJSONLBudget()
+	if maxNewBytes < 1 || maxNewBytes > budget.Bytes {
+		return LocalActivityRead{}, errors.New("invalid Codex read budget")
+	}
+	budget.Bytes = maxNewBytes
+	reader := func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+		return readClockoliJSONLSourceWithProof(ctx, path, cursor, onLine, budget, maxTranscriptLineSize, proof, key)
+	}
+	return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, reader, budget)
+}
+
 // The reader parameter permits a deterministic source replacement at the
 // metadata/read boundary without process-wide hooks.
 func readLocalCodexSourceWithReader(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error)) (LocalActivityRead, error) {
@@ -260,6 +283,7 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 		return LocalActivityRead{Partial: true}, changed
 	}
 	out.Cursor, out.Reset, out.Partial = read.Cursor, read.Reset, read.Partial
+	out.Verification = read.Verification
 	if err != nil && read.Cursor == (ClockoliJSONLCursor{}) {
 		// The reader invalidated its snapshot (or never opened a source).
 		out.Records = nil

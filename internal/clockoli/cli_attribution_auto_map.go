@@ -51,6 +51,12 @@ func automaticSelectedSourceMapPaths(ctx context.Context, hermesState string, re
 }
 
 func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int, allowed map[string]bool, shift int, done func(attributionsource.Entry) (bool, error)) (map[string]attributionsource.Entry, int, error) {
+	return automaticSelectedSourceMapCursorProgress(ctx, hermesState, remaining, selected, limit, allowed, shift, done, "")
+}
+
+// root is an owner-private matching-progress directory. The legacy entry
+// point above has no private root and cannot persist partial source reads.
+func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int, allowed map[string]bool, shift int, done func(attributionsource.Entry) (bool, error), root string) (map[string]attributionsource.Entry, int, error) {
 	deferred := 0
 	if remaining <= 0 || ctx.Err() != nil {
 		return nil, 0, errAutomaticSourceMap
@@ -92,6 +98,22 @@ func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string,
 		return sources[i].Path < sources[j].Path
 	})
 	if done != nil {
+		if root != "" && limit > 0 {
+			unfinished := sources[:0]
+			for _, source := range sources {
+				if allowed != nil && !allowed[source.Harness+"\x00"+source.Path] {
+					continue
+				}
+				finished, e := done(attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path})
+				if e != nil {
+					return nil, 0, errAutomaticSourceMap
+				}
+				if !finished {
+					unfinished = append(unfinished, source)
+				}
+			}
+			sources = unfinished
+		}
 		// Reserve the first slot for the oldest unfinished source; give the
 		// remaining slots to recent work. Finished sources are filtered after
 		// their native identity is validated below.
@@ -106,7 +128,13 @@ func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string,
 			}
 			return a.ModTime().After(b.ModTime())
 		})
-		if len(sources) > 1 {
+		if root != "" && limit > 0 {
+			var e error
+			sources, e = automaticMapAgedRotation(root, sources)
+			if e != nil {
+				return nil, 0, errAutomaticSourceMap
+			}
+		} else if len(sources) > 1 {
 			oldest := sources[len(sources)-1]
 			sources = append([]ai.LocalActivitySource{oldest}, sources[:len(sources)-1]...)
 		}
@@ -141,7 +169,7 @@ func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string,
 			if e != nil || !info.Mode().IsRegular() {
 				return nil, 0, errAutomaticSourceMap
 			}
-			if info.Size() > remaining/4 || info.Size() > 1<<20 {
+			if root == "" && (info.Size() > remaining/4 || info.Size() > 1<<20) {
 				deferred++
 				continue
 			}
@@ -164,6 +192,22 @@ func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string,
 			continue
 		}
 		unique = append(unique, info)
+		if root != "" && limit > 0 {
+			entry, partial, e := automaticMapReadIncrement(ctx, root, source, info, &remaining)
+			if e != nil {
+				return nil, 0, errAutomaticSourceMap
+			}
+			if partial {
+				deferred++
+				continue
+			}
+			alias := automaticSourceAlias(source.Harness, source.Path)
+			if _, exists := out[alias]; exists {
+				return nil, 0, errAutomaticSourceMap
+			}
+			out[alias] = entry
+			continue
+		}
 		var cursor ai.ClockoliJSONLCursor
 		native := ""
 		for {

@@ -34,6 +34,11 @@ type LocalHermesSessionRow struct {
 type LocalHermesSnapshotInfo struct {
 	SourceSize     int64
 	SourceIdentity string
+	PhysicalStamp  string
+}
+
+func ProbeLocalHermesPhysicalSnapshot(context.Context, string) (string, error) {
+	return "", errors.New("Hermes SQLite is not supported on this platform")
 }
 
 func StreamLocalHermesSnapshotWithInfo(_ context.Context, _ string, _ func(LocalHermesSnapshotInfo) error, _ func([]LocalHermesRow) error, _ func([]LocalHermesSessionRow) error) error {

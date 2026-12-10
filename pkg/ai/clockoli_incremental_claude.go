@@ -186,12 +186,61 @@ func ReadLocalClaudeSource(ctx context.Context, source LocalActivitySource, curs
 	return readLocalClaudeSourceWithReader(ctx, source, cursor, reader)
 }
 
+// ReadLocalClaudeSourceVerified resumes with an authenticated prefix proof.
+// Without a native seed, the session is recovered from the physical source.
+func ReadLocalClaudeSourceVerified(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte) (LocalActivityRead, error) {
+	return ReadLocalClaudeSourceVerifiedWithSessionSeed(ctx, source, cursor, proof, key, "")
+}
+
+// ReadLocalClaudeSourceVerifiedWithSessionSeed resumes without scanning the
+// committed prefix when sessionSeed is nonempty. The caller must obtain the
+// native session ID from its owner-private committed map checkpoint for this
+// exact cursor; never derive it from untrusted input or serialize it in the
+// SHA verification checkpoint. An empty seed retains strict prefix recovery.
+// The seed is used only after the proof authenticates this cursor and physical
+// source version; a changed source or reset cannot inherit the seed.
+func ReadLocalClaudeSourceVerifiedWithSessionSeed(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte, sessionSeed string) (LocalActivityRead, error) {
+	return ReadLocalClaudeSourceVerifiedWithSessionSeedAndBudget(ctx, source, cursor, proof, key, sessionSeed, defaultClockoliJSONLBudget().Bytes)
+}
+
+// ReadLocalClaudeSourceVerifiedWithSessionSeedAndBudget projects at most
+// maxNewBytes of new complete JSONL lines (1..32 MiB), with the existing
+// 10,000-record limit. A line producing several observations is atomic. A
+// nonempty sessionSeed requires the authenticated proof for this exact cursor;
+// an empty seed retains strict committed-prefix reconstruction. Commit the
+// returned cursor and records together, including on a partial budget stop.
+func ReadLocalClaudeSourceVerifiedWithSessionSeedAndBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte, sessionSeed string, maxNewBytes int64) (LocalActivityRead, error) {
+	return ReadLocalClaudeSourceVerifiedWithKnownSessionSeedAndBudget(ctx, source, cursor, proof, key, sessionSeed, sessionSeed != "", maxNewBytes)
+}
+
+// ReadLocalClaudeSourceVerifiedWithKnownSessionSeedAndBudget allows a proven
+// empty lineage to resume without reconstructing an arbitrarily large prefix.
+// The boolean is trusted only with the authenticated proof for this cursor.
+func ReadLocalClaudeSourceVerifiedWithKnownSessionSeedAndBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte, sessionSeed string, seedKnown bool, maxNewBytes int64) (LocalActivityRead, error) {
+	if !seedKnown && sessionSeed != "" {
+		return LocalActivityRead{Partial: true}, errors.New("Claude session seed is not known")
+	}
+	budget := defaultClockoliJSONLBudget()
+	if maxNewBytes < 1 || maxNewBytes > budget.Bytes {
+		return LocalActivityRead{}, errors.New("invalid Claude read budget")
+	}
+	budget.Bytes = maxNewBytes
+	reader := func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+		return readClockoliJSONLSourceWithProof(ctx, path, cursor, onLine, budget, maxClaudeTranscriptLineSize, proof, key)
+	}
+	return readLocalClaudeSourceWithReaderAndBudgetVerified(ctx, source, cursor, reader, budget, sessionSeed, seedKnown, proof, key)
+}
+
 // The injected reader makes source replacement between peek and read testable.
 func readLocalClaudeSourceWithReader(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error)) (LocalActivityRead, error) {
 	return readLocalClaudeSourceWithReaderAndBudget(ctx, source, cursor, reader, defaultClockoliJSONLBudget())
 }
 
 func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error), budget clockoliJSONLBudget) (LocalActivityRead, error) {
+	return readLocalClaudeSourceWithReaderAndBudgetVerified(ctx, source, cursor, reader, budget, "", false, ClockoliJSONLVerification{}, nil)
+}
+
+func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error), budget clockoliJSONLBudget, seed string, seedKnown bool, proof ClockoliJSONLVerification, key []byte) (LocalActivityRead, error) {
 	var out LocalActivityRead
 	if source.Harness != "claude" || source.Type != "jsonl" || source.Path == "" {
 		return out, errors.New("invalid Claude source")
@@ -199,10 +248,12 @@ func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalA
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	// Reconstruct the last explicit session from the committed prefix. This
-	// extra sequential pass is O(cursor.Offset), like the JSONL reader's
-	// mandatory prefix hash; memory remains bounded by one transcript line.
-	// Never persist the raw session ID in the cursor.
+	if seedKnown && (cursor.Offset <= 0 || proof == (ClockoliJSONLVerification{})) {
+		return LocalActivityRead{Partial: true}, errors.New("Claude session seed requires a completed prefix proof")
+	}
+	// Without a trusted native seed, reconstruct the last explicit session
+	// from the committed prefix. This O(cursor.Offset) strict fallback retains
+	// its validation behavior; never persist a raw session ID in the cursor.
 	fh, err := os.Open(source.Path)
 	if err != nil {
 		return out, errors.New("open Claude source failed")
@@ -212,9 +263,17 @@ func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalA
 	if err != nil {
 		return out, errors.New("stat Claude source failed")
 	}
-	var sessionID string
+	var sessionID = seed
 	var prefixInvalid bool
-	if cursor.Offset > 0 && cursor.Offset <= prefixInfo.Size() {
+	if proof != (ClockoliJSONLVerification{}) {
+		if _, _, err := checkClockoliJSONLProof(fh, source.Path, prefixInfo, cursor, proof, key); err != nil {
+			return LocalActivityRead{Partial: true}, err
+		}
+	}
+	if !seedKnown && cursor.Offset > 0 && cursor.Offset <= prefixInfo.Size() {
+		if _, err := fh.Seek(0, io.SeekStart); err != nil {
+			return LocalActivityRead{Partial: true}, errors.New("seek Claude prefix failed")
+		}
 		fingerprint := sha256.New()
 		bounded := io.LimitReader(fh, cursor.Offset)
 		lines := bufio.NewReaderSize(bounded, 64*1024)
@@ -267,7 +326,15 @@ func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalA
 			return LocalActivityRead{Partial: true}, ErrClockoliJSONLCallback
 		}
 	}
-	projectLine := func(start int64, reset bool, line []byte) error {
+	acceptedSeed := sessionID
+	projectLine := func(start int64, reset bool, line []byte) (lineErr error) {
+		defer func() {
+			if lineErr == nil {
+				acceptedSeed = sessionID
+			} else {
+				sessionID = acceptedSeed // rejected lines never advance lineage
+			}
+		}()
 		if reset && start == 0 {
 			sessionID = "" // stale prefix evidence cannot cross a reset
 		}
@@ -381,8 +448,12 @@ func readLocalClaudeSourceWithReaderAndBudget(ctx context.Context, source LocalA
 		return LocalActivityRead{Partial: true}, errors.New("Claude source changed during read")
 	}
 	out.Cursor, out.Reset, out.Partial = read.Cursor, read.Reset, read.Partial
+	out.Verification = read.Verification
 	if err != nil && read.Cursor == (ClockoliJSONLCursor{}) {
 		out.Records = nil // source changed during read: discard unstable evidence
+	}
+	if read.Cursor.Offset > 0 {
+		out.SessionSeed, out.SessionSeedKnown = acceptedSeed, true
 	}
 	return out, err
 }

@@ -50,8 +50,14 @@ type LocalActivityRecord struct {
 // on Partial, only the prefix ending at Cursor.Offset is accepted. If source
 // stability fails, Cursor and Records are discarded rather than persisted.
 type LocalActivityRead struct {
-	Records []LocalActivityRecord `json:"records"`
-	Cursor  ClockoliJSONLCursor   `json:"-"`
-	Reset   bool                  `json:"reset"`
-	Partial bool                  `json:"partial"`
+	Records      []LocalActivityRecord     `json:"records"`
+	Cursor       ClockoliJSONLCursor       `json:"-"`
+	Verification ClockoliJSONLVerification `json:"-"`
+	// SessionSeed is the last accepted Claude lineage, even when no record
+	// was emitted. SessionSeedKnown distinguishes a proven empty lineage from
+	// a legacy/unknown cursor requiring strict prefix reconstruction.
+	SessionSeed      string `json:"-"`
+	SessionSeedKnown bool   `json:"-"`
+	Reset            bool   `json:"reset"`
+	Partial          bool   `json:"partial"`
 }

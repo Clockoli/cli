@@ -47,6 +47,8 @@ type ClockoliJSONLReadResult struct {
 	Cursor  ClockoliJSONLCursor
 	Reset   bool
 	Partial bool
+	// Verification is present only for authenticated, stable optimized reads.
+	Verification ClockoliJSONLVerification
 }
 
 // ReadClockoliJSONLSource reads complete newline-terminated records from a
@@ -70,6 +72,12 @@ func readClockoliJSONLSourceWithBudget(ctx context.Context, path string, previou
 // The larger line limit is selected only by the Claude adapter; the public
 // reader and other agents retain their existing 10 MiB boundary.
 func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget, lineLimit int) (result ClockoliJSONLReadResult, returnErr error) {
+	return readClockoliJSONLSourceWithProof(ctx, path, previous, onLine, budget, lineLimit, ClockoliJSONLVerification{}, nil)
+}
+
+// readClockoliJSONLSourceWithProof is used only after a completed, authenticated
+// prefix proof. The public path above retains its strict double rehash.
+func readClockoliJSONLSourceWithProof(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget, lineLimit int, proof ClockoliJSONLVerification, key []byte) (result ClockoliJSONLReadResult, returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -92,6 +100,16 @@ func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path str
 	if !info.Mode().IsRegular() {
 		return result, errors.New("JSONL source is not a regular file")
 	}
+	var verifiedVersion string
+	var provenHash hash.Hash
+	if proof != (ClockoliJSONLVerification{}) {
+		provenHash, verifiedVersion, err = checkClockoliJSONLProof(fh, path, info, previous, proof, key)
+		if err != nil {
+			return ClockoliJSONLReadResult{Partial: true}, err
+		}
+	} else if key != nil {
+		return ClockoliJSONLReadResult{Partial: true}, errors.New("missing JSONL prefix proof")
+	}
 	// Validate all exits, including callback failures and cancellation. A
 	// replacement can leave the open handle valid but detach it from the path.
 	var observedOffset int64
@@ -113,11 +131,16 @@ func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path str
 				atPath.Size() != info.Size() || !atPath.ModTime().Equal(info.ModTime())
 		}
 		if !changed && observedHash != nil && observedOffset > 0 {
-			current := sha256.New()
-			if _, seekErr := fh.Seek(0, io.SeekStart); seekErr != nil ||
-				clockoliJSONLHashPrefix(ctx, fh, current, observedOffset) != nil ||
-				hex.EncodeToString(current.Sum(nil)) != hex.EncodeToString(observedHash.Sum(nil)) {
-				changed = true
+			if verifiedVersion != "" {
+				version, versionErr := clockoliVerificationVersion(fh, path, info)
+				changed = versionErr != nil || version != verifiedVersion
+			} else {
+				current := sha256.New()
+				if _, seekErr := fh.Seek(0, io.SeekStart); seekErr != nil ||
+					clockoliJSONLHashPrefix(ctx, fh, current, observedOffset) != nil ||
+					hex.EncodeToString(current.Sum(nil)) != hex.EncodeToString(observedHash.Sum(nil)) {
+					changed = true
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -126,6 +149,16 @@ func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path str
 		} else if changed {
 			result = ClockoliJSONLReadResult{Partial: true}
 			returnErr = errors.New("JSONL source changed during read")
+		} else if verifiedVersion != "" && observedHash != nil &&
+			hex.EncodeToString(observedHash.Sum(nil)) == result.Cursor.PrefixSHA256 {
+			aligned, ok := observedHash.(*clockoliAlignedHash)
+			if ok && clockoliSafeHashState(aligned.state, result.Cursor.Offset) {
+				result.Verification = ClockoliJSONLVerification{
+					Offset: result.Cursor.Offset, HashState: hex.EncodeToString(aligned.state),
+					Version: verifiedVersion, CursorSHA256: result.Cursor.PrefixSHA256,
+				}
+				result.Verification.MAC = clockoliVerificationMAC(result.Verification, key)
+			}
 		}
 	}()
 	identity, err := clockoliJSONLFileID(fh, info)
@@ -140,14 +173,27 @@ func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path str
 	}
 	result.Cursor.SourceSize = info.Size()
 	result.Cursor.SourceID = identity
-	fingerprint := sha256.New()
+	fingerprint := hash.Hash(sha256.New())
+	if provenHash != nil {
+		state, decodeErr := hex.DecodeString(proof.HashState)
+		if decodeErr != nil {
+			return result, errors.New("invalid JSONL proof")
+		}
+		fingerprint = newClockoliAlignedHash(provenHash, state, previous.Offset)
+	}
 	// Re-hash the entire committed prefix, even for unchanged files. This
 	// detects same-size historical edits rather than trusting timestamps.
 	reset := previous.SourceSize > info.Size() || previous.Offset > info.Size() ||
 		(previous.SourceID != "" && identity != "" && previous.SourceID != identity)
 	if !reset && previous.Offset > 0 {
-		if err := clockoliJSONLHashPrefix(ctx, fh, fingerprint, previous.Offset); err != nil {
-			return result, err
+		if provenHash != nil {
+			if _, err := fh.Seek(previous.Offset, io.SeekStart); err != nil {
+				return result, errors.New("seek JSONL source failed")
+			}
+		} else {
+			if err := clockoliJSONLHashPrefix(ctx, fh, fingerprint, previous.Offset); err != nil {
+				return result, err
+			}
 		}
 		reset = hex.EncodeToString(fingerprint.Sum(nil)) != previous.PrefixSHA256
 	}

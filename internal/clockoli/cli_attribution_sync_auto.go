@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/attributionsource"
@@ -264,7 +265,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		parts := strings.SplitN(key, "\x00", 2)
 		if len(parts) == 2 {
 			info, e := os.Stat(parts[1])
-			if e == nil && (parts[0] == "codex" || parts[0] == "claude") && info.Size() > 1<<20 || e == nil && parts[0] == "opencode" && info.Size() > 8<<20 {
+			if e == nil && parts[0] == "opencode" && info.Size() > 8<<20 {
 				oversized = true
 			}
 		}
@@ -274,19 +275,45 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			oversized = true
 		}
 	}
-	inventory, extra, err := automaticSelectedSourceMapProgress(ctx, state, 32<<20, selected, 32, allowed, shift, completed)
+	mapRoot := ""
+	mapBudget := int64(32 << 20)
+	if progress != nil {
+		mapRoot = progress.root
+		mapBudget = automaticSourceMapWorkLimit
+	}
+	inventory, extra, err := automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, 32, allowed, shift, completed, mapRoot)
 	deferred += extra
+	if err == nil && progress != nil {
+		// Complete only sources the native reader proved to have zero eligible
+		// records. A metadata-only source must not occupy the backlog forever.
+		empty, e := automaticEmptySourceMapEntries(context.Background(), progress, allowed)
+		if e != nil {
+			return partial("source_map_incomplete")
+		}
+		if len(empty) != 0 {
+			again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+			if e != nil || !reflect.DeepEqual(again, allowed) || progress.commit(empty) != nil {
+				return partial("source_selection_changed")
+			}
+			if len(empty) <= extra {
+				deferred -= len(empty)
+			}
+		}
+	}
 	if err == nil && len(inventory) == 0 && deferred == 0 && progress != nil && len(allowed) != 0 {
 		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
 		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
-		if e != nil || !reflect.DeepEqual(fresh.fingerprints, progress.fingerprints) {
-			fresh.close()
+		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
+		unchanged := reflect.DeepEqual(fresh.fingerprints, progress.fingerprints)
 		fresh.close()
+		if !unchanged {
+			return partial("source_selection_changed")
+		}
 		sealed, e := clockolitime.LoadTransport(filepath.Dir(t.Directory), filepath.Base(t.Directory))
 		if e != nil || !reflect.DeepEqual(sealed, t) {
 			return partial("time_snapshot_changed")
@@ -364,7 +391,23 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	if state != "" && ai.CheckHermesSourceSealed(state) != nil {
 		return partial("sealed_hermes_unavailable")
 	}
-	if again, _, e := automaticSelectedSourceMapProgress(context.Background(), state, 32<<20, selected, 32, allowed, shift, completed); e != nil || !reflect.DeepEqual(again, inventory) {
+	if progress != nil {
+		if !automaticFrozenSourceMap(context.Background(), progress, inventory) {
+			return partial("source_map_changed")
+		}
+		// OpenCode's SQLite main/WAL may change without moving its collector
+		// cursor. Recheck every selected source's physical and keyed inputs
+		// before starting a provider run, not only after it returns.
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		if e != nil || fresh == nil {
+			return partial("source_selection_changed")
+		}
+		unchanged := reflect.DeepEqual(fresh.sourceInputs, progress.sourceInputs) && reflect.DeepEqual(fresh.fingerprints, progress.fingerprints)
+		fresh.close()
+		if !unchanged {
+			return partial("source_selection_changed")
+		}
+	} else if again, _, e := automaticSelectedSourceMapProgress(context.Background(), state, 32<<20, selected, 32, allowed, shift, completed); e != nil || !reflect.DeepEqual(again, inventory) {
 		return partial("source_map_changed")
 	}
 	var result bytes.Buffer
@@ -383,12 +426,15 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
-		verified, _, e := automaticSelectedSourceMapProgress(context.Background(), state, 32<<20, selected, 32, allowed, shift, completed)
-		if e != nil || !reflect.DeepEqual(verified, inventory) {
+		if !automaticFrozenSourceMap(context.Background(), progress, inventory) {
 			return partial("source_map_changed")
 		}
 		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
-		if e != nil || !reflect.DeepEqual(fresh.sourceInputs, progress.sourceInputs) {
+		if e != nil || fresh == nil {
+			return partial("source_selection_changed")
+		}
+		unchanged := reflect.DeepEqual(fresh.sourceInputs, progress.sourceInputs)
+		if !unchanged {
 			fresh.close()
 			return partial("source_selection_changed")
 		}
@@ -505,10 +551,16 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 					deferred++
 					continue
 				}
-				digest, e := runPreparationHash(source.Path)
-				if e != nil || digest != cursor.Fingerprint {
-					deferred++
-					continue
+				verified, e := activitycollect.VerifiedJSONLSource(ctx, store, source, cursor)
+				if e != nil {
+					return nil, 0, e
+				}
+				if !verified {
+					digest, hashErr := runPreparationHash(source.Path)
+					if hashErr != nil || digest != cursor.Fingerprint {
+						deferred++
+						continue
+					}
 				}
 			}
 			allowed[source.Harness+"\x00"+source.Path] = true

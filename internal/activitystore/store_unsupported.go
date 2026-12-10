@@ -27,6 +27,14 @@ type CursorState struct {
 	SourceSize     int64
 	SourceIdentity string
 }
+
+func (*Store) VerifiedSourceVersion(context.Context, string, CursorState, string) (bool, error) {
+	return false, errUnsupported
+}
+func (*Store) RecordVerifiedSourceVersion(context.Context, string, CursorState, string) error {
+	return errUnsupported
+}
+
 type Source struct {
 	ID      string
 	Harness string
