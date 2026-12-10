@@ -171,3 +171,52 @@ func TestStreamLocalHermesSnapshotTypedMainFileChange(t *testing.T) {
 		t.Fatalf("fresh stable sweep failed: pages=%d err=%v", seen, err)
 	}
 }
+
+func TestStreamLocalHermesSnapshotPinnedWALCheckpoint(t *testing.T) {
+	db, path := hermesPageTestDB(t,
+		"CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, timestamp REAL)",
+		"CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+	for id := 1; id <= 257; id++ {
+		if _, err := db.Exec("INSERT INTO messages VALUES (?,'a','user',1795626000)", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE messages SET role='assistant' WHERE id=257"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, checkpoints := 0, 0
+	err = StreamLocalHermesSnapshot(context.Background(), path, func(page []LocalHermesRow) error {
+		seen += len(page)
+		if seen == 256 {
+			// A SQLite checkpoint may update main-file metadata while the
+			// read transaction still has a consistent pinned WAL snapshot.
+			time.Sleep(10 * time.Millisecond)
+			var busy, frames, copied int
+			if err := db.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied); err != nil {
+				return err
+			}
+			if copied < 1 {
+				return fmt.Errorf("checkpoint copied no frames")
+			}
+			checkpoints++
+			current, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(before, current) || before.Size() != current.Size() || before.ModTime().Equal(current.ModTime()) {
+				return fmt.Errorf("fixture did not change only main-file mtime")
+			}
+		}
+		return nil
+	}, nil)
+	if !errors.Is(err, ErrLocalHermesSnapshotChanged) || seen != 256 || checkpoints != 1 {
+		t.Fatalf("checkpoint must leave an explicitly incomplete sweep: rows=%d checkpoints=%d err=%v", seen, checkpoints, err)
+	}
+}

@@ -68,3 +68,42 @@ func TestReconciliationSourceCompletionExpiresAfterTaskContextEdit(t *testing.T)
 		t.Fatalf("after both source completions: %v", err)
 	}
 }
+
+func TestSourceMatchingFingerprintIncludesTaskAndLexicalIndex(t *testing.T) {
+	s, _, source := fixture(t)
+	ctx := context.Background()
+	if err := s.Apply(ctx, batch(source)); err != nil {
+		t.Fatal(err)
+	}
+	cursor, ok, err := s.Cursor(ctx, source)
+	if err != nil || !ok {
+		t.Fatal("missing source cursor", err)
+	}
+	first, err := s.SourceMatchingFingerprint(ctx, source, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := s.ScopedID("matching-task", "one")
+	if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: taskID, Text: "first title"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.SourceMatchingFingerprint(ctx, source, cursor)
+	if err != nil || second == first {
+		t.Fatal("task edit failed to invalidate matching fingerprint", err)
+	}
+	activityID := s.ScopedID("matching-activity", "one")
+	if err := s.ReplaceIndexedActivities(ctx, source, cursor, []IndexedActivity{{ID: activityID, Text: "direct work"}}); err != nil {
+		t.Fatal(err)
+	}
+	third, err := s.SourceMatchingFingerprint(ctx, source, cursor)
+	if err != nil || third == second {
+		t.Fatal("index edit failed to invalidate matching fingerprint", err)
+	}
+	if err := s.ReplaceIndexedActivities(ctx, source, cursor, []IndexedActivity{{ID: activityID, Text: "other work"}}); err != nil {
+		t.Fatal(err)
+	}
+	fourth, err := s.SourceMatchingFingerprint(ctx, source, cursor)
+	if err != nil || fourth == third {
+		t.Fatal("text-only edit failed to invalidate matching fingerprint", err)
+	}
+}

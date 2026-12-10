@@ -2,6 +2,7 @@ package attributionparity
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/Clockoli/cli/internal/attributionprovider"
 )
 
 func compareJSON(path string, a, b any, differences *[]string) {
@@ -132,7 +135,7 @@ func TestSyntheticRetrievalAndPreflight(t *testing.T) {
 		t.Fatal(e)
 	}
 	if len(payload.Cases) != 0 || len(payload.Catalog) != 1 {
-		t.Fatalf("expected deterministic bypass and one catalog entry, got %d cases %d tasks", len(payload.Cases), len(payload.Catalog))
+		t.Fatalf("expected deterministic bypass and one locally validated task, got %d cases %d tasks", len(payload.Cases), len(payload.Catalog))
 	}
 	wire, e := SerializeBatch([]byte("HEADER\n"), map[string]any{"text": "<safe>"})
 	if e != nil {
@@ -153,6 +156,78 @@ func TestPythonHelpers(t *testing.T) {
 	chunks, partial := salient([]string{"first", "middle relevant", "last"}, map[string]bool{"relevant": true}, 100)
 	if !reflect.DeepEqual(chunks, []string{"first", "middle relevant", "last"}) || partial {
 		t.Fatalf("salient %v %v", chunks, partial)
+	}
+}
+
+func TestBatchMetadataOnlyOfferedAndIncidentTasks(t *testing.T) {
+	catalog := []any{
+		map[string]any{"id": "T1", "description_excerpt": "offered"},
+		map[string]any{"id": "T2", "description_excerpt": "neighbor"},
+		map[string]any{"id": "T3", "description_excerpt": "unrelated"},
+		map[string]any{"id": "T4", "description_excerpt": "second hop"},
+	}
+	edges := []any{
+		map[string]any{"from_id": "T2", "to_id": "T1", "kind": "blocks"},
+		map[string]any{"from_id": "T2", "to_id": "T4", "kind": "related"},
+		map[string]any{"from_id": "T3", "to_id": "T4", "kind": "related"},
+	}
+	cases := []any{map[string]any{"task_options": []string{"T1"}}}
+	gotCatalog, gotEdges := batchMetadata(catalog, edges, cases)
+	if len(gotCatalog) != 2 || !reflect.DeepEqual(gotCatalog[0], catalog[0]) || !reflect.DeepEqual(gotCatalog[1], catalog[1]) || len(gotEdges) != 1 || !reflect.DeepEqual(gotEdges[0], edges[0]) {
+		t.Fatalf("unrelated metadata or incident relationship lost: catalog=%d edges=%d", len(gotCatalog), len(gotEdges))
+	}
+	if len(cases[0].(map[string]any)["task_options"].([]string)) != 1 || len(catalog) != 4 || len(edges) != 3 {
+		t.Fatal("source data mutated")
+	}
+}
+
+func TestBatchMetadataRetainsDeterministicOfferWithoutModelCase(t *testing.T) {
+	catalog := []any{map[string]any{"id": "T1"}, map[string]any{"id": "T2"}}
+	offers := map[string]map[string]any{"A1": {"T1": map[string]any{"status": "deterministic"}}}
+	got, _ := batchMetadata(catalog, []any{}, []any{}, offers)
+	if len(got) != 1 || !reflect.DeepEqual(got[0], catalog[0]) {
+		t.Fatalf("deterministic offer lost from validation catalog: %d", len(got))
+	}
+}
+
+func TestCapturedWireOfflineMetadataProjection(t *testing.T) {
+	path := os.Getenv("CLOCKOLI_CAPTURED_BATCH_WIRE")
+	if path == "" {
+		t.Skip("restricted captured wire not configured")
+	}
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(old) != 218381 || fmt.Sprintf("%x", sha256.Sum256(old)) != "0753aa4fb24bcde338fd701a41f4ce7071fa57cb05a8fea394963d395b051624" {
+		t.Fatal("captured wire does not match pinned bytes")
+	}
+	cases, err := attributionprovider.ValidateBatchWire(old)
+	if err != nil || len(cases) != 1 {
+		t.Fatalf("captured wire structural validation: %v cases=%d", err, len(cases))
+	}
+	prefix := []byte(attributionprovider.BatchPreamble)
+	var payload map[string]any
+	if !bytes.HasPrefix(old, prefix) || json.Unmarshal(old[len(prefix):], &payload) != nil {
+		t.Fatal("captured JSON malformed")
+	}
+	baseline, err := SerializeBatch(prefix, payload)
+	if err != nil || !bytes.Equal(baseline, old) {
+		t.Fatal("Python/Go original serializer byte parity failed")
+	}
+	catalog := payload["task_catalog"].([]any)
+	if len(catalog) != 786 || len(payload["task_relationships"].([]any)) != 0 {
+		t.Fatal("captured catalog or graph count changed")
+	}
+	options := []any{map[string]any{"task_options": cases[0].TaskOptions}}
+	payload["task_catalog"], payload["task_relationships"] = batchMetadata(catalog, payload["task_relationships"].([]any), options)
+	projected, err := SerializeBatch(prefix, payload)
+	if err != nil || len(projected) != 2253 || fmt.Sprintf("%x", sha256.Sum256(projected)) != "2857e4cf5a440676de3e025e6492a5b38a2c05c39391010d62f162955b59bddc" {
+		t.Fatal("projected wire differs from independent Python offline serialization")
+	}
+	got, err := attributionprovider.ValidateBatchWire(projected)
+	if err != nil || !reflect.DeepEqual(got, cases) {
+		t.Fatal("projected offered options failed provider validation")
 	}
 }
 
@@ -199,6 +274,21 @@ func TestFrozenOfflineParity(t *testing.T) {
 			delete(a.(map[string]any), "retrieval_sha256")
 			delete(b.(map[string]any), "retrieval_sha256")
 		}
+		if name == "provider-input-draft-v4.json" {
+			// The frozen Python draft is the full-catalog baseline. Project only
+			// provider-visible metadata; cases, options and instructions stay exact.
+			golden := b.(map[string]any)
+			selected := a.(map[string]any)
+			options := []any{}
+			for _, raw := range selected["cases"].([]any) {
+				ids := []string{}
+				for _, id := range raw.(map[string]any)["task_options"].([]any) {
+					ids = append(ids, id.(string))
+				}
+				options = append(options, map[string]any{"task_options": ids})
+			}
+			golden["task_catalog"], golden["task_relationships"] = batchMetadata(golden["task_catalog"].([]any), golden["task_relationships"].([]any), options)
+		}
 		if !reflect.DeepEqual(a, b) {
 			differences := []string{}
 			compareJSON("", a, b, &differences)
@@ -208,8 +298,12 @@ func TestFrozenOfflineParity(t *testing.T) {
 			t.Errorf("semantic mismatch %s: got %d bytes expected %d; first paths %v", name, len(got), len(want), differences)
 		}
 		if name == "provider-input-draft-v4.json" {
-			if !bytes.Equal(got, want) {
-				t.Errorf("provider draft byte mismatch: got %d, want %d", len(got), len(want))
+			projected, err := marshalPythonJSON(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, projected) {
+				t.Errorf("provider draft byte mismatch: got %d, projected %d", len(got), len(projected))
 			}
 			if wirePath := os.Getenv("CLOCKOLI_PARITY_WIRE"); wirePath != "" {
 				wire, err := os.ReadFile(wirePath)
@@ -220,16 +314,12 @@ func TestFrozenOfflineParity(t *testing.T) {
 				if at < 0 {
 					t.Fatal("frozen draft not found in frozen wire")
 				}
-				var payload any
-				if err = json.Unmarshal(got, &payload); err != nil {
-					t.Fatal(err)
-				}
-				built, err := SerializeBatch(wire[:at], payload)
+				built, err := SerializeBatch(wire[:at], b)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !bytes.Equal(built, wire) {
-					t.Errorf("batch wire mismatch: got %d, want %d", len(built), len(wire))
+				if !bytes.Equal(built, append(append([]byte(nil), wire[:at]...), append(projected, '\n')...)) {
+					t.Errorf("projected batch wire mismatch: got %d", len(built))
 				}
 			}
 		}

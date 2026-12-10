@@ -19,6 +19,9 @@ func TestPortPrepareRejectsUnsealedHermesStateBeforeOutput(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "map.json"), []byte(`{"H1":{"agent":"hermes","native_session_id":"synthetic"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	out := filepath.Join(dir, "prepared")
 	args := []string{"attribution", "port-prepare", "--source-map", filepath.Join(dir, "map.json"), "--identity-key", filepath.Join(dir, "key"), "--alias-key", filepath.Join(dir, "alias"), "--hermes-state", state, "--manifest", filepath.Join(dir, "manifest"), "--graph", filepath.Join(dir, "graph"), "--output", out}
 	var stdout, stderr bytes.Buffer

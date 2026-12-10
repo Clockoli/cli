@@ -36,23 +36,54 @@ func automaticAttributionSourceMap(ctx context.Context, hermesState string) (map
 // Charge a conservative multiple of source size before each read: resumed
 // reads re-scan prefixes. The budget argument is a deterministic test seam.
 func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState string, remaining int64) (map[string]attributionsource.Entry, error) {
+	out, _, err := automaticSelectedSourceMap(ctx, hermesState, remaining, nil, 0)
+	return out, err
+}
+
+// A selected sync admits a deterministic prefix of complete harnesses. Budget
+// deferrals are not deletions; the strict map above still rejects exhaustion.
+func automaticSelectedSourceMap(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int) (map[string]attributionsource.Entry, int, error) {
+	return automaticSelectedSourceMapPaths(ctx, hermesState, remaining, selected, limit, nil, 0)
+}
+
+func automaticSelectedSourceMapPaths(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int, allowed map[string]bool, shift int) (map[string]attributionsource.Entry, int, error) {
+	return automaticSelectedSourceMapProgress(ctx, hermesState, remaining, selected, limit, allowed, shift, nil)
+}
+
+func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int, allowed map[string]bool, shift int, done func(attributionsource.Entry) (bool, error)) (map[string]attributionsource.Entry, int, error) {
+	deferred := 0
 	if remaining <= 0 || ctx.Err() != nil {
-		return nil, errAutomaticSourceMap
+		return nil, 0, errAutomaticSourceMap
 	}
-	codex, err := ai.LocalCodexSources(ctx)
-	if err != nil {
-		return nil, errAutomaticSourceMap
+	var codex, claude []ai.LocalActivitySource
+	var err error
+	if selected == nil || selected["codex"] {
+		codex, err = ai.LocalCodexSources(ctx)
+		if err != nil {
+			return nil, 0, errAutomaticSourceMap
+		}
 	}
-	claude, err := ai.LocalClaudeSources(ctx)
-	if err != nil {
-		return nil, errAutomaticSourceMap
+	if selected == nil || selected["claude"] {
+		claude, err = ai.LocalClaudeSources(ctx)
+		if err != nil {
+			return nil, 0, errAutomaticSourceMap
+		}
 	}
 	if ctx.Err() != nil {
-		return nil, errAutomaticSourceMap
+		return nil, 0, errAutomaticSourceMap
 	}
 	sources := append(codex, claude...)
+	if selected != nil {
+		filtered := sources[:0]
+		for _, source := range sources {
+			if selected[source.Harness] {
+				filtered = append(filtered, source)
+			}
+		}
+		sources = filtered
+	}
 	if len(sources) > automaticSourceMapLimit {
-		return nil, errAutomaticSourceMap
+		return nil, 0, errAutomaticSourceMap
 	}
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].Harness != sources[j].Harness {
@@ -60,15 +91,67 @@ func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState st
 		}
 		return sources[i].Path < sources[j].Path
 	})
+	if done != nil {
+		// Reserve the first slot for the oldest unfinished source; give the
+		// remaining slots to recent work. Finished sources are filtered after
+		// their native identity is validated below.
+		sort.SliceStable(sources, func(i, j int) bool {
+			a, ea := os.Stat(sources[i].Path)
+			b, eb := os.Stat(sources[j].Path)
+			if ea != nil || eb != nil {
+				return sources[i].Path < sources[j].Path
+			}
+			if a.ModTime().Equal(b.ModTime()) {
+				return sources[i].Path < sources[j].Path
+			}
+			return a.ModTime().After(b.ModTime())
+		})
+		if len(sources) > 1 {
+			oldest := sources[len(sources)-1]
+			sources = append([]ai.LocalActivitySource{oldest}, sources[:len(sources)-1]...)
+		}
+	} else if limit > 0 && len(sources) > 0 {
+		start := shift % len(sources)
+		if start < 0 {
+			return nil, 0, errAutomaticSourceMap
+		}
+		sources = append(sources[start:], sources[:start]...)
+	}
 	out := make(map[string]attributionsource.Entry, len(sources))
 	unique := make([]os.FileInfo, 0, len(sources))
 	for _, source := range sources {
+		if allowed != nil && !allowed[source.Harness+"\x00"+source.Path] {
+			continue
+		}
+		if done != nil {
+			finished, e := done(attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path})
+			if e != nil {
+				return nil, 0, errAutomaticSourceMap
+			}
+			if finished {
+				continue
+			}
+		}
+		if limit > 0 && len(out) >= limit {
+			deferred++
+			continue
+		}
+		if limit > 0 {
+			info, e := os.Stat(source.Path)
+			if e != nil || !info.Mode().IsRegular() {
+				return nil, 0, errAutomaticSourceMap
+			}
+			if info.Size() > remaining/4 || info.Size() > 1<<20 {
+				deferred++
+				continue
+			}
+		}
 		if ctx.Err() != nil || (source.Harness != "codex" && source.Harness != "claude") || source.Type != "jsonl" || !filepath.IsAbs(source.Path) {
-			return nil, errAutomaticSourceMap
+			return nil, 0, errAutomaticSourceMap
 		}
 		info, err := os.Stat(source.Path)
 		if err != nil || !info.Mode().IsRegular() {
-			return nil, errAutomaticSourceMap
+			return nil, 0, errAutomaticSourceMap
 		}
 		duplicate := false
 		for _, other := range unique {
@@ -87,7 +170,7 @@ func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState st
 			// A read can reconstruct and hash its prefix, read the body,
 			// and recheck metadata. Charge all four passes before opening.
 			if ctx.Err() != nil || info.Size() < 0 || info.Size() > remaining/4 {
-				return nil, errAutomaticSourceMap
+				return nil, 0, errAutomaticSourceMap
 			}
 			remaining -= 4 * info.Size()
 			var read ai.LocalActivityRead
@@ -97,14 +180,14 @@ func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState st
 				read, err = ai.ReadLocalClaudeSource(ctx, source, cursor)
 			}
 			if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
-				return nil, errAutomaticSourceMap
+				return nil, 0, errAutomaticSourceMap
 			}
 			if read.Reset || (!read.Partial && err != nil) {
-				return nil, errAutomaticSourceMap
+				return nil, 0, errAutomaticSourceMap
 			}
 			for _, r := range read.Records {
 				if r.SessionID == "" || (native != "" && r.SessionID != native) {
-					return nil, errAutomaticSourceMap
+					return nil, 0, errAutomaticSourceMap
 				}
 				native = r.SessionID
 			}
@@ -112,69 +195,127 @@ func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState st
 				break
 			}
 			if read.Cursor.Offset <= cursor.Offset {
-				return nil, errAutomaticSourceMap
+				return nil, 0, errAutomaticSourceMap
 			}
 			cursor = read.Cursor
 		}
 		// A metadata-only file has no collector-backed native identity. Do not
 		// guess it from the filename or fabricate a session identifier.
 		if native == "" {
-			return nil, errAutomaticSourceMap
+			if limit > 0 {
+				deferred++
+				continue
+			}
+			return nil, 0, errAutomaticSourceMap
 		}
 		alias := automaticSourceAlias(source.Harness, source.Path)
 		if _, exists := out[alias]; exists {
-			return nil, errAutomaticSourceMap
+			return nil, 0, errAutomaticSourceMap
 		}
 		out[alias] = attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path, NativeSessionID: native}
 	}
-	legacy, err := ai.LocalOpenCodeFileSources(ctx)
-	if err != nil || len(legacy) != 0 {
-		return nil, errAutomaticSourceMap
-	}
-	openCode, err := ai.LocalOpenCodeSQLiteSources(ctx)
-	if err != nil || len(openCode) > automaticSourceMapLimit {
-		return nil, errAutomaticSourceMap
-	}
-	for _, source := range openCode {
-		if source.Harness != "opencode" || source.Type != "sqlite" || !filepath.IsAbs(source.Path) || ctx.Err() != nil {
-			return nil, errAutomaticSourceMap
+	if selected == nil || selected["opencode"] {
+		legacy, err := ai.LocalOpenCodeFileSources(ctx)
+		if err != nil || len(legacy) != 0 {
+			return nil, 0, errAutomaticSourceMap
 		}
-		info, statErr := os.Stat(source.Path)
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > remaining/4 {
-			return nil, errAutomaticSourceMap
+		openCode, err := ai.LocalOpenCodeSQLiteSources(ctx)
+		if err != nil || len(openCode) > automaticSourceMapLimit {
+			return nil, 0, errAutomaticSourceMap
 		}
-		remaining -= 4 * info.Size()
-		snapshot, readErr := attributionopencode.Read(ctx, source.Path)
-		if readErr != nil {
-			return nil, errAutomaticSourceMap
-		}
-		ids := make([]string, 0, len(snapshot.Sessions))
-		for id := range snapshot.Sessions {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			if len(out) >= automaticSourceMapLimit || id == "" || len(id) > 256 {
-				return nil, errAutomaticSourceMap
+		sort.Slice(openCode, func(i, j int) bool { return openCode[i].Path < openCode[j].Path })
+		for _, source := range openCode {
+			if allowed != nil && !allowed[source.Harness+"\x00"+source.Path] {
+				continue
 			}
-			alias := automaticSourceAlias("opencode", source.Path+"\x00"+id)
-			if _, exists := out[alias]; exists {
-				return nil, errAutomaticSourceMap
+			if limit > 0 && len(out) >= limit {
+				deferred++
+				continue
 			}
-			out[alias] = attributionsource.Entry{Agent: "opencode", SourcePath: source.Path, NativeSessionID: id}
+			if limit > 0 {
+				info, e := os.Stat(source.Path)
+				if e != nil || !info.Mode().IsRegular() {
+					return nil, 0, errAutomaticSourceMap
+				}
+				if info.Size() > remaining/4 {
+					deferred++
+					continue
+				}
+			}
+			if source.Harness != "opencode" || source.Type != "sqlite" || !filepath.IsAbs(source.Path) || ctx.Err() != nil {
+				return nil, 0, errAutomaticSourceMap
+			}
+			info, statErr := os.Stat(source.Path)
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > remaining/4 {
+				return nil, 0, errAutomaticSourceMap
+			}
+			remaining -= 4 * info.Size()
+			snapshot, readErr := attributionopencode.Read(ctx, source.Path)
+			if readErr != nil {
+				return nil, 0, errAutomaticSourceMap
+			}
+			ids := make([]string, 0, len(snapshot.Sessions))
+			for id := range snapshot.Sessions {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				entry := attributionsource.Entry{Agent: "opencode", SourcePath: source.Path, NativeSessionID: id}
+				if done != nil {
+					finished, e := done(entry)
+					if e != nil {
+						return nil, 0, errAutomaticSourceMap
+					}
+					if finished {
+						continue
+					}
+				}
+				if limit > 0 && len(out) >= limit {
+					deferred++
+					continue
+				}
+				if len(out) >= automaticSourceMapLimit || id == "" || len(id) > 256 {
+					return nil, 0, errAutomaticSourceMap
+				}
+				alias := automaticSourceAlias("opencode", source.Path+"\x00"+id)
+				if _, exists := out[alias]; exists {
+					return nil, 0, errAutomaticSourceMap
+				}
+				out[alias] = attributionsource.Entry{Agent: "opencode", SourcePath: source.Path, NativeSessionID: id}
+			}
 		}
 	}
-	if hermesState != "" {
+	if hermesState != "" && (selected == nil || selected["hermes"]) {
 		if !filepath.IsAbs(hermesState) || ai.CheckHermesSourceSealed(hermesState) != nil {
-			return nil, errAutomaticSourceMap
+			return nil, 0, errAutomaticSourceMap
 		}
 		info, statErr := os.Stat(hermesState)
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > remaining/4 || ctx.Err() != nil {
-			return nil, errAutomaticSourceMap
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || ctx.Err() != nil {
+			return nil, 0, errAutomaticSourceMap
+		}
+		if selected != nil && limit > 0 && (len(out) >= limit || info.Size() > remaining/4) {
+			return out, deferred + 1, nil
+		}
+		if info.Size() > remaining/4 {
+			return nil, 0, errAutomaticSourceMap
 		}
 		remaining -= 4 * info.Size()
 		err = ai.StreamLocalHermesSnapshot(ctx, hermesState, nil, func(page []ai.LocalHermesSessionRow) error {
 			for _, r := range page {
+				entry := attributionsource.Entry{Agent: "hermes", NativeSessionID: r.ID}
+				if done != nil {
+					finished, e := done(entry)
+					if e != nil {
+						return errAutomaticSourceMap
+					}
+					if finished {
+						continue
+					}
+				}
+				if limit > 0 && len(out) >= limit {
+					deferred++
+					continue
+				}
 				if len(out) >= automaticSourceMapLimit || r.ID == "" || len(r.ID) > 256 {
 					return errAutomaticSourceMap
 				}
@@ -187,13 +328,13 @@ func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState st
 			return nil
 		})
 		if err != nil {
-			return nil, errAutomaticSourceMap
+			return nil, 0, errAutomaticSourceMap
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, errAutomaticSourceMap
+		return nil, 0, errAutomaticSourceMap
 	}
-	return out, nil
+	return out, deferred, nil
 }
 
 func automaticSourceAlias(agent, identity string) string {

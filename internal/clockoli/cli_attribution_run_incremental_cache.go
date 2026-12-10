@@ -314,10 +314,14 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 		return nil, err
 	}
 	result := map[string]attributionprovider.BatchDecision{}
+	batches := map[string]activitystore.AttributionBatch{}
 	picked := map[string]string{} // Preserve ReadDir's former filename-order preference.
-	hermesID, err := p.store.SourceID("hermes", "sqlite", hermes)
-	if err != nil {
-		return nil, err
+	hermesID := ""
+	if hermes != "" {
+		hermesID, err = p.store.SourceID("hermes", "sqlite", hermes)
+		if err != nil {
+			return nil, err
+		}
 	}
 	dir := incrementalIndexDir(root)
 	if info, e := os.Lstat(dir); e == nil {
@@ -329,6 +333,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 	}
 	stream, err := os.Open(dir)
 	if os.IsNotExist(err) {
+		p.reusedBatch = batches
 		return result, nil
 	}
 	if err != nil {
@@ -465,6 +470,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 				}
 				if match {
 					result[c.ID] = entry.Decision
+					batches[c.ID] = old.Batch
 					picked[c.ID] = file.Name()
 				}
 			}
@@ -473,6 +479,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			break
 		}
 	}
+	p.reusedBatch = batches
 	return result, nil
 }
 

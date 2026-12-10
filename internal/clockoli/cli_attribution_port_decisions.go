@@ -90,21 +90,23 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			Kind     string `json:"kind"`
 		} `json:"deterministic"`
 	}
-	if json.Unmarshal(in.Draft, &draft) != nil || json.Unmarshal(in.Trace, &trace) != nil || draft.Version != 4 || trace.Version != 4 || len(draft.TaskCatalog) == 0 || trace.Offers == nil || len(trace.Offers) > 8192 || len(draft.Cases) != len(in.Results) {
+	if json.Unmarshal(in.Draft, &draft) != nil || json.Unmarshal(in.Trace, &trace) != nil || draft.Version != 4 || trace.Version != 4 || len(draft.TaskCatalog) == 0 && (len(draft.Cases) != 0 || len(trace.Offers) != 0) || trace.Offers == nil || len(trace.Offers) > 8192 || len(draft.Cases) != len(in.Results) {
 		return nil, portTranslationError()
 	}
 	catalog := map[string]bool{}
 	keyedTasks := map[string]bool{}
+	for alias, mapped := range in.Tasks {
+		if !clockolitime.ValidTaskIdentity(mapped.URL) || alias != runPreparationTaskAlias(mapped.URL) || !portDigest(mapped.TaskID) || mapped.Revision < 1 || keyedTasks[mapped.TaskID] {
+			return nil, portTranslationError()
+		}
+		keyedTasks[mapped.TaskID] = true
+	}
 	for _, t := range draft.TaskCatalog {
 		mapped, ok := in.Tasks[t.ID]
-		if !ok || !strings.HasPrefix(t.URL, "http") || !clockolitime.ValidTaskIdentity(t.URL) || t.ID != runPreparationTaskAlias(t.URL) || mapped.URL != t.URL || !portDigest(mapped.TaskID) || mapped.Revision < 1 || catalog[t.ID] || keyedTasks[mapped.TaskID] {
+		if !ok || !clockolitime.ValidTaskIdentity(t.URL) || t.ID != runPreparationTaskAlias(t.URL) || mapped.URL != t.URL || catalog[t.ID] {
 			return nil, portTranslationError()
 		}
 		catalog[t.ID] = true
-		keyedTasks[mapped.TaskID] = true
-	}
-	if len(catalog) != len(in.Tasks) {
-		return nil, portTranslationError()
 	}
 	cases := make([]attributionprovider.BatchCase, 0, len(draft.Cases))
 	caseOptions := map[string]map[string]bool{}

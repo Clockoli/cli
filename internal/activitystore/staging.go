@@ -195,6 +195,10 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 			return err
 		}
 	}
+	// One page can contain hundreds of messages from the same session. Keep
+	// copied-message parent writes bounded by distinct inserted parents, while
+	// retaining the insert-first rule for cross-session UID copies.
+	hermesParents := make(map[string]struct{})
 	for _, v := range b.Batch.Observations {
 		if hermesCopiedMessage(b.Batch.Source, v) {
 			r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO NOTHING`, id, v.ID, v.SessionID, nil, v.Kind, v.Role, v.TimestampMS)
@@ -206,8 +210,11 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 				return errors.New("activitystore: stage observation count failed")
 			}
 			if n == 1 {
-				if err = stageReference(ctx, tx, id, v.SessionID, ""); err != nil {
-					return err
+				if _, seen := hermesParents[v.SessionID]; !seen {
+					if err = stageReference(ctx, tx, id, v.SessionID, ""); err != nil {
+						return err
+					}
+					hermesParents[v.SessionID] = struct{}{}
 				}
 				continue
 			}

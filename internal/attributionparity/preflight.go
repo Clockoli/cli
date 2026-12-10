@@ -106,6 +106,46 @@ func salient(chunks []string, terms map[string]bool, limit int) ([]string, bool)
 	}
 	return out, partial
 }
+
+// batchMetadata retains all validated offers (including deterministic pairs)
+// and only relationships incident to model options. A second-hop edge does
+// not make an unrelated task relevant to the provider.
+func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[string]map[string]any) ([]any, []any) {
+	offered := map[string]bool{}
+	for _, c := range cases {
+		for _, id := range c.(map[string]any)["task_options"].([]string) {
+			offered[id] = true
+		}
+	}
+	relevant := map[string]bool{}
+	for id := range offered {
+		relevant[id] = true
+	}
+	for _, byActivity := range traceOffers {
+		for _, offers := range byActivity {
+			for id := range offers {
+				relevant[id] = true
+			}
+		}
+	}
+	edges := []any{}
+	for _, raw := range relationships {
+		edge := raw.(map[string]any)
+		from, to := edge["from_id"].(string), edge["to_id"].(string)
+		if offered[from] || offered[to] {
+			edges = append(edges, raw)
+			relevant[from], relevant[to] = true, true
+		}
+	}
+	tasks := []any{}
+	for _, raw := range catalog {
+		if relevant[raw.(map[string]any)["id"].(string)] {
+			tasks = append(tasks, raw)
+		}
+	}
+	return tasks, edges
+}
+
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
 	records, e := readActivities(db, false)
 	if e != nil {
@@ -286,5 +326,6 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 	if bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string); bounds[0] != frozenCohortStart || bounds[1] != frozenCutoff {
 		trace["policy"] = "Caller-bounded activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"
 	}
+	catalog, relationships = batchMetadata(catalog, relationships, cases, offers)
 	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": instruction}, trace, nil
 }

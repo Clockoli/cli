@@ -51,17 +51,6 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	journal := put("codex.jsonl", `{"type":"session_meta","timestamp":"2026-11-20T00:00:00Z","payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`+"\n"+`{"type":"response_item","timestamp":"2026-11-20T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title and second private task in foo"}]}}`+"\n"+`{"type":"response_item","timestamp":"2026-11-20T00:00:04Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review second private task in foo"}]}}`+"\n")
 	inventory, _ := json.Marshal(map[string]any{"C1": map[string]any{"agent": "codex", "source_path": journal}})
 	selected := put("map.json", string(inventory))
-	state := filepath.Join(root, "sealed.sqlite")
-	file, err := sql.Open("sqlite", state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = file.Exec(`create table sessions(id text,started_at real,ended_at real,title text,cwd text,git_repo_root text,git_branch text,parent_session_id text,created_source text); create table messages(id integer,session_id text,timestamp real,content text,message_uid text,role text,display_kind text,_compressed_summary integer)`); err != nil {
-		t.Fatal(err)
-	}
-	if err = file.Close(); err != nil {
-		t.Fatal(err)
-	}
 	cache := filepath.Join(root, "cache")
 	storeDir := filepath.Join(root, "store")
 	for _, dir := range []string{cache, storeDir} {
@@ -70,7 +59,7 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 		}
 	}
 	db := filepath.Join(storeDir, "activity.sqlite")
-	base := []string{"attribution", "run", "--db", db, "--directory", export, "--source-map", selected, "--identity-key", put("identity.key", "synthetic-identity-key"), "--alias-key", put("alias.key", "synthetic-alias-key"), "--hermes-state", state, "--graph", put("graph.json", `{"nodes":[],"edges":[]}`), "--cache-root", cache, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered"}
+	base := []string{"attribution", "run", "--db", db, "--directory", export, "--source-map", selected, "--identity-key", put("identity.key", "synthetic-identity-key"), "--alias-key", put("alias.key", "synthetic-alias-key"), "--graph", put("graph.json", `{"nodes":[],"edges":[]}`), "--cache-root", cache, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered"}
 	var out, diag bytes.Buffer
 	review := append(append([]string(nil), base...), "--provider", "codex", "--codex-executable", "/bin/false", "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
 	if code := Run(review, &out, &diag); code != 1 || !strings.Contains(out.String(), `"state":"review_required"`) {

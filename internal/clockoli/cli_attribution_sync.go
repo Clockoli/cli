@@ -144,6 +144,10 @@ func attributionPrivateDefaults(consentPath string) error {
 	return nil
 }
 
+// The extension polls the folder on an alarm, then reads the complete personal
+// time snapshot. Three seconds is not enough for either operation in a live run.
+var attributionBridgeWait = 3 * time.Minute
+
 func runAttributionSync(args []string, out, diag io.Writer) int {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -181,18 +185,27 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_unavailable"), 1)
 	}
 	var report collectionReport
-	if json.Unmarshal(collected.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" {
+	if json.Unmarshal(collected.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" && report.State != "partial" {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
-	for _, source := range report.Harnesses {
-		if source.State != "complete" && (source.State != "unavailable" || source.Sources != 0 || source.ErrorCode != "") {
-			return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
-		}
+	selected, deferred, err := automaticSyncSelection(report)
+	if err != nil {
+		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
-	if reason := attributionSyncMatchingGap(report); reason != "" {
-		return attributionResult(out, diag, attributionSyncReport("partial", reason), 1)
+	// Collector Missing counts transitions, not sources still missing on a
+	// later run. Keep the durable missing inventory in every partial report.
+	missing, err := automaticPersistentMissingSources(context.Background(), filepath.Dir(path))
+	if err != nil {
+		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	transitions := 0
+	for _, item := range report.Harnesses {
+		transitions += item.Missing
+	}
+	if missing > transitions {
+		deferred += missing - transitions
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), attributionBridgeWait)
 	defer cancel()
 	transport, err := clockolitime.AwaitBridgeTransport(ctx)
 	if err != nil {
@@ -201,7 +214,58 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	if _, err := automaticSyncScope(transport); err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_scope_ambiguous"), 1)
 	}
-	return runAutomaticAttributionSync(transport, path, out, diag)
+	return runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag)
+}
+
+func automaticPersistentMissingSources(ctx context.Context, root string) (int, error) {
+	store, err := activitystore.OpenExisting(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return 0, err
+	}
+	defer store.Close()
+	summary, err := store.Summary(ctx)
+	if err != nil {
+		return 0, err
+	}
+	missing := 0
+	for _, outcome := range summary.Outcomes {
+		if outcome.SourceStatus == "missing" {
+			if outcome.Count < 0 || int64(int(outcome.Count)) != outcome.Count || int64(missing)+outcome.Count > int64(^uint(0)>>1) {
+				return 0, errors.New("invalid missing source count")
+			}
+			missing += int(outcome.Count)
+		}
+	}
+	return missing, nil
+}
+
+// Only independently complete and present histories may enter inference.
+// Missing and partial histories remain in the collector ledger for retry.
+func automaticSyncSelection(report collectionReport) (map[string]bool, int, error) {
+	selected := map[string]bool{}
+	seen := map[string]bool{}
+	deferred := 0
+	for _, item := range report.Harnesses {
+		switch item.Harness {
+		case "codex", "claude", "hermes", "opencode":
+		default:
+			return nil, 0, errors.New("unknown harness")
+		}
+		if seen[item.Harness] || item.Sources < 0 || item.Missing < 0 {
+			return nil, 0, errors.New("invalid collection inventory")
+		}
+		seen[item.Harness] = true
+		if item.Sources > 0 && (item.State == "complete" && item.ErrorCode == "" || item.Harness != "hermes" && item.State == "partial" && item.ErrorCode != "discovery" && item.ErrorCode != "mixed_formats") {
+			selected[item.Harness] = true
+			deferred += item.Missing
+		} else {
+			deferred += item.Sources + item.Missing
+		}
+	}
+	if len(seen) != 4 {
+		return nil, 0, errors.New("incomplete collection inventory")
+	}
+	return selected, deferred, nil
 }
 
 // A complete collector run still does not establish a native activity join.

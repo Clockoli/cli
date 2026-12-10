@@ -20,7 +20,10 @@ import (
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
-const portPromptVersion = "python-port-batch-v4"
+const (
+	portPromptVersion    = "python-port-batch-v4"
+	portAlgorithmVersion = "python-port-v4"
+)
 
 type attributionRunPublication struct {
 	store          *activitystore.Store
@@ -30,6 +33,7 @@ type attributionRunPublication struct {
 	cases          []attributionprovider.BatchCase
 	fullCases      []attributionprovider.BatchCase
 	reused         map[string]attributionprovider.BatchDecision
+	reusedBatch    map[string]activitystore.AttributionBatch
 	sourceHashes   map[string]string
 	providerSource string
 	model          string
@@ -170,7 +174,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	if err != nil {
 		return fail(err)
 	}
-	input := PortDecisionTranslation{Draft: draft, Trace: trace, Tasks: tasks, Evidence: evidence, ScopeID: scope, ScopeRevision: revision, ModelID: model, PromptVersion: portPromptVersion, AlgorithmVersion: "python-port-v4", BatchContextID: batchContext}
+	input := PortDecisionTranslation{Draft: draft, Trace: trace, Tasks: tasks, Evidence: evidence, ScopeID: scope, ScopeRevision: revision, ModelID: model, PromptVersion: portPromptVersion, AlgorithmVersion: portAlgorithmVersion, BatchContextID: batchContext}
 	if len(cases) != 0 {
 		input.InvocationID = id
 		for _, candidate := range cases {
@@ -336,24 +340,51 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 	if err != nil {
 		return 0, err
 	}
-	// Reused choices have no new provider invocation. Their old invocation
-	// belongs to the old publication context, so do not misattribute usage.
-	// The newly inferred cases retain the one durable subset invocation.
+	// Keep the original paid invocation and context for an unchanged case.
+	// The complete batch context can change due to unrelated activity.
 	if len(p.reused) > 0 {
+		aliases := make(map[string]string, len(input.Evidence))
+		for alias, ev := range input.Evidence {
+			aliases[ev.ID] = alias
+		}
 		for i := range rows {
 			row := &rows[i]
-			alias := ""
-			for id, ev := range input.Evidence {
-				if ev.ID == row.EvidenceID {
-					alias = id
+			alias := aliases[row.EvidenceID]
+			if _, ok := p.reused[alias]; !ok {
+				continue
+			}
+			modelOffer := false
+			for taskAlias, raw := range trace.Offers[alias] {
+				var offer struct {
+					Status string `json:"status"`
+				}
+				if json.Unmarshal(raw, &offer) != nil {
+					return 0, errors.New("prepared offer invalid")
+				}
+				if input.Tasks[taskAlias].TaskID == row.TaskID && offer.Status == "model_candidate" {
+					modelOffer = true
 					break
 				}
 			}
-			if _, ok := p.reused[alias]; !ok || row.InvocationID == "" {
-				continue
+			original, ok := p.reusedBatch[alias]
+			if !ok || original.ID == "" || original.ContextID == "" {
+				return 0, errors.New("reused invocation unavailable")
 			}
-			row.InvocationID = ""
+			if modelOffer {
+				row.InvocationID = original.ID
+			}
+			row.ContextID = original.ContextID
+			ids := make([]string, 0, len(trace.Offers[alias]))
+			for taskAlias := range trace.Offers[alias] {
+				ids = append(ids, taskAlias)
+			}
+			sort.Strings(ids)
+			row.CandidateSetID = p.store.ScopedID("port-set-v4", original.ContextID, alias, strings.Join(ids, "\x00"))
 			row.ID = p.store.ScopedID("port-decision-v4", row.ContextID, row.TaskID, row.CandidateSetID, strconv.FormatInt(row.TaskRevision, 10), strconv.FormatInt(row.ScopeRevision, 10), row.SourceCursor.Fingerprint, row.Outcome, strings.Join(row.Links, "\x00"), row.InvocationID)
+			publication := p.publications[row.EvidenceID]
+			publication.ContextID = row.ContextID
+			publication.CandidateSetID = row.CandidateSetID
+			p.publications[row.EvidenceID] = publication
 		}
 	}
 	for _, row := range rows {
@@ -369,13 +400,18 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	sets := make([]activitystore.ReconciliationCandidateSet, 0, len(ids))
 	published := 0
 	for _, id := range ids {
 		publication := p.publications[id]
-		if err := p.store.PublishReconciliationCandidateSet(ctx, publication); err != nil {
-			return published, err
-		}
+		sets = append(sets, publication)
 		published += len(publication.Decisions)
+	}
+	if err := p.store.PublishReconciliationCandidateSets(ctx, sets); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		publication := p.publications[id]
 		publication.Decisions = nil // repeated publish reconstructs the same full set
 		p.publications[id] = publication
 	}

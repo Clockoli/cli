@@ -151,6 +151,38 @@ func (s *Store) ListCurrentReconciliationPublications(ctx context.Context, sourc
 // PublishReconciliationCandidateSet atomically replaces every derived row for
 // this exact key. Do not split a logical set into multiple calls.
 func (s *Store) PublishReconciliationCandidateSet(ctx context.Context, p ReconciliationCandidateSet) error {
+	return s.PublishReconciliationCandidateSets(ctx, []ReconciliationCandidateSet{p})
+}
+
+// PublishReconciliationCandidateSets publishes an entire run in one transaction.
+// A conflict or write failure in any set leaves every set unchanged.
+func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []ReconciliationCandidateSet) error {
+	for _, p := range sets {
+		if err := validateReconciliationCandidateSet(p); err != nil {
+			return err
+		}
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("activitystore: reconciliation begin failed")
+	}
+	defer tx.Rollback()
+	for i := range sets {
+		p := &sets[i]
+		if err := s.publishReconciliationBatchTx(ctx, tx, p.ScopeID, p.Decisions, 0, true, p); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.New("activitystore: reconciliation commit failed")
+	}
+	return nil
+}
+
+func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
 	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 1 || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
 		return errors.New("activitystore: invalid candidate set")
 	}
@@ -163,7 +195,7 @@ func (s *Store) PublishReconciliationCandidateSet(ctx context.Context, p Reconci
 		seenID[d.ID] = true
 		seenCandidate[d.CandidateID] = true
 	}
-	return s.publishReconciliationBatch(ctx, p.ScopeID, p.Decisions, 0, true, &p)
+	return nil
 }
 
 type ReconciliationObservation struct {
@@ -230,6 +262,21 @@ func (s *Store) PublishReconciliationBatch(ctx context.Context, scopeID string, 
 }
 
 func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, decisions []ReconciliationDecision, invalidationID int64, allowReplay bool, publication *ReconciliationCandidateSet) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("activitystore: reconciliation begin failed")
+	}
+	defer tx.Rollback()
+	if err := s.publishReconciliationBatchTx(ctx, tx, scopeID, decisions, invalidationID, allowReplay, publication); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.New("activitystore: reconciliation commit failed")
+	}
+	return nil
+}
+
+func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, scopeID string, decisions []ReconciliationDecision, invalidationID int64, allowReplay bool, publication *ReconciliationCandidateSet) error {
 	if !digest(scopeID) || publication == nil && len(decisions) > 100 || invalidationID < 0 {
 		return errors.New("activitystore: invalid reconciliation batch")
 	}
@@ -245,11 +292,7 @@ func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, 
 		contexts[d.EvidenceID] = struct{ set, context string }{d.CandidateSetID, d.ContextID}
 		seen[d.ID] = true
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.New("activitystore: reconciliation begin failed")
-	}
-	defer tx.Rollback()
+	var err error
 	var scopeRev int64
 	var scopeCompleteness string
 	if err = tx.QueryRowContext(ctx, `SELECT revision,last_completeness FROM time_scopes WHERE id=?`, scopeID).Scan(&scopeRev, &scopeCompleteness); err != nil {
@@ -481,9 +524,6 @@ func (s *Store) publishReconciliationBatch(ctx context.Context, scopeID string, 
 			return ErrConflict
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return errors.New("activitystore: reconciliation commit failed")
-	}
 	return nil
 }
 
@@ -681,6 +721,31 @@ func reconciliationCompletionFingerprint(ctx context.Context, tx *sql.Tx, s *Sto
 		return "", errors.New("activitystore: acknowledgement task read failed")
 	}
 	return fingerprint, nil
+}
+
+// SourceMatchingFingerprint binds a complete source cursor to its keyed
+// lexical index and task revisions in one read transaction. A cursor alone
+// cannot authorize skipping a prior matching run after a text-only reindex.
+func (s *Store) SourceMatchingFingerprint(ctx context.Context, sourceID string, expected CursorState) (string, error) {
+	if !digest(sourceID) || expected.Status != "complete" || !digest(expected.Fingerprint) {
+		return "", ErrConflict
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", errors.New("activitystore: matching fingerprint begin failed")
+	}
+	defer tx.Rollback()
+	if err = sourceCAS(ctx, tx, sourceID, expected); err != nil {
+		return "", err
+	}
+	var sourceType string
+	if err = tx.QueryRowContext(ctx, `SELECT type FROM sources WHERE source_id=?`, sourceID).Scan(&sourceType); err != nil {
+		return "", errors.New("activitystore: matching source type read failed")
+	}
+	if expected.Offset != expected.SourceSize && !(sourceType == "sqlite" && expected.Offset == 0) {
+		return "", ErrConflict
+	}
+	return reconciliationCompletionFingerprint(ctx, tx, s, sourceID, expected)
 }
 
 // AckReconciledTimeInvalidations consumes only this scope's queue after a
@@ -969,6 +1034,41 @@ func (s *Store) ReconciliationEvidence(ctx context.Context, scopeID string, star
 		return nil, nil, errors.New("activitystore: evidence read failed")
 	}
 	return obs, entries, nil
+}
+
+// AutomaticCompletion uses a separate keyed reconciliation cursor domain. The
+// caller supplies the digest of its exact completed input; even an empty offer
+// set gets a durable row, but a restored older DB has no row and cannot skip.
+func (s *Store) AutomaticCompletion(ctx context.Context, marker string) (bool, error) {
+	if !digest(marker) {
+		return false, errors.New("activitystore: invalid automatic completion")
+	}
+	key := s.ScopedID("automatic-matching-completion-v1", marker)
+	var found int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_cursors WHERE scope_id=? AND scope_revision=0 AND timestamp_ms=0 AND evidence_id=?`, key, key).Scan(&found); err != nil {
+		return false, errors.New("activitystore: automatic completion read failed")
+	}
+	return found == 1, nil
+}
+
+// CommitAutomaticCompletion is called only after successful publication. An
+// identical retry is harmless; no ordinary reconciliation cursor is touched.
+func (s *Store) CommitAutomaticCompletion(ctx context.Context, marker string) error {
+	if !digest(marker) {
+		return errors.New("activitystore: invalid automatic completion")
+	}
+	key := s.ScopedID("automatic-matching-completion-v1", marker)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO reconciliation_cursors(scope_id,scope_revision,timestamp_ms,evidence_id) VALUES(?,0,0,?) ON CONFLICT(scope_id) DO NOTHING`, key, key); err != nil {
+		return errors.New("activitystore: automatic completion write failed")
+	}
+	ok, err := s.AutomaticCompletion(ctx, marker)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrConflict
+	}
+	return nil
 }
 
 // ReconciliationCursor is a scoped, revisioned keyset position. The pair

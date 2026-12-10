@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -68,11 +69,15 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Invalid port-prepare arguments")
 		return 2
 	}
-	for _, path := range []string{*sourceMap, *idKey, *aliasKey, *state, *manifest, *graph, *output} {
+	for _, path := range []string{*sourceMap, *idKey, *aliasKey, *manifest, *graph, *output} {
 		if !filepath.IsAbs(path) {
 			fmt.Fprintln(stderr, "Port-prepare requires absolute private input and output paths")
 			return 2
 		}
+	}
+	if *state != "" && !filepath.IsAbs(*state) {
+		fmt.Fprintln(stderr, "Port-prepare requires absolute Hermes state")
+		return 2
 	}
 	parent, err := os.Lstat(filepath.Dir(*output))
 	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
@@ -83,12 +88,36 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Port-prepare refuses an existing output")
 		return 1
 	}
-	initial, err := sealedHermesDigest(*state)
-	if err != nil {
-		fmt.Fprintln(stderr, "Port-prepare requires a sealed Hermes snapshot without SQLite sidecars")
+	raw, err := os.ReadFile(*sourceMap)
+	if err != nil || len(raw) > 1<<20 {
+		fmt.Fprintln(stderr, "Port-prepare source map unavailable")
 		return 2
 	}
+	var selected map[string]attributionsource.Entry
+	if json.Unmarshal(raw, &selected) != nil || len(selected) == 0 {
+		fmt.Fprintln(stderr, "Port-prepare source map invalid")
+		return 2
+	}
+	needsHermes := false
+	for _, entry := range selected {
+		needsHermes = needsHermes || entry.Agent == "hermes"
+	}
+	if needsHermes && *state == "" {
+		fmt.Fprintln(stderr, "Port-prepare selected Hermes state mismatch")
+		return 2
+	}
+	initial := ""
+	if *state != "" {
+		initial, err = sealedHermesDigest(*state)
+		if err != nil {
+			fmt.Fprintln(stderr, "Port-prepare requires a sealed Hermes snapshot without SQLite sidecars")
+			return 2
+		}
+	}
 	checkSnapshot := func() bool {
+		if *state == "" {
+			return true
+		}
 		current, err := sealedHermesDigest(*state)
 		return err == nil && current == initial
 	}

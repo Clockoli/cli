@@ -53,10 +53,13 @@ func parseAttributionRun(args []string) (attributionRunFlags, bool) {
 	if f.Parse(args) != nil || f.NArg() != 0 || !c.complete || !c.prepare.AttestUnfiltered {
 		return c, false
 	}
-	for _, path := range []string{c.prepare.DB, c.prepare.Directory, c.prepare.SourceMap, c.prepare.IdentityKey, c.prepare.AliasKey, c.prepare.HermesState, c.prepare.Graph, c.cacheRoot} {
+	for _, path := range []string{c.prepare.DB, c.prepare.Directory, c.prepare.SourceMap, c.prepare.IdentityKey, c.prepare.AliasKey, c.prepare.Graph, c.cacheRoot} {
 		if !filepath.IsAbs(path) {
 			return c, false
 		}
+	}
+	if c.prepare.HermesState != "" && !filepath.IsAbs(c.prepare.HermesState) {
+		return c, false
 	}
 	if c.prepare.StorageLogin == "" || !safeImportScopeValue(c.prepare.Destination, 2048) || !safeImportScopeValue(c.prepare.ActorKind, 96) || !safeImportScopeValue(c.prepare.ActorID, 256) || c.prepare.CohortStartUTC == "" || c.prepare.CutoffUTC == "" || c.provider != "codex" && c.provider != "test" {
 		return c, false
@@ -87,7 +90,7 @@ func attributionRunReport(out io.Writer, state string, cases int, fingerprint st
 func runAttributionRun(args []string, out, diag io.Writer) int {
 	c, ok := parseAttributionRun(args)
 	if !ok {
-		fmt.Fprintln(diag, "Run requires an explicit complete attested local snapshot, selected source map, sealed Hermes state, UTC cohort and private store/cache paths; Codex requires private v2 consent or reviewed input with risk acceptance")
+		fmt.Fprintln(diag, "Run requires an explicit complete attested local snapshot, selected source map, UTC cohort and private store/cache paths; selected Hermes requires a sealed state; Codex requires private v2 consent or reviewed input with risk acceptance")
 		return 2
 	}
 	if c.provider == "codex" && c.reviewedSHA == "" && !c.acknowledge && !attributionRunHasConsent() {

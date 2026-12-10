@@ -1277,6 +1277,18 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 	if _, e = tx.ExecContext(ctx, `DELETE FROM replacement_stages WHERE source_id=?`, b.Source.ID); e != nil {
 		return errors.New("activitystore: stage invalidation failed")
 	}
+	if exists && !b.Replace && b.Source.CursorState == old && len(b.Sessions) == 0 && len(b.Turns) == 0 && len(b.Observations) == 0 && len(b.Usage) == 0 {
+		// A retryable failure with no new evidence only changes the outcome.
+		// Avoid copying and reconciling the entire unchanged source history;
+		// stage invalidation and the outcome still commit together.
+		if _, e = tx.ExecContext(ctx, `INSERT INTO scan_outcomes(source_id,generation,status,error_count,error_code) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,status=excluded.status,error_count=excluded.error_count,error_code=excluded.error_code`, b.Source.ID, b.Source.Generation, b.Outcome.Status, b.Outcome.ErrorCount, b.Outcome.ErrorCode); e != nil {
+			return errors.New("activitystore: batch write failed")
+		}
+		if e = tx.Commit(); e != nil {
+			return errors.New("activitystore: batch commit failed")
+		}
+		return nil
+	}
 	if e = snapshotSourceObservations(ctx, tx, b.Source.ID); e != nil {
 		return e
 	}

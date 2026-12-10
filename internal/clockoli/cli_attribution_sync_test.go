@@ -7,7 +7,34 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Clockoli/cli/internal/clockolitime"
 )
+
+func TestAutomaticMatchingProgressScopeBindsPolicy(t *testing.T) {
+	scope := automaticMatchingProgressScope(clockolitime.TransportSnapshot{}, attributionRunFlags{}, "codex", "model")
+	if len(scope) < 2 || scope[len(scope)-2] != portAlgorithmVersion || scope[len(scope)-1] != portPromptVersion {
+		t.Fatal("matching completion ignores the publication algorithm or prompt version")
+	}
+}
+
+func TestAutomaticSyncSelectsIndependentCompleteHarnesses(t *testing.T) {
+	report := collectionReport{State: "partial", Harnesses: []collectionHarness{
+		{Harness: "codex", State: "complete", Sources: 2},
+		{Harness: "claude", State: "complete", Sources: 1},
+		{Harness: "hermes", State: "partial", Sources: 1, ErrorCode: "io"},
+		{Harness: "opencode", State: "unavailable"},
+	}}
+	selected, deferred, err := automaticSyncSelection(report)
+	if err != nil || !selected["codex"] || !selected["claude"] || selected["hermes"] || selected["opencode"] || deferred != 1 {
+		t.Fatalf("selection=%v deferred=%d err=%v", selected, deferred, err)
+	}
+	report.Harnesses[1].Missing = 1
+	selected, deferred, err = automaticSyncSelection(report)
+	if err != nil || !selected["claude"] || deferred != 2 {
+		t.Fatalf("missing source selected: %v deferred=%d err=%v", selected, deferred, err)
+	}
+}
 
 func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.T) {
 	home := t.TempDir()

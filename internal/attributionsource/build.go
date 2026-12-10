@@ -615,7 +615,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	if err != nil {
 		return result, err
 	}
-	if c.SourceMap == "" || c.IdentityKey == "" || c.HermesState == "" || c.Output == "" || c.TitlesOutput == "" || c.Output == c.TitlesOutput {
+	if c.SourceMap == "" || c.IdentityKey == "" || c.Output == "" || c.TitlesOutput == "" || c.Output == c.TitlesOutput {
 		return result, errors.New("all distinct explicit inputs and outputs are required")
 	}
 	key, e := os.ReadFile(c.IdentityKey)
@@ -630,11 +630,21 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	if e = json.Unmarshal(raw, &inventory); e != nil {
 		return result, e
 	}
-	state, e := readOnly(c.HermesState, immutableState)
-	if e != nil {
-		return result, e
+	var state *sql.DB
+	needsHermes := false
+	for _, entry := range inventory {
+		needsHermes = needsHermes || entry.Agent == "hermes"
 	}
-	defer state.Close()
+	if needsHermes && c.HermesState == "" {
+		return result, errors.New("selected Hermes state mismatch")
+	}
+	if needsHermes {
+		state, e = readOnly(c.HermesState, immutableState)
+		if e != nil {
+			return result, e
+		}
+		defer state.Close()
+	}
 	// Reserve both names before any work so existing artifacts cannot be overwritten.
 	file, e := os.OpenFile(c.Output, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if e != nil {
@@ -699,8 +709,10 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 			return result, fmt.Errorf("source %s: %w", sid, e)
 		}
 	}
-	if e = b.hermes(ctx, state, lookup); e != nil {
-		return result, e
+	if needsHermes {
+		if e = b.hermes(ctx, state, lookup); e != nil {
+			return result, e
+		}
 	}
 	if e = tx.Commit(); e != nil {
 		return result, e

@@ -206,7 +206,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	if err != nil {
 		return result, err
 	}
-	if c.Output == "" || c.SourceIndex == "" || c.Inventory == "" || c.HermesState == "" || c.IdentityKey == "" || c.AliasKey == "" {
+	if c.Output == "" || c.SourceIndex == "" || c.Inventory == "" || c.IdentityKey == "" || c.AliasKey == "" {
 		return result, errors.New("corpus input/output paths required")
 	}
 	for _, input := range []string{c.SourceIndex, c.Inventory, c.HermesState, c.IdentityKey, c.AliasKey} {
@@ -532,50 +532,59 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	}
 	// The live Hermes DB must remain read-only; Python's SQL cutoff and ordering
 	// select the exact native direct-user rows, followed by indexed-ID matching.
-	state, e := openReadOnly(c.HermesState, immutableState)
-	if e != nil {
-		return result, e
-	}
-	defer state.Close()
 	native := map[string]string{}
+	hasHermes := false
 	for sid, v := range inventory {
+		if v.Agent == "hermes" {
+			hasHermes = true
+		}
 		if v.Agent == "hermes" && v.NativeSessionID != "" {
 			native[v.NativeSessionID] = sid
 		}
 	}
-	hermes, e := state.QueryContext(ctx, "select m.id,m.session_id,m.timestamp,m.content from messages m join sessions s on s.id=m.session_id where s.started_at<? and m.timestamp<? and m.role='user' and m.display_kind is null and coalesce(m._compressed_summary,0)=0 order by m.id", float64(until.UnixMilli())/1000, float64(until.UnixMilli())/1000)
-	if e != nil {
-		return result, e
+	if hasHermes && c.HermesState == "" {
+		return result, errors.New("selected Hermes state mismatch")
 	}
-	for hermes.Next() {
-		var id int64
-		var session string
-		var stamp float64
-		var text sql.NullString
-		if e = hermes.Scan(&id, &session, &stamp, &text); e != nil {
-			break
+	if len(native) != 0 {
+		state, e := openReadOnly(c.HermesState, immutableState)
+		if e != nil {
+			return result, e
 		}
-		sid := native[session]
-		if sid == "" {
-			continue
+		defer state.Close()
+		hermes, e := state.QueryContext(ctx, "select m.id,m.session_id,m.timestamp,m.content from messages m join sessions s on s.id=m.session_id where s.started_at<? and m.timestamp<? and m.role='user' and m.display_kind is null and coalesce(m._compressed_summary,0)=0 order by m.id", float64(until.UnixMilli())/1000, float64(until.UnixMilli())/1000)
+		if e != nil {
+			return result, e
 		}
-		if _, ok := sources[sid]; !ok {
-			continue
-		}
-		eid := IdentityEvent(idKey, "hermes", sid, "row:"+strconv.FormatInt(id, 10))
-		if _, ok := indexed[eid]; ok {
-			e = add(eid, text.String)
-			if e != nil {
+		for hermes.Next() {
+			var id int64
+			var session string
+			var stamp float64
+			var text sql.NullString
+			if e = hermes.Scan(&id, &session, &stamp, &text); e != nil {
 				break
 			}
+			sid := native[session]
+			if sid == "" {
+				continue
+			}
+			if _, ok := sources[sid]; !ok {
+				continue
+			}
+			eid := IdentityEvent(idKey, "hermes", sid, "row:"+strconv.FormatInt(id, 10))
+			if _, ok := indexed[eid]; ok {
+				e = add(eid, text.String)
+				if e != nil {
+					break
+				}
+			}
 		}
-	}
-	if e == nil {
-		e = hermes.Err()
-	}
-	hermes.Close()
-	if e != nil {
-		return result, e
+		if e == nil {
+			e = hermes.Err()
+		}
+		hermes.Close()
+		if e != nil {
+			return result, e
+		}
 	}
 	// Python's last pass selects sorted lineage/time/event and the last four
 	// previous records, then retains up to two within 72 hours.

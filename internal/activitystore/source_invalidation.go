@@ -14,6 +14,11 @@ func snapshotSourceObservations(ctx context.Context, tx *sql.Tx, sourceID string
 	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE source_observations_before AS SELECT id,session_id,turn_id,kind,role,timestamp_ms FROM observations WHERE source_id=?`, sourceID); err != nil {
 		return errors.New("activitystore: source evidence snapshot failed")
 	}
+	// The later NOT EXISTS comparison probes this snapshot by observation ID
+	// once per live row. Without an index, a large source takes quadratic time.
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX source_observations_before_id ON source_observations_before(id)`); err != nil {
+		return errors.New("activitystore: source evidence snapshot index failed")
+	}
 	return nil
 }
 

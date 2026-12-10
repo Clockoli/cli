@@ -28,8 +28,8 @@ func TestAttributionRunReportUnknownProviderCalls(t *testing.T) {
 
 func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 	export := timeExport(t)
-	// A second catalog task is never offered to the synthetic journal. Its
-	// description nevertheless remains visible in the complete provider wire.
+	// A second local task is never offered to the synthetic journal. Its
+	// description must not enter the provider wire or invalidate a case.
 	timeFile := filepath.Join(export, "times", "2026-08", "tester.jsonl")
 	originalTime, err := os.ReadFile(timeFile)
 	if err != nil {
@@ -158,21 +158,12 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 			URL string `json:"url"`
 		} `json:"task_catalog"`
 	}
-	if err := json.Unmarshal(initialDraft, &catalogCheck); err != nil || len(catalogCheck.TaskCatalog) != 2 {
-		t.Fatalf("expected two provider-visible catalog tasks: %d %v", len(catalogCheck.TaskCatalog), err)
+	if err := json.Unmarshal(initialDraft, &catalogCheck); err != nil || len(catalogCheck.TaskCatalog) != 1 {
+		t.Fatalf("expected only the offered provider catalog task: %d %v", len(catalogCheck.TaskCatalog), err)
 	}
-	var unofferedID string
 	for _, task := range catalogCheck.TaskCatalog {
 		if task.URL == otherURL {
-			unofferedID = task.ID
-		}
-	}
-	if unofferedID == "" {
-		t.Fatal("second task missing from provider catalog")
-	}
-	for _, option := range first[0].Options {
-		if option == unofferedID {
-			t.Fatal("second task unexpectedly offered")
+			t.Fatal("unrelated task leaked into provider catalog")
 		}
 	}
 	response := func(cases []item) string {
@@ -192,6 +183,47 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 	diag.Reset()
 	if code := Run(testArgs, &out, &diag); code != 0 {
 		t.Fatalf("initial run: %d %s %s", code, out.String(), diag.String())
+	}
+	read, err := sql.Open("sqlite", filepath.Join(root, "store", "activity.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	publicationState := func() (int64, string) {
+		t.Helper()
+		var version int64
+		var invocation sql.NullString
+		if err := read.QueryRow(`select p.version,d.invocation_id from reconciliation_publications p join reconciliation_decisions d on d.scope_id=p.scope_id and d.evidence_id=p.evidence_id and d.candidate_set_id=p.candidate_set_id and d.context_id=p.context_id`).Scan(&version, &invocation); err != nil {
+			t.Fatal(err)
+		}
+		return version, invocation.String
+	}
+	firstVersion, firstInvocation := publicationState()
+	var firstEvidence string
+	if err := read.QueryRow(`select evidence_id from reconciliation_decisions where invocation_id=?`, firstInvocation).Scan(&firstEvidence); err != nil {
+		t.Fatal(err)
+	}
+	if firstVersion != 1 || firstInvocation == "" {
+		t.Fatal("initial decision must retain invocation provenance")
+	}
+	if _, err := read.Exec(`CREATE TRIGGER reject_incremental_replay_update BEFORE UPDATE ON reconciliation_publications BEGIN SELECT RAISE(FAIL,'replay rewrote publication'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read.Exec(`CREATE TRIGGER reject_incremental_replay_delete BEFORE DELETE ON reconciliation_decisions BEGIN SELECT RAISE(FAIL,'replay deleted decision'); END`); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diag.Reset()
+	if code := Run(testArgs, &out, &diag); code != 0 || !strings.Contains(out.String(), `"provider_calls":0`) {
+		t.Fatalf("exact replay with write rejection: %d %s %s", code, out.String(), diag.String())
+	}
+	for _, statement := range []string{`DROP TRIGGER reject_incremental_replay_update`, `DROP TRIGGER reject_incremental_replay_delete`} {
+		if _, err := read.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if version, invocation := publicationState(); version != firstVersion || invocation != firstInvocation {
+		t.Fatalf("exact replay changed publication version or invocation provenance: version %d -> %d; provenance retained=%v", firstVersion, version, invocation == firstInvocation)
 	}
 	f, err := os.OpenFile(journal, os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
@@ -231,17 +263,21 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 	if code := Run(testArgs, &out, &diag); code != 0 || !strings.Contains(out.String(), `"state":"complete"`) {
 		t.Fatalf("append run: %d %s %s", code, out.String(), diag.String())
 	}
-	read, err := sql.Open("sqlite", filepath.Join(root, "store", "activity.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer read.Close()
 	var usage int
 	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil {
 		t.Fatal(err)
 	}
 	if usage != 2 {
 		t.Fatalf("usage=%d", usage)
+	}
+	var retained sql.NullString
+	if err := read.QueryRow(`select d.invocation_id from reconciliation_decisions d join reconciliation_publications p on p.evidence_id=d.evidence_id and p.scope_id=d.scope_id and p.candidate_set_id=d.candidate_set_id and p.context_id=d.context_id where d.evidence_id=?`, firstEvidence).Scan(&retained); err != nil {
+		// The old row can be superseded, but its replacement must still point
+		// to the paid invocation rather than inventing a free decision.
+		t.Fatal(err)
+	}
+	if retained.String != firstInvocation {
+		t.Fatalf("reused decision lost original invocation: got=%q want=%q", retained.String, firstInvocation)
 	}
 	var inputTokens, outputTokens int64
 	if err := read.QueryRow(`select sum(input_tokens),sum(output_tokens) from attribution_usage where model_id='synthetic-test'`).Scan(&inputTokens, &outputTokens); err != nil || inputTokens != 0 || outputTokens != 0 {
@@ -275,10 +311,29 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 	if len(before) != 2 {
 		t.Fatalf("expected two sealed decision indexes: count=%d", len(before))
 	}
+	var priorVersion int64
+	if err := read.QueryRow(`select version from reconciliation_publications where evidence_id=?`, firstEvidence).Scan(&priorVersion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read.Exec(`CREATE TRIGGER reject_subset_replay_update BEFORE UPDATE ON reconciliation_publications BEGIN SELECT RAISE(FAIL,'subset replay rewrote publication'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read.Exec(`CREATE TRIGGER reject_subset_replay_delete BEFORE DELETE ON reconciliation_decisions BEGIN SELECT RAISE(FAIL,'subset replay deleted decision'); END`); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	diag.Reset()
 	if code := Run(testArgs, &out, &diag); code != 0 || !strings.Contains(out.String(), `"provider_calls":0`) {
 		t.Fatalf("subset replay: %d %s %s", code, out.String(), diag.String())
+	}
+	for _, statement := range []string{`DROP TRIGGER reject_subset_replay_update`, `DROP TRIGGER reject_subset_replay_delete`} {
+		if _, err := read.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var replayVersion int64
+	if err := read.QueryRow(`select version from reconciliation_publications where evidence_id=?`, firstEvidence).Scan(&replayVersion); err != nil || replayVersion != priorVersion {
+		t.Fatalf("unchanged subset advanced publication: before=%d after=%d err=%v", priorVersion, replayVersion, err)
 	}
 	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil || usage != 2 {
 		t.Fatalf("subset replay duplicated usage: %d %v", usage, err)
@@ -289,8 +344,8 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 			t.Fatal("subset replay altered sealed original decision metadata")
 		}
 	}
-	// Only the unoffered task's provider-visible graph description changes.
-	// The case IDs, evidence, offers and journal prefix are unchanged.
+	// Changing an unrelated task's graph description must not alter the
+	// provider-visible catalog or invalidate a previously classified case.
 	if err := os.WriteFile(filepath.Join(root, "graph.json"), []byte(`{"nodes":[{"url":"https://github.com/other/repo/issues/9","body_excerpt":"unrelated"},{"url":"https://github.com/acme/other/issues/999","body_excerpt":"Revised unoffered catalog description"}],"edges":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +356,6 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changedCatalog := false
 	for _, path := range newDrafts {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -322,27 +376,20 @@ func TestAttributionRunIncrementalAppendReusesPriorCase(t *testing.T) {
 				t.Fatal("catalog-only fixture changed case identity or offers")
 			}
 		}
-		for i, task := range draft.TaskCatalog {
-			current, _ := json.Marshal(task)
-			prior, _ := json.Marshal(originalCatalog.TaskCatalog[i])
-			if string(task["id"]) == `"`+unofferedID+`"` && !bytes.Equal(current, prior) {
-				changedCatalog = true
+		for _, task := range draft.TaskCatalog {
+			if bytes.Contains(task["url"], []byte(otherURL)) {
+				t.Fatal("unrelated task appeared after graph-only edit")
 			}
 		}
 	}
-	if !changedCatalog {
-		t.Fatal("fixture did not change provider-visible unoffered description")
+	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil || usage != 2 {
+		t.Fatalf("unrelated graph edit usage=%d err=%v; code=%d out=%s diag=%s", usage, err, code, out.String(), diag.String())
 	}
-	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil || usage != 3 {
-		t.Fatalf("catalog edit usage=%d err=%v; code=%d out=%s diag=%s", usage, err, code, out.String(), diag.String())
-	}
-	// The test provider consumes a fixture, not an external provider call;
-	// the third durable invocation above proves the changed catalog was rerun.
-	if code != 0 || !strings.Contains(out.String(), `"provider_cases":2`) || !strings.Contains(out.String(), `"provider_calls":0`) {
-		t.Fatalf("unoffered catalog edit synthetic publication failed: %d %s %s", code, out.String(), diag.String())
+	if code != 0 || !strings.Contains(out.String(), `"provider_cases":0`) || !strings.Contains(out.String(), `"provider_calls":0`) {
+		t.Fatalf("unrelated graph edit reclassified existing cases: %d %s %s", code, out.String(), diag.String())
 	}
 	remaining, err := os.ReadDir(indexDir)
-	if err != nil || len(remaining) < 1027 {
+	if err != nil || len(remaining) < 1026 {
 		t.Fatalf("historical indexes or sealed decision discarded: count=%d err=%v", len(remaining), err)
 	}
 }

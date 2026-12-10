@@ -96,6 +96,14 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := AttributionRunPreparation{DB: filepath.Join(storeDir, "activity.sqlite"), Directory: export, StorageLogin: "tester", Destination: "local:fixture", ActorKind: "human", ActorID: "github:123", AttestUnfiltered: true, SourceMap: sourceMap, IdentityKey: put("identity.key", "synthetic-identity-key"), AliasKey: put("alias.key", "synthetic-alias-key"), HermesState: state, Graph: put("graph.json", `{"nodes":[],"edges":[]}`), Output: filepath.Join(private, "prepared")}
+	withoutHermes := config
+	withoutHermes.HermesState = ""
+	if _, err := PrepareAttributionRun(context.Background(), withoutHermes); err == nil || !strings.Contains(err.Error(), "selected Hermes state mismatch") {
+		t.Fatalf("selected Hermes without state was not rejected before writes: %v", err)
+	}
+	if _, err := os.Lstat(withoutHermes.Output); !os.IsNotExist(err) {
+		t.Fatalf("selected Hermes without state created output: %v", err)
+	}
 	prepared, err := PrepareAttributionRun(context.Background(), config)
 	if err != nil || prepared.DB != config.DB || prepared.Reused || prepared.Records != 1 || prepared.Sources != 2 || prepared.Indexed != 1 {
 		t.Fatalf("initial preparation: result=%+v err=%v", prepared, err)

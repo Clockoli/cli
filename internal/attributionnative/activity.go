@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -307,11 +308,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		return result, err
 	}
 	defer index.Close()
-	state, err := readOnly(c.HermesState, immutableState)
-	if err != nil {
-		return result, err
-	}
-	defer state.Close()
+
 	sources := map[string]source{}
 	rows, err := index.QueryContext(ctx, "select source_id,agent,title,source_fingerprint from sources")
 	if err != nil {
@@ -405,33 +402,47 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		}
 	}
 	hermesNative := map[string]string{}
+	hasHermes := false
 	for sid, entry := range inventory {
+		if entry.Agent == "hermes" {
+			hasHermes = true
+		}
 		if entry.Agent == "hermes" && entry.NativeSessionID != "" {
 			hermesNative[entry.NativeSessionID] = sid
 		}
 	}
+	if hasHermes && c.HermesState == "" {
+		return result, errors.New("selected Hermes state mismatch")
+	}
 	origin := map[string]string{}
-	stateRows, err := state.QueryContext(ctx, "select id,coalesce(created_source,\"legacy_null\") from sessions where started_at<?", float64(cutoff.UnixMilli())/1000)
-	if err != nil {
-		return result, err
-	}
-	for stateRows.Next() {
-		var id, kind string
-		if err = stateRows.Scan(&id, &kind); err != nil {
-			break
+	if len(hermesNative) != 0 {
+		state, err := readOnly(c.HermesState, immutableState)
+		if err != nil {
+			return result, err
 		}
-		if sid, ok := hermesNative[id]; ok {
-			origin[sid] = kind
+		defer state.Close()
+		stateRows, err := state.QueryContext(ctx, "select id,coalesce(created_source,\"legacy_null\") from sessions where started_at<?", float64(cutoff.UnixMilli())/1000)
+		if err != nil {
+			return result, err
 		}
+		for stateRows.Next() {
+			var id, kind string
+			if err = stateRows.Scan(&id, &kind); err != nil {
+				break
+			}
+			if sid, ok := hermesNative[id]; ok {
+				origin[sid] = kind
+			}
+		}
+		if err == nil {
+			err = stateRows.Err()
+		}
+		stateRows.Close()
+		if err != nil {
+			return result, err
+		}
+		counts["hermes_session_origin_rows"] = len(origin)
 	}
-	if err == nil {
-		err = stateRows.Err()
-	}
-	stateRows.Close()
-	if err != nil {
-		return result, err
-	}
-	counts["hermes_session_origin_rows"] = len(origin)
 	f, err := os.OpenFile(c.Output, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return result, err

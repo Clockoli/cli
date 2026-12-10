@@ -1,0 +1,240 @@
+package clockoli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionsource"
+)
+
+// Completion files are immutable and create-once. Their names bind the time
+// snapshot, provider configuration, source cursor, and native session; a failed
+// run cannot claim completion, even when it offered no model cases.
+const automaticMatchingProgressVersion = "matching-progress-v1"
+
+type automaticProgress struct {
+	root, context string
+	fingerprints  map[string]string
+	sourceInputs  map[string]string
+	store         *activitystore.Store
+}
+
+func newAutomaticProgress(ctx context.Context, root string, scope any, allowed map[string]bool, hermesState string) (*automaticProgress, error) {
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(raw)
+	p := &automaticProgress{root: filepath.Join(root, "matching-progress"), context: hex.EncodeToString(digest[:]), fingerprints: map[string]string{}, sourceInputs: map[string]string{}}
+	store, err := activitystore.OpenExisting(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			store.Close()
+		}
+	}()
+	for key := range allowed {
+		sep := -1
+		for i := range key {
+			if key[i] == 0 {
+				sep = i
+				break
+			}
+		}
+		if sep < 1 {
+			return nil, errors.New("invalid source identity")
+		}
+		harness, path := key[:sep], key[sep+1:]
+		typ := "jsonl"
+		if harness == "hermes" || harness == "opencode" {
+			typ = "sqlite"
+		}
+		id, e := store.SourceID(harness, typ, path)
+		if e != nil {
+			return nil, e
+		}
+		cursor, ok, e := store.Cursor(ctx, id)
+		if e != nil || !ok || cursor.Status != "complete" {
+			return nil, errors.New("source cursor changed")
+		}
+		fingerprint, e := store.SourceMatchingFingerprint(ctx, id, cursor)
+		if e != nil {
+			return nil, e
+		}
+		input, e := json.Marshal(cursor)
+		if e != nil {
+			return nil, e
+		}
+		if harness == "opencode" {
+			// SQLite may rewrite earlier pages without advancing the collector
+			// cursor; bind the physical main/WAL bytes as well.
+			for _, suffix := range []string{"", "-wal"} {
+				physical, hashErr := runPreparationHash(path + suffix)
+				if hashErr != nil {
+					if suffix == "-wal" && errors.Is(hashErr, os.ErrNotExist) {
+						continue
+					}
+					return nil, hashErr
+				}
+				input = append(input, physical...)
+			}
+		}
+		inputHash := sha256.Sum256(input)
+		p.sourceInputs[key] = hex.EncodeToString(inputHash[:])
+		body := []byte(fingerprint + p.sourceInputs[key])
+		h := sha256.Sum256(body)
+		p.fingerprints[key] = hex.EncodeToString(h[:])
+	}
+	if hermesState != "" {
+		fingerprint, e := runPreparationHash(hermesState)
+		if e != nil {
+			return nil, e
+		}
+		p.fingerprints["hermes\x00"] = fingerprint
+		p.sourceInputs["hermes\x00"] = fingerprint
+	}
+	p.store = store
+	keep = true
+	return p, nil
+}
+
+func (p *automaticProgress) close() {
+	if p != nil && p.store != nil {
+		p.store.Close()
+	}
+}
+
+func (p *automaticProgress) name(e attributionsource.Entry) (string, error) {
+	fingerprint, ok := p.fingerprints[e.Agent+"\x00"+e.SourcePath]
+	if !ok {
+		return "", errors.New("source absent from completed cursor inventory")
+	}
+	native := e.NativeSessionID
+	if e.Agent == "codex" || e.Agent == "claude" {
+		native = ""
+	} // verified complete source cursor binds the single native session
+	body, err := json.Marshal([]string{p.context, e.Agent, e.SourcePath, native, fingerprint})
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(body)
+	return filepath.Join(p.root, hex.EncodeToString(h[:])+".done"), nil
+}
+
+func (p *automaticProgress) done(e attributionsource.Entry) (bool, error) {
+	if dir, err := os.Lstat(p.root); err == nil {
+		if !dir.IsDir() || dir.Mode().Perm() != 0700 {
+			return false, errors.New("unsafe completion directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	name, err := p.name(e)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != 1 {
+		return false, errors.New("unsafe completion marker")
+	}
+	body, err := os.ReadFile(name)
+	if err != nil || string(body) != "1" {
+		return false, errors.New("invalid completion marker")
+	}
+	store := p.store
+	if store == nil {
+		store, err = activitystore.OpenExisting(context.Background(), activitystore.Options{DBPath: filepath.Join(filepath.Dir(p.root), "activity.sqlite"), ConfigDir: filepath.Dir(p.root)})
+		if err != nil {
+			return false, err
+		}
+		defer store.Close()
+	}
+	return store.AutomaticCompletion(context.Background(), filepath.Base(name[:len(name)-len(".done")]))
+}
+
+func (p *automaticProgress) commit(entries map[string]attributionsource.Entry) error {
+	if err := os.Mkdir(p.root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	info, err := os.Lstat(p.root)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return errors.New("unsafe completion directory")
+	}
+	for _, e := range entries {
+		name, err := p.name(e)
+		if err != nil {
+			return err
+		}
+		if done, err := p.done(e); err != nil {
+			return err
+		} else if done {
+			continue
+		}
+		root := filepath.Dir(p.root)
+		store, err := activitystore.OpenExistingWritable(context.Background(), activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+		if err != nil {
+			return err
+		}
+		marker := filepath.Base(name[:len(name)-len(".done")])
+		err = store.CommitAutomaticCompletion(context.Background(), marker)
+		if closeErr := store.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		// A restored DB can have an older valid file; after committing the DB
+		// marker it is once again complete, without replacing the file.
+		if done, err := p.done(e); err != nil {
+			return err
+		} else if done {
+			continue
+		}
+		f, err := os.CreateTemp(p.root, ".completion-*")
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		_, err = f.Write([]byte("1"))
+		if err == nil {
+			err = f.Sync()
+		}
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			err = os.Link(tmp, name)
+		}
+		removeErr := os.Remove(tmp)
+		if errors.Is(err, os.ErrExist) {
+			if done, checkErr := p.done(e); checkErr != nil || !done {
+				return errors.New("completion marker conflict")
+			}
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+		if removeErr != nil {
+			return removeErr
+		}
+	}
+	dir, err := os.Open(p.root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}

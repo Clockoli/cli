@@ -170,4 +170,15 @@ func TestBuildSyntheticLineageAndSourceGates(t *testing.T) {
 	if _, e = Build(context.Background(), cfg); e == nil {
 		t.Fatal("create-once output overwritten")
 	}
+	inv["hermes"] = inventoryEntry{Agent: "hermes"}
+	inv["sub"] = inventoryEntry{Agent: "hermes"}
+	encoded, _ = json.Marshal(inv)
+	if e = os.WriteFile(invPath, encoded, 0600); e != nil {
+		t.Fatal(e)
+	}
+	cfg.HermesState = ""
+	cfg.Output = filepath.Join(dir, "missing-hermes.sqlite")
+	if _, e = Build(context.Background(), cfg); e == nil {
+		t.Fatal("Hermes inventory without native session IDs bypassed the required state")
+	}
 }

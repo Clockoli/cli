@@ -34,6 +34,9 @@ func TestAutomaticSyncScopeRejectsIncompleteAndAmbiguousTransport(t *testing.T) 
 }
 
 func TestSyncMissingBridgeDoesNotInvokeProvider(t *testing.T) {
+	previous := attributionBridgeWait
+	attributionBridgeWait = 40 * time.Millisecond
+	defer func() { attributionBridgeWait = previous }()
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -77,5 +80,11 @@ func TestSyncMissingBridgeDoesNotInvokeProvider(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(base, "clockoli", "bridge", "request.json")); err != nil {
 		t.Fatalf("bridge request not persisted: %v", err)
+	}
+}
+
+func TestAttributionBridgeWaitAllowsWorkerAlarmAndSnapshot(t *testing.T) {
+	if attributionBridgeWait < 2*time.Minute {
+		t.Fatal("bridge deadline cannot cover a worker alarm and full time snapshot")
 	}
 }

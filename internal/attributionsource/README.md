@@ -1,6 +1,6 @@
 # Frozen source-index port
 
-`Build(ctx, Config)` ports the frozen `build_index.py` source population, UTC cutoff, JSONL/Hermes SQLite extraction, lineage and copied-message classification, sanitization, HMAC identity, FTS5 schema, and metadata-only title index. It does not select candidates from Gold labels or call a model. All three inputs (source-map JSON, identity key, Hermes state) and both new output paths must be supplied explicitly; existing outputs are never overwritten. Outputs are private SQLite files (`0600`), and failed builds remove partial outputs.
+`Build(ctx, Config)` ports the frozen `build_index.py` source population, UTC cutoff, JSONL/Hermes SQLite extraction, lineage and copied-message classification, sanitization, HMAC identity, FTS5 schema, and metadata-only title index. It does not select candidates from Gold labels or call a model. The source map and identity key, plus both new output paths, must be supplied explicitly. Hermes state is required only if the map selects Hermes; existing outputs are never overwritten. Outputs are private SQLite files (`0600`), and failed builds remove partial outputs.
 
 The source-map format is an object keyed by private source ID; values carry `agent` plus `source_path` for Codex/Claude, or `native_session_id` for Hermes. The state database is opened read-only. No private input paths, key material, or source records are included in this package.
 

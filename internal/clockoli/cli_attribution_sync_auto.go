@@ -12,9 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"time"
 
+	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionprovider"
+	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/internal/clockolitime"
 	"github.com/Clockoli/cli/pkg/ai"
 	"github.com/pelletier/go-toml/v2"
@@ -145,7 +149,13 @@ func automaticHermesState(ctx context.Context, root string, sources []ai.LocalAc
 	return state, nil
 }
 
+var selectedHermesState = automaticHermesState
+
 func runAutomaticAttributionSync(t clockolitime.TransportSnapshot, consentPath string, out, diag io.Writer) int {
+	return runAutomaticAttributionSyncSelected(t, consentPath, collectionReport{}, map[string]bool{"codex": true, "claude": true, "hermes": true, "opencode": true}, 0, out, diag)
+}
+
+func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, consentPath string, collected collectionReport, selected map[string]bool, deferred int, out, diag io.Writer) int {
 	partial := func(reason string) int {
 		return attributionResult(out, diag, attributionSyncReport("partial", reason), 1)
 	}
@@ -154,18 +164,157 @@ func runAutomaticAttributionSync(t clockolitime.TransportSnapshot, consentPath s
 		return partial("time_scope_ambiguous")
 	}
 	root := filepath.Dir(consentPath)
-	hermesSources, err := ai.LocalHermesSQLiteSources(context.Background())
-	if err != nil {
-		return partial("hermes_discovery_unavailable")
+	if len(selected) == 0 {
+		return automaticDeferredSyncReport(out, deferred)
 	}
-	// Never substitute an empty placeholder for a discovered live database.
-	state, err := automaticHermesState(context.Background(), root, hermesSources, ai.LocalHermesSQLiteSources)
-	if err != nil {
-		return partial("sealed_hermes_unavailable")
+	allowed := map[string]bool(nil)
+	if len(collected.Harnesses) != 0 {
+		var excluded int
+		allowed, excluded, err = automaticSelectedCursors(context.Background(), root, collected, selected)
+		if err != nil {
+			return partial("source_selection_changed")
+		}
+		deferred += excluded
+		for harness := range selected {
+			found := false
+			for key := range allowed {
+				if strings.HasPrefix(key, harness+"\x00") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				delete(selected, harness)
+			}
+		}
+		if len(selected) == 0 {
+			return automaticDeferredSyncReport(out, deferred)
+		}
 	}
-	inventory, err := automaticAttributionSourceMap(context.Background(), state)
+	var hermesSources []ai.LocalActivitySource
+	if selected["hermes"] {
+		hermesSources, err = ai.LocalHermesSQLiteSources(context.Background())
+		if err != nil {
+			return partial("hermes_discovery_unavailable")
+		}
+	}
+	state := ""
+	if len(hermesSources) != 0 && selected["hermes"] {
+		// A present but incomplete source is retryable; never represent it
+		// with an empty synthetic state or mark it complete.
+		state, err = selectedHermesState(context.Background(), root, hermesSources, ai.LocalHermesSQLiteSources)
+		if err != nil {
+			// A complete collector cursor does not prove that a bounded, sealed
+			// matching snapshot can be made. Defer only Hermes, never publish it
+			// as an empty or complete selected source.
+			for key := range allowed {
+				if strings.HasPrefix(key, "hermes\x00") {
+					delete(allowed, key)
+				}
+			}
+			delete(selected, "hermes")
+			deferred += len(hermesSources)
+			state = ""
+			if len(selected) == 0 {
+				return automaticDeferredSyncReport(out, deferred)
+			}
+		}
+	} else if selected["hermes"] && len(hermesSources) == 0 {
+		// Absence is checked again before building a source map, but creates
+		// no on-disk substitute for a real Hermes history.
+		again, e := ai.LocalHermesSQLiteSources(context.Background())
+		if e != nil || len(again) != 0 {
+			return partial("hermes_discovery_changed")
+		}
+	}
+	// Bind completion to the validated time catalog and inference identity, not
+	// to the transport generation directory (which can change on replay).
+	model, err := automaticCodexModel()
+	if err != nil {
+		return partial("codex_model_unavailable")
+	}
+	executable, err := exec.LookPath("codex")
+	if err != nil {
+		return partial("codex_cli_unavailable")
+	}
+	executable, err = filepath.Abs(executable)
+	if err != nil {
+		return partial("codex_cli_unavailable")
+	}
+	progressScope := automaticMatchingProgressScope(t, c, executable, model)
+	var progress *automaticProgress
+	if allowed != nil {
+		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		if err != nil {
+			return partial("source_selection_changed")
+		}
+		defer progress.close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), automaticSourceMapDeadline)
+	defer cancel()
+	// Completion markers, not a UTC-day shift, advance the backlog after a
+	// successful publication. Keep the old shift only for diagnostic callers.
+	shift := int((time.Now().UTC().Unix() / 86400) * 32)
+	var completed func(attributionsource.Entry) (bool, error)
+	if progress != nil {
+		completed = progress.done
+	}
+	oversized := false
+	for key := range allowed {
+		parts := strings.SplitN(key, "\x00", 2)
+		if len(parts) == 2 {
+			info, e := os.Stat(parts[1])
+			if e == nil && (parts[0] == "codex" || parts[0] == "claude") && info.Size() > 1<<20 || e == nil && parts[0] == "opencode" && info.Size() > 8<<20 {
+				oversized = true
+			}
+		}
+	}
+	if state != "" {
+		if info, e := os.Stat(state); e == nil && info.Size() > 8<<20 {
+			oversized = true
+		}
+	}
+	inventory, extra, err := automaticSelectedSourceMapProgress(ctx, state, 32<<20, selected, 32, allowed, shift, completed)
+	deferred += extra
+	if err == nil && len(inventory) == 0 && deferred == 0 && progress != nil && len(allowed) != 0 {
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		if e != nil || !reflect.DeepEqual(again, allowed) {
+			return partial("source_selection_changed")
+		}
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		if e != nil || !reflect.DeepEqual(fresh.fingerprints, progress.fingerprints) {
+			fresh.close()
+			return partial("source_selection_changed")
+		}
+		fresh.close()
+		sealed, e := clockolitime.LoadTransport(filepath.Dir(t.Directory), filepath.Base(t.Directory))
+		if e != nil || !reflect.DeepEqual(sealed, t) {
+			return partial("time_snapshot_changed")
+		}
+		return attributionRunReport(out, "complete", 0, "", 0, 0)
+	}
+	if err == nil && len(inventory) == 0 && deferred > 0 {
+		reason := "sources_deferred_retryable"
+		if oversized {
+			reason = "source_exceeds_matching_budget"
+		}
+		return automaticIdleDeferredSyncReport(out, deferred, reason)
+	}
 	if err != nil || len(inventory) == 0 {
 		return partial("source_map_incomplete")
+	}
+	hermesSelected := false
+	for _, entry := range inventory {
+		hermesSelected = hermesSelected || entry.Agent == "hermes"
+	}
+	if !hermesSelected {
+		state = ""
+	}
+	if len(collected.Harnesses) != 0 {
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		if e != nil || !reflect.DeepEqual(again, allowed) {
+			return partial("source_selection_changed")
+		}
 	}
 	raw, err := json.Marshal(inventory)
 	if err != nil {
@@ -179,18 +328,6 @@ func runAutomaticAttributionSync(t clockolitime.TransportSnapshot, consentPath s
 	graph, err := automaticPrivateInput(root, "empty-graph.json", []byte(`{"nodes":[],"edges":[]}`))
 	if err != nil {
 		return partial("graph_unavailable")
-	}
-	executable, err := exec.LookPath("codex")
-	if err != nil {
-		return partial("codex_cli_unavailable")
-	}
-	executable, err = filepath.Abs(executable)
-	if err != nil {
-		return partial("codex_cli_unavailable")
-	}
-	model, err := automaticCodexModel()
-	if err != nil {
-		return partial("codex_model_unavailable")
 	}
 	// Replay the sealed completion immediately before handing its directory to
 	// the advanced run's own complete-snapshot validator.
@@ -208,6 +345,174 @@ func runAutomaticAttributionSync(t clockolitime.TransportSnapshot, consentPath s
 	c.cacheRoot = filepath.Join(root, "cache")
 	c.codexExecutable = executable
 	c.codexModel = model
-	args := []string{"--db", c.prepare.DB, "--directory", c.prepare.Directory, "--source-map", c.prepare.SourceMap, "--identity-key", c.prepare.IdentityKey, "--alias-key", c.prepare.AliasKey, "--hermes-state", c.prepare.HermesState, "--graph", c.prepare.Graph, "--cache-root", c.cacheRoot, "--storage-login", c.prepare.StorageLogin, "--destination", c.prepare.Destination, "--actor-kind", c.prepare.ActorKind, "--actor-id", c.prepare.ActorID, "--cohort-start-utc", c.prepare.CohortStartUTC, "--cutoff-utc", c.prepare.CutoffUTC, "--complete", "--attest-unfiltered", "--provider", "codex", "--codex-executable", c.codexExecutable, "--codex-model", c.codexModel}
-	return runAttributionRun(args, out, diag)
+	args := []string{"--db", c.prepare.DB, "--directory", c.prepare.Directory, "--source-map", c.prepare.SourceMap, "--identity-key", c.prepare.IdentityKey, "--alias-key", c.prepare.AliasKey, "--graph", c.prepare.Graph, "--cache-root", c.cacheRoot, "--storage-login", c.prepare.StorageLogin, "--destination", c.prepare.Destination, "--actor-kind", c.prepare.ActorKind, "--actor-id", c.prepare.ActorID, "--cohort-start-utc", c.prepare.CohortStartUTC, "--cutoff-utc", c.prepare.CutoffUTC, "--complete", "--attest-unfiltered", "--provider", "codex", "--codex-executable", c.codexExecutable, "--codex-model", c.codexModel}
+	if state == "" && selected["hermes"] && len(hermesSources) == 0 {
+		again, e := ai.LocalHermesSQLiteSources(context.Background())
+		if e != nil || len(again) != 0 {
+			return partial("hermes_discovery_changed")
+		}
+	}
+	if state != "" {
+		args = append(args, "--hermes-state", state)
+	}
+	if len(collected.Harnesses) != 0 {
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		if e != nil || !reflect.DeepEqual(again, allowed) {
+			return partial("source_selection_changed")
+		}
+	}
+	if state != "" && ai.CheckHermesSourceSealed(state) != nil {
+		return partial("sealed_hermes_unavailable")
+	}
+	if again, _, e := automaticSelectedSourceMapProgress(context.Background(), state, 32<<20, selected, 32, allowed, shift, completed); e != nil || !reflect.DeepEqual(again, inventory) {
+		return partial("source_map_changed")
+	}
+	var result bytes.Buffer
+	code := runAttributionRun(args, &result, diag)
+	if code != 0 {
+		_, _ = out.Write(result.Bytes())
+		return code
+	}
+	var report map[string]any
+	if json.Unmarshal(result.Bytes(), &report) != nil || report["state"] != "complete" {
+		_, _ = out.Write(result.Bytes())
+		return code
+	}
+	if progress != nil {
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		if e != nil || !reflect.DeepEqual(again, allowed) {
+			return partial("source_selection_changed")
+		}
+		verified, _, e := automaticSelectedSourceMapProgress(context.Background(), state, 32<<20, selected, 32, allowed, shift, completed)
+		if e != nil || !reflect.DeepEqual(verified, inventory) {
+			return partial("source_map_changed")
+		}
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		if e != nil || !reflect.DeepEqual(fresh.sourceInputs, progress.sourceInputs) {
+			fresh.close()
+			return partial("source_selection_changed")
+		}
+		// Preparation may have indexed this very source or imported the task
+		// catalog. Mark only the post-publication keyed index/revision state;
+		// the source inputs themselves must still match the pre-run seal.
+		e = fresh.commit(inventory)
+		fresh.close()
+		if e != nil {
+			return partial("matching_progress_unavailable")
+		}
+	}
+	if deferred == 0 {
+		_, _ = out.Write(result.Bytes())
+		return code
+	}
+	if oversized {
+		report["reason"] = "source_exceeds_matching_budget"
+	} else {
+		report["reason"] = "sources_deferred_retryable"
+	}
+	report["state"] = "partial"
+	report["deferred_sources"] = deferred
+	if json.NewEncoder(out).Encode(report) != nil {
+		return 1
+	}
+	return 1
+}
+
+func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attributionRunFlags, executable, model string) []any {
+	return []any{automaticMatchingProgressVersion, t.Snapshot, t.Repository, t.Actors, c.prepare.CohortStartUTC, c.prepare.CutoffUTC, executable, model, portAlgorithmVersion, portPromptVersion}
+}
+
+func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string) int {
+	if json.NewEncoder(out).Encode(struct {
+		State           string `json:"state"`
+		Reason          string `json:"reason"`
+		ProviderCases   int    `json:"provider_cases"`
+		ProviderCalls   int    `json:"provider_calls"`
+		Published       int    `json:"published_decisions"`
+		DeferredSources int    `json:"deferred_sources"`
+	}{"partial", reason, 0, 0, 0, deferred}) != nil {
+		return 1
+	}
+	return 1
+}
+
+func automaticDeferredSyncReport(out io.Writer, deferred int) int {
+	if json.NewEncoder(out).Encode(struct {
+		attributionReport
+		DeferredSources int `json:"deferred_sources"`
+	}{attributionSyncReport("partial", "sources_deferred_retryable"), deferred}) != nil {
+		return 1
+	}
+	return 1
+}
+
+// A readable source map is not proof that each source was collected completely.
+func automaticSelectedCursors(ctx context.Context, root string, report collectionReport, selected map[string]bool) (map[string]bool, int, error) {
+	allowed := map[string]bool{}
+	deferred := 0
+	store, err := activitystore.OpenExisting(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer store.Close()
+	for _, item := range report.Harnesses {
+		if !selected[item.Harness] {
+			continue
+		}
+		var sources []ai.LocalActivitySource
+		switch item.Harness {
+		case "hermes":
+			sources, err = ai.LocalHermesSQLiteSources(ctx)
+		case "codex":
+			sources, err = ai.LocalCodexSources(ctx)
+		case "claude":
+			sources, err = ai.LocalClaudeSources(ctx)
+		case "opencode":
+			sources, err = ai.LocalOpenCodeSQLiteSources(ctx)
+			if err == nil {
+				var legacy []ai.LocalActivitySource
+				legacy, err = ai.LocalOpenCodeFileSources(ctx)
+				sources = append(sources, legacy...)
+			}
+		}
+		if err != nil {
+			return nil, 0, errors.New("selected discovery changed")
+		}
+		// A newly appearing source has no committed cursor and is deferred;
+		// one vanishing since the collection report is also deferred rather
+		// than erasing its earlier decisions or blocking other sources.
+		if len(sources) < item.Sources {
+			deferred += item.Sources - len(sources)
+		}
+		for _, source := range sources {
+			id, e := store.SourceID(source.Harness, source.Type, source.Path)
+			if e != nil {
+				return nil, 0, e
+			}
+			cursor, ok, e := store.Cursor(ctx, id)
+			if e != nil {
+				return nil, 0, e
+			}
+			if !ok || cursor.Status != "complete" {
+				// One source can change after the collector's aggregate report.
+				// Do not admit it, but let other exact complete cursors proceed.
+				deferred++
+				continue
+			}
+			if source.Type == "jsonl" {
+				info, e := os.Stat(source.Path)
+				if e != nil || !info.Mode().IsRegular() || info.Size() != cursor.SourceSize || cursor.Offset != info.Size() {
+					deferred++
+					continue
+				}
+				digest, e := runPreparationHash(source.Path)
+				if e != nil || digest != cursor.Fingerprint {
+					deferred++
+					continue
+				}
+			}
+			allowed[source.Harness+"\x00"+source.Path] = true
+		}
+	}
+	return allowed, deferred, nil
 }

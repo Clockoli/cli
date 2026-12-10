@@ -100,4 +100,13 @@ func TestBuildSyntheticCorpus(t *testing.T) {
 	if _, e = Build(context.Background(), c); e == nil {
 		t.Fatal("builder overwrote existing corpus")
 	}
+	raw, _ = json.Marshal(map[string]any{sid: map[string]any{"agent": "codex", "source_path": source}, "Hmissing": map[string]any{"agent": "hermes"}})
+	if e = os.WriteFile(inventory, raw, 0600); e != nil {
+		t.Fatal(e)
+	}
+	c.HermesState = ""
+	c.Output = filepath.Join(dir, "missing-hermes.sqlite")
+	if _, e = Build(context.Background(), c); e == nil {
+		t.Fatal("Hermes inventory without a native session ID bypassed the required state")
+	}
 }

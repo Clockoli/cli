@@ -172,6 +172,11 @@ type ReconciliationCursor struct {
 	EvidenceID    string `json:"-"`
 }
 
+func (*Store) AutomaticCompletion(context.Context, string) (bool, error) {
+	return false, errUnsupported
+}
+func (*Store) CommitAutomaticCompletion(context.Context, string) error { return errUnsupported }
+
 func (*Store) ReadReconciliationCursor(context.Context, string) (ReconciliationCursor, bool, error) {
 	return ReconciliationCursor{}, false, errUnsupported
 }
@@ -186,6 +191,9 @@ func (*Store) PublishReconciliationBatch(context.Context, string, []Reconciliati
 	return errUnsupported
 }
 func (*Store) PublishReconciliationCandidateSet(context.Context, ReconciliationCandidateSet) error {
+	return errUnsupported
+}
+func (*Store) PublishReconciliationCandidateSets(context.Context, []ReconciliationCandidateSet) error {
 	return errUnsupported
 }
 func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
@@ -209,6 +217,9 @@ func (*Store) TimeScopeRevision(context.Context, string) (int64, bool, error) {
 }
 func (*Store) AckReconciledTimeInvalidations(context.Context, string, int64, string, CursorState) error {
 	return errUnsupported
+}
+func (*Store) SourceMatchingFingerprint(context.Context, string, CursorState) (string, error) {
+	return "", errUnsupported
 }
 func (*Store) ListReconciliationObservations(context.Context, int64, string, int) ([]ReconciliationObservation, error) {
 	return nil, errUnsupported

@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-
 	"io"
 	"os"
 	"path/filepath"
@@ -121,8 +120,15 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 		h.Write([]byte{0})
 		h.Write([]byte(field))
 	}
-	for _, path := range []string{c.SourceMap, c.IdentityKey, c.AliasKey, c.HermesState, c.Graph} {
+	for _, path := range []string{c.SourceMap, c.IdentityKey, c.AliasKey, c.Graph} {
 		digest, err := runPreparationHash(path)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(digest))
+	}
+	if c.HermesState != "" {
+		digest, err := runPreparationHash(c.HermesState)
 		if err != nil {
 			return "", err
 		}
@@ -329,18 +335,17 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	if ctx == nil || !c.AttestUnfiltered || !safeImportScopeValue(c.Destination, 2048) || !safeImportScopeValue(c.ActorKind, 96) || !safeImportScopeValue(c.ActorID, 256) || c.StorageLogin == "" {
 		return fail("complete scope attestation required")
 	}
-	for _, path := range []string{c.DB, c.Directory, c.SourceMap, c.IdentityKey, c.AliasKey, c.HermesState, c.Graph, c.Output} {
+	for _, path := range []string{c.DB, c.Directory, c.SourceMap, c.IdentityKey, c.AliasKey, c.Graph, c.Output} {
 		if !filepath.IsAbs(path) {
 			return fail("absolute inputs and output required")
 		}
 	}
+	if c.HermesState != "" && !filepath.IsAbs(c.HermesState) {
+		return fail("absolute Hermes state required")
+	}
 	parent, err := os.Lstat(filepath.Dir(c.Output))
 	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
 		return fail("owner-only output parent required")
-	}
-	initialState, err := sealedHermesDigest(c.HermesState)
-	if err != nil {
-		return fail("sealed Hermes state required")
 	}
 	snapshot, err := clockolitime.LoadDirectory(c.Directory, c.StorageLogin, clockolitime.Complete)
 	if err != nil {
@@ -397,6 +402,16 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 			hermes = true
 		default:
 			return fail("unsupported selected source")
+		}
+	}
+	if hermes && c.HermesState == "" {
+		return fail("selected Hermes state mismatch")
+	}
+	initialState := ""
+	if c.HermesState != "" {
+		initialState, err = sealedHermesDigest(c.HermesState)
+		if err != nil {
+			return fail("sealed Hermes state required")
 		}
 	}
 	input, err := runPreparationInputs(snapshot, c, inventory)
@@ -610,8 +625,10 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	if err != nil || current != input {
 		return fail("source inputs changed during preparation")
 	}
-	if currentState, err := sealedHermesDigest(c.HermesState); err != nil || currentState != initialState {
-		return fail("Hermes state changed during preparation")
+	if c.HermesState != "" {
+		if currentState, err := sealedHermesDigest(c.HermesState); err != nil || currentState != initialState {
+			return fail("Hermes state changed during preparation")
+		}
 	}
 	again, err := clockolitime.LoadDirectory(c.Directory, c.StorageLogin, clockolitime.Complete)
 	if err != nil {
