@@ -33,8 +33,9 @@ func automaticAttributionSourceMap(ctx context.Context, hermesState string) (map
 	return automaticAttributionSourceMapWithBudget(ctx, hermesState, automaticSourceMapWorkLimit)
 }
 
-// Charge a conservative multiple of source size before each read: resumed
-// reads re-scan prefixes. The budget argument is a deterministic test seam.
+// JSONL reads charge a conservative multiple of source size: resumed reads
+// re-scan prefixes. SQLite readers bound projected native rows independently
+// of physical file size. The budget argument is a deterministic test seam.
 func automaticAttributionSourceMapWithBudget(ctx context.Context, hermesState string, remaining int64) (map[string]attributionsource.Entry, error) {
 	out, _, err := automaticSelectedSourceMap(ctx, hermesState, remaining, nil, 0)
 	return out, err
@@ -281,19 +282,17 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				if e != nil || !info.Mode().IsRegular() {
 					return nil, 0, errAutomaticSourceMap
 				}
-				if info.Size() > remaining/4 {
-					deferred++
-					continue
-				}
 			}
 			if source.Harness != "opencode" || source.Type != "sqlite" || !filepath.IsAbs(source.Path) || ctx.Err() != nil {
 				return nil, 0, errAutomaticSourceMap
 			}
 			info, statErr := os.Stat(source.Path)
-			if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > remaining/4 {
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 				return nil, 0, errAutomaticSourceMap
 			}
-			remaining -= 4 * info.Size()
+			// The pinned native reader bounds projected metadata and selected text.
+			// SQLite's main file can contain unrelated pages, so charging its entire
+			// physical size permanently defers otherwise readable observations.
 			snapshot, readErr := attributionopencode.Read(ctx, source.Path)
 			if readErr != nil {
 				return nil, 0, errAutomaticSourceMap
@@ -337,13 +336,11 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || ctx.Err() != nil {
 			return nil, 0, errAutomaticSourceMap
 		}
-		if selected != nil && limit > 0 && (len(out) >= limit || info.Size() > remaining/4) {
+		if selected != nil && limit > 0 && len(out) >= limit {
 			return out, deferred + 1, nil
 		}
-		if info.Size() > remaining/4 {
-			return nil, 0, errAutomaticSourceMap
-		}
-		remaining -= 4 * info.Size()
+		// StreamLocalHermesSnapshot projects bounded native pages. A byte cap on
+		// the sealed file would exclude unrelated SQLite pages indefinitely.
 		err = ai.StreamLocalHermesSnapshot(ctx, hermesState, nil, func(page []ai.LocalHermesSessionRow) error {
 			for _, r := range page {
 				entry := attributionsource.Entry{Agent: "hermes", NativeSessionID: r.ID}

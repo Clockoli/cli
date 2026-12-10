@@ -29,7 +29,13 @@ import (
 
 // Config does not discover source files, Gold references, or tasks. Output and
 // TitlesOutput must not exist. The identity key and source-map remain private.
-type Config struct{ SourceMap, IdentityKey, HermesState, Output, TitlesOutput, CutoffUTC string }
+type Config struct {
+	SourceMap, IdentityKey, HermesState, Output, TitlesOutput, CutoffUTC string
+	// HermesLive opts into a bounded, WAL-visible read transaction on HermesState.
+	// The frozen/offline path remains the default.
+	HermesLive     bool
+	CohortStartUTC string
+}
 type Entry struct {
 	Agent           string `json:"agent"`
 	SourcePath      string `json:"source_path"`
@@ -606,6 +612,9 @@ func Build(ctx context.Context, c Config) (Result, error) {
 // BuildSealed reads a caller-verified, sidecar-free Hermes snapshot without
 // creating SQLite WAL/SHM sidecars. It preserves Build's selection and schema.
 func BuildSealed(ctx context.Context, c Config) (Result, error) {
+	if c.HermesLive {
+		return Result{}, errors.New("BuildSealed cannot read a live Hermes WAL database")
+	}
 	return build(ctx, c, true)
 }
 
@@ -614,6 +623,16 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	cutoff, err := effectiveCutoff(c.CutoffUTC)
 	if err != nil {
 		return result, err
+	}
+	var cohortStart time.Time
+	if c.HermesLive {
+		if c.CohortStartUTC == "" {
+			return result, errors.New("HermesLive requires CohortStartUTC")
+		}
+		cohortStart, err = effectiveCutoff(c.CohortStartUTC)
+		if err != nil || !cohortStart.Before(cutoff) {
+			return result, errors.New("invalid HermesLive CohortStartUTC window")
+		}
 	}
 	if c.SourceMap == "" || c.IdentityKey == "" || c.Output == "" || c.TitlesOutput == "" || c.Output == c.TitlesOutput {
 		return result, errors.New("all distinct explicit inputs and outputs are required")
@@ -710,7 +729,12 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		}
 	}
 	if needsHermes {
-		if e = b.hermes(ctx, state, lookup); e != nil {
+		if c.HermesLive {
+			e = b.hermesLive(ctx, state, lookup, cohortStart)
+		} else {
+			e = b.hermes(ctx, state, lookup)
+		}
+		if e != nil {
 			return result, e
 		}
 	}

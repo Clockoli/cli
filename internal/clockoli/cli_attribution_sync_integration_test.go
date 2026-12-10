@@ -13,17 +13,17 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/clockolitime"
-	"github.com/Clockoli/cli/pkg/ai"
 )
 
 func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
-func TestAutomaticSyncBridgeLiveHermesWAL(t *testing.T) {
+func TestAutomaticSyncBridgeLiveHermesDeferredWithoutSeal(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, false, false, false, false, false)
 }
 
@@ -42,7 +42,7 @@ func TestAutomaticSyncBridgeOpenCodeWALTextChangeNoStaleReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, true, true, false, false, false)
 }
 
-func TestAutomaticSyncBridgeFourAgentsAndReplay(t *testing.T) {
+func TestAutomaticSyncBridgeThreeAgentsWhileHermesDeferred(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, true, false, false, false, false)
 }
 
@@ -54,10 +54,18 @@ func TestAutomaticSyncCompleteButUnsealableHermesDoesNotBlockCodex(t *testing.T)
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, false, false, false, false, true)
 }
 
-func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missingConfig, withOpenCode, changeText, partialHermes, missingAfterReplay, sealFailure bool) {
+func TestAutomaticSyncVerifiedGraphCandidateOnly(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, true)
+}
+
+func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missingConfig, withOpenCode, changeText, partialHermes, missingAfterReplay, sealFailure bool, graphEnabled ...bool) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS Codex adapter")
 	}
+	// Activity is recent even though the eligible tracked task is from August.
+	// This tests the initial AI window without narrowing the task catalog.
+	recent := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	recentISO := recent.Format(time.RFC3339)
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +81,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		if err := os.MkdirAll(filepath.Dir(claudeJournal), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(claudeJournal, []byte(`{"type":"user","sessionId":"native-claude","timestamp":"2026-11-20T00:00:04Z","message":{"role":"user","content":"Fix private task title feature"}}`+"\n"), 0600); err != nil {
+		if err := os.WriteFile(claudeJournal, []byte(fmt.Sprintf(`{"type":"user","sessionId":"native-claude","timestamp":%q,"message":{"role":"user","content":"Fix private task title feature"}}`, recent.Add(4*time.Second).Format(time.RFC3339))+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if partialHermes {
@@ -88,7 +96,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		live, _ := syntheticLiveHermes(t, hermesHome, ".")
 		defer live.Close()
 		if withOpenCode {
-			if _, err := live.Exec(`UPDATE sessions SET created_source='tui' WHERE id='synthetic'; UPDATE messages SET timestamp=1795176002, content='Fix private task title feature' WHERE id=1`); err != nil {
+			if _, err := live.Exec(`UPDATE sessions SET created_source='tui' WHERE id='synthetic'; UPDATE messages SET timestamp=?, content='Fix private task title feature' WHERE id=1`, recent.Add(2*time.Second).Unix()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -114,7 +122,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		for _, query := range []string{
 			`CREATE TABLE session(id TEXT); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT,time_created INTEGER);`,
 			`PRAGMA journal_mode=WAL`,
-			`INSERT INTO session VALUES('open-synthetic'); INSERT INTO message VALUES('native-user','open-synthetic',1795176002000,'{"role":"user"}'); INSERT INTO message VALUES('native-assistant','open-synthetic',1795176003000,'{"role":"assistant"}'); INSERT INTO part VALUES('native-part','native-user','open-synthetic','{"type":"text","text":"Fix private task title feature in foo"}',1795176002000); INSERT INTO part VALUES('private-assistant','native-assistant','open-synthetic','{"type":"text","text":"assistant private"}',1795176003000);`,
+			fmt.Sprintf(`INSERT INTO session VALUES('open-synthetic'); INSERT INTO message VALUES('native-user','open-synthetic',%d,'{"role":"user"}'); INSERT INTO message VALUES('native-assistant','open-synthetic',%d,'{"role":"assistant"}'); INSERT INTO part VALUES('native-part','native-user','open-synthetic','{"type":"text","text":"Fix private task title feature in foo"}',%d); INSERT INTO part VALUES('private-assistant','native-assistant','open-synthetic','{"type":"text","text":"assistant private"}',%d);`, recent.Add(2*time.Second).UnixMilli(), recent.Add(3*time.Second).UnixMilli(), recent.Add(2*time.Second).UnixMilli(), recent.Add(3*time.Second).UnixMilli()),
 		} {
 			if _, err := openCodeDB.Exec(query); err != nil {
 				t.Fatal(err)
@@ -132,7 +140,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		}
 	}
 	journal := filepath.Join(codexHome, "sessions", "synthetic.jsonl")
-	body := `{"type":"session_meta","timestamp":"2026-11-20T00:00:00Z","payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}` + "\n" + `{"type":"response_item","timestamp":"2026-11-20T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title in foo"}]}}` + "\n"
+	body := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title in foo"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
 	if !withOpenCode || withHermes {
 		if err := os.WriteFile(journal, []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -171,6 +179,32 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 	}
+	if len(graphEnabled) != 0 && graphEnabled[0] {
+		month := filepath.Join(export, "times", "2026-08", "tester.jsonl")
+		first, err := os.ReadFile(month)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var second map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(first), &second); err != nil {
+			t.Fatal(err)
+		}
+		const pr = "https://github.com/acme/foo/pull/124"
+		second["id"] = "01K3X7Q8N8F4J7R2JQZ5AKP1ME"
+		second["work_item"] = map[string]any{"kind": "github_pr", "id": "url:" + pr, "url": pr, "title": "Review private task title"}
+		second["activity"] = map[string]any{"state": "completed", "started_at": "2026-08-26T09:45:00.000Z", "ended_at": "2026-08-26T10:15:00.000Z", "local_date": "2026-08-26", "timezone": "Europe/Berlin"}
+		encoded, err := json.Marshal(second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(month, append(first, append(encoded, '\n')...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		index, _ := json.Marshal(map[string]any{"version": 1, "storageLogin": "tester", "tasks": map[string]any{syntheticTimeURL: map[string]any{"totalSeconds": 5220, "sessionCount": 1, "recordIds": []string{syntheticTimeID}}, pr: map[string]any{"totalSeconds": 1800, "sessionCount": 1, "recordIds": []string{second["id"].(string)}}}})
+		if err := os.WriteFile(filepath.Join(export, ".clockoli", "tasks.json"), index, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	configBase, err := os.UserConfigDir()
 	if err != nil {
 		t.Fatal(err)
@@ -184,8 +218,19 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	if err := os.MkdirAll(filepath.Join(gen, ".clockoli"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if len(graphEnabled) != 0 && graphEnabled[0] {
+		const pr = "https://github.com/acme/foo/pull/124"
+		metadata := `{"version":1,"nodes":[{"url":"` + syntheticTimeURL + `","body_excerpt":"Synthetic task body","metadata_retrieved_at_utc":"2026-08-27T00:00:00Z"}],"edges":[{"from":"` + pr + `","to":"` + syntheticTimeURL + `","kind":"closes","first_known_at":"2026-08-26T00:00:00Z","source":"github","verified":true}]}` + "\n"
+		if err := os.WriteFile(filepath.Join(export, ".clockoli", "attribution-relationships.json"), []byte(metadata), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	files := map[string]string{}
-	for _, rel := range []string{"times/2026-08/tester.jsonl", ".clockoli/tasks.json"} {
+	rels := []string{"times/2026-08/tester.jsonl", ".clockoli/tasks.json"}
+	if len(graphEnabled) != 0 && graphEnabled[0] {
+		rels = append(rels, ".clockoli/attribution-relationships.json")
+	}
+	for _, rel := range rels {
 		data, err := os.ReadFile(filepath.Join(export, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatal(err)
@@ -226,13 +271,8 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	if transport.Directory != gen {
 		t.Fatal("validated generation path missing")
 	}
-	if sealFailure {
-		previous := selectedHermesState
-		selectedHermesState = func(context.Context, string, []ai.LocalActivitySource, func(context.Context) ([]ai.LocalActivitySource, error)) (string, error) {
-			return "", errAutomaticHermesSeal
-		}
-		defer func() { selectedHermesState = previous }()
-	}
+	// The normal path must never invoke the legacy whole-database seal;
+	// present Hermes history remains a visible deferred source instead.
 	for pass := 0; pass < 2; pass++ {
 		request := []byte(`{"version":1,"nonce":"` + nonce + `"}` + "\n")
 		if err := os.WriteFile(filepath.Join(bridge, "request.json"), request, 0600); err != nil {
@@ -245,15 +285,33 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			expectedCalls = 1
 		}
 		wantState, wantCode := `"state":"complete"`, 0
-		if partialHermes || sealFailure {
+		if withHermes {
 			wantState, wantCode = `"state":"partial"`, 1
 		}
-		if code != wantCode || !strings.Contains(out.String(), wantState) || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, expectedCalls)) || partialHermes && !strings.Contains(out.String(), `"deferred_sources":2`) || sealFailure && !strings.Contains(out.String(), `"deferred_sources":1`) {
+		if code != wantCode || !strings.Contains(out.String(), wantState) || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, expectedCalls)) || partialHermes && !strings.Contains(out.String(), `"deferred_sources":2`) || withHermes && !partialHermes && !strings.Contains(out.String(), `"deferred_sources":1`) {
 			var collected bytes.Buffer
 			runPersistentCollect([]string{"collect"}, &collected, &diag)
 			var report collectionReport
 			_ = json.Unmarshal(collected.Bytes(), &report)
 			t.Fatalf("pass=%d code=%d out=%q diag=%q harnesses=%+v", pass, code, out.String(), diag.String(), report.Harnesses)
+		}
+		if len(graphEnabled) != 0 && graphEnabled[0] {
+			graphs, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "graph-*.json"))
+			if err != nil || len(graphs) != 1 {
+				t.Fatalf("automatic relationship graph not selected: %v %v", graphs, err)
+			}
+			data, err := os.ReadFile(graphs[0])
+			if err != nil || !bytes.Contains(data, []byte(`"kind":"closes"`)) || !bytes.Contains(data, []byte(`"body_excerpt":"Synthetic task body"`)) {
+				t.Fatalf("verified graph missing from normal sync: %v", err)
+			}
+			wires, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "cache", "*", "port", "batch", "provider-input-draft-v4.json"))
+			if err != nil || len(wires) != 1 {
+				t.Fatalf("normal sync wire unavailable: %v %v", wires, err)
+			}
+			wire, err := os.ReadFile(wires[0])
+			if err != nil || !bytes.Contains(wire, []byte(`"kind":"closes"`)) || !bytes.Contains(wire, []byte(`"description_excerpt":"Synthetic task body"`)) {
+				t.Fatalf("verified relationship not offered as candidate context: %v", err)
+			}
 		}
 		if changeText && pass == 0 {
 			if _, err := openCodeDB.Exec(`UPDATE part SET data='{"type":"text","text":"Fix private task title feature in foo changed"}' WHERE id='native-part'`); err != nil {
@@ -344,14 +402,14 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 				t.Fatal(err)
 			}
 			defer activity.Close()
-			for _, agent := range []string{"codex", "claude", "hermes", "opencode"} {
+			for _, agent := range []string{"codex", "claude", "opencode"} {
 				var count, distinctEvents int
 				if err := activity.QueryRow(`SELECT count(*),count(DISTINCT event_alias) FROM activities WHERE agent=?`, agent).Scan(&count, &distinctEvents); err != nil || count != 1 || distinctEvents != 1 {
 					t.Fatalf("%s native activities=%d distinct events=%d err=%v", agent, count, distinctEvents, err)
 				}
 			}
 			var total int
-			if err := activity.QueryRow(`SELECT count(*) FROM activities`).Scan(&total); err != nil || total != 4 {
+			if err := activity.QueryRow(`SELECT count(*) FROM activities`).Scan(&total); err != nil || total != 3 {
 				t.Fatalf("combined native total=%d err=%v", total, err)
 			}
 			for _, agent := range []string{"claude", "opencode"} {
@@ -365,11 +423,8 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	}
 	if withHermes && !partialHermes && !sealFailure {
 		sealed, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "hermes-*.sqlite"))
-		if err != nil || len(sealed) != 1 {
-			t.Fatal("sync did not publish exactly one sealed Hermes state")
-		}
-		if err := ai.CheckHermesSourceSealed(sealed[0]); err != nil {
-			t.Fatal("sync published sidecars")
+		if err != nil || len(sealed) != 0 {
+			t.Fatal("normal sync unexpectedly sealed the Hermes database")
 		}
 		if _, err := os.Stat(filepath.Join(hermesHome, "state.db-wal")); err != nil {
 			t.Fatal("live WAL was removed")
@@ -418,12 +473,16 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 		if err := db.QueryRow(`SELECT count(*) FROM reconciliation_publications`).Scan(&published); err != nil || published < 1 {
 			t.Fatalf("normal publication missing: count=%d err=%v", published, err)
 		}
-		for _, agent := range []string{"codex", "claude", "hermes", "opencode"} {
+		for _, agent := range []string{"codex", "claude", "opencode"} {
 			var sources, observations, publications int
 			err := db.QueryRow(`SELECT count(DISTINCT s.source_id),count(DISTINCT o.id),count(DISTINCT p.evidence_id) FROM sources s LEFT JOIN observations o ON o.source_id=s.source_id LEFT JOIN reconciliation_publications p ON p.evidence_id=o.id WHERE s.harness=? AND s.status='complete'`, agent).Scan(&sources, &observations, &publications)
 			if err != nil || sources < 1 || observations < 1 {
 				t.Fatalf("%s collection sources=%d observations=%d publications=%d err=%v", agent, sources, observations, publications, err)
 			}
+		}
+		var hermesPublications int
+		if err := db.QueryRow(`SELECT count(*) FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id JOIN sources s ON s.source_id=o.source_id WHERE s.harness='hermes'`).Scan(&hermesPublications); err != nil || hermesPublications != 0 {
+			t.Fatalf("deferred Hermes must not publish matching decisions: count=%d err=%v", hermesPublications, err)
 		}
 		// A broken discovered agent must not turn a replay into a complete subset.
 		claudeJournal := filepath.Join(home, "claude", "projects", "synthetic", "session.jsonl")

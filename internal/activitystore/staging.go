@@ -384,6 +384,71 @@ func (s *Store) StageCounts(ctx context.Context, st StagedReplacement) (int, int
 	return observations, usage, nil
 }
 
+// PreserveHermesDateHistory adds previously published out-of-window evidence
+// to a complete private date stage. It never copies transcript data. The cap
+// deliberately refuses large histories rather than making a bounded source
+// read into an unbounded store replacement.
+func (s *Store) PreserveHermesDateHistory(ctx context.Context, st StagedReplacement, startMS, endMS int64) (StagedReplacement, error) {
+	if startMS < 0 || startMS >= endMS || !st.EOF || st.Cursor.Status != "complete" {
+		return StagedReplacement{}, ErrConflict
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return StagedReplacement{}, err
+	}
+	defer tx.Rollback()
+	if err = stageCAS(ctx, tx, st); err != nil {
+		return StagedReplacement{}, err
+	}
+	var observations, sessions, usage int
+	for _, v := range []struct {
+		query string
+		count *int
+	}{
+		{`SELECT count(*) FROM observations WHERE source_id=?`, &observations},
+		{`SELECT count(*) FROM source_sessions WHERE source_id=?`, &sessions},
+		{`SELECT count(*) FROM usage_events WHERE source_id=?`, &usage},
+	} {
+		if err = tx.QueryRowContext(ctx, v.query, st.SourceID).Scan(v.count); err != nil {
+			return StagedReplacement{}, errors.New("activitystore: history count failed")
+		}
+	}
+	if observations > 8192 || sessions > 4096 || usage > 4096 {
+		return StagedReplacement{}, ErrHistoryBudget
+	}
+	id := st.SourceID
+	for i, q := range []string{
+		`INSERT OR IGNORE INTO stage_sessions(source_id,id,started_ms,ended_ms,status) SELECT source_id,session_id,started_ms,ended_ms,status FROM source_sessions WHERE source_id=?`,
+		`INSERT OR IGNORE INTO stage_turns(source_id,id,session_id,started_ms,ended_ms,status) SELECT st.source_id,st.turn_id,t.session_id,st.started_ms,st.ended_ms,st.status FROM source_turns st JOIN turns t ON t.id=st.turn_id WHERE st.source_id=?`,
+		`INSERT OR IGNORE INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms) SELECT source_id,id,session_id,turn_id,kind,role,timestamp_ms FROM observations WHERE source_id=? AND (timestamp_ms<? OR timestamp_ms>=?)`,
+		`INSERT OR IGNORE INTO stage_usage(source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens) SELECT source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens FROM usage_events WHERE source_id=? AND (timestamp_ms IS NULL OR timestamp_ms<? OR timestamp_ms>=?)`,
+	} {
+		args := []any{id}
+		if i >= 2 {
+			args = append(args, startMS, endMS)
+		}
+		if _, err = tx.ExecContext(ctx, q, args...); err != nil {
+			return StagedReplacement{}, errors.New("activitystore: history preservation failed")
+		}
+	}
+	revision, err := nextStageRevision(ctx, tx, id)
+	if err != nil {
+		return StagedReplacement{}, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE replacement_stages SET revision=? WHERE source_id=?`, revision, id); err != nil {
+		return StagedReplacement{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return StagedReplacement{}, err
+	}
+	st.Revision = revision
+	return st, nil
+}
+
+// ErrHistoryBudget means a date replacement cannot preserve its old history
+// within the invocation bound; no stage may be published in this case.
+var ErrHistoryBudget = errors.New("activitystore: history budget exceeded")
+
 // PromoteStage atomically publishes a complete staged generation. Only source
 // IDs and small pages of affected parent IDs enter Go; evidence stays in SQL.
 func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {

@@ -637,6 +637,38 @@ func LoadDirectory(dir, login string, marker Completeness) (AttributionSnapshot,
 		}
 		dirs = append(dirs, snapshotDirectory{indexRoot, ".clockoli", entryNames(files)})
 		for _, f := range files {
+			if f.Name() == "provisional-active-context.json" && f.Type().IsRegular() {
+				file, openErr := checkedFile(indexRoot, f.Name(), filepath.Join(abs, ".clockoli", f.Name()))
+				if openErr != nil {
+					return AttributionSnapshot{}, safeIO(openErr)
+				}
+				h := sha256.New()
+				n, readErr := io.Copy(h, io.LimitReader(file, (1<<20)+1))
+				closeErr := file.Close()
+				if readErr != nil || closeErr != nil || n > 1<<20 {
+					return AttributionSnapshot{}, errors.New("invalid provisional context")
+				}
+				var digest [32]byte
+				copy(digest[:], h.Sum(nil))
+				filesSeen = append(filesSeen, snapshotFile{indexRoot, f.Name(), digest, 1 << 20})
+				continue
+			}
+			if f.Name() == "attribution-relationships.json" && f.Type().IsRegular() {
+				file, openErr := checkedFile(indexRoot, f.Name(), filepath.Join(abs, ".clockoli", f.Name()))
+				if openErr != nil {
+					return AttributionSnapshot{}, safeIO(openErr)
+				}
+				h := sha256.New()
+				n, readErr := io.Copy(h, io.LimitReader(file, (256<<10)+1))
+				closeErr := file.Close()
+				if readErr != nil || closeErr != nil || n > 256<<10 {
+					return AttributionSnapshot{}, errors.New("invalid relationship metadata")
+				}
+				var digest [32]byte
+				copy(digest[:], h.Sum(nil))
+				filesSeen = append(filesSeen, snapshotFile{indexRoot, f.Name(), digest, 256 << 10})
+				continue
+			}
 			if f.Name() != "tasks.json" || !f.Type().IsRegular() {
 				return AttributionSnapshot{}, errors.New("invalid task index file")
 			}

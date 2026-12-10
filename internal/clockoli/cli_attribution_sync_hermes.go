@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -48,9 +49,6 @@ func hermesInputState(path string) ([3]hermesInputFile, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return state, errAutomaticHermesSeal
 	}
-	if state[0].info.Size()+state[1].size()+state[2].size() > automaticHermesMaxBytes {
-		return state, errAutomaticHermesSeal
-	}
 	return state, nil
 }
 func (f hermesInputFile) size() int64 {
@@ -71,6 +69,36 @@ func sameHermesInput(a, b [3]hermesInputFile) bool {
 	return true
 }
 
+// An ephemeral change hint, not a persisted proof of SQLite contents. In
+// particular, ctime catches in-place edits whose size and mtime were restored.
+func hermesInputPhysicalStamp(path string) (string, error) {
+	state, err := hermesInputState(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for _, file := range state {
+		if !file.exists {
+			fmt.Fprint(h, "absent;")
+			continue
+		}
+		fmt.Fprintf(h, "%d:%d;", file.info.Size(), file.info.ModTime().UnixNano())
+		v := reflect.ValueOf(file.info.Sys())
+		if v.Kind() == reflect.Pointer && !v.IsNil() {
+			v = v.Elem()
+		}
+		if v.Kind() == reflect.Struct {
+			for _, field := range []string{"Dev", "Ino", "Ctimespec", "Ctim", "Ctime", "FileIndexHigh", "FileIndexLow", "VolumeSerialNumber"} {
+				f := v.FieldByName(field)
+				if f.IsValid() && f.CanInterface() {
+					fmt.Fprintf(h, "%s=%v;", field, f.Interface())
+				}
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // automaticSealedHermesState reads exactly one discovered state via SQLite's
 // WAL-aware read snapshot. VACUUM INTO does not checkpoint or write to the live
 // main database; its output is a standalone rollback-journal database.
@@ -82,6 +110,10 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	defer cancel()
 	path := sources[0].Path
 	before, err := hermesInputState(path)
+	if err != nil {
+		return "", errAutomaticHermesSeal
+	}
+	physicalBefore, err := hermesInputPhysicalStamp(path)
 	if err != nil {
 		return "", errAutomaticHermesSeal
 	}
@@ -164,6 +196,16 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 			return "", errAutomaticHermesSeal
 		}
 	}
+	// The main file may be mostly free pages. Bound the estimated compacted
+	// output before VACUUM; never allocate an unbounded second database.
+	var pages, freePages, pageSize int64
+	if conn.QueryRowContext(ctx, "pragma page_count").Scan(&pages) != nil ||
+		conn.QueryRowContext(ctx, "pragma freelist_count").Scan(&freePages) != nil ||
+		conn.QueryRowContext(ctx, "pragma page_size").Scan(&pageSize) != nil ||
+		pages < 0 || freePages < 0 || freePages > pages || pageSize <= 0 ||
+		pages-freePages > automaticHermesMaxBytes/pageSize {
+		return "", errAutomaticHermesSeal
+	}
 	var integrity string
 	if conn.QueryRowContext(ctx, "pragma quick_check(1)").Scan(&integrity) != nil || integrity != "ok" {
 		return "", errAutomaticHermesSeal
@@ -175,7 +217,8 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 		return "", errAutomaticHermesSeal
 	}
 	after, err := hermesInputState(path)
-	if err != nil || !sameHermesInput(before, after) || checkOpened() != nil || ctx.Err() != nil {
+	physicalAfter, physicalErr := hermesInputPhysicalStamp(path)
+	if err != nil || physicalErr != nil || physicalBefore != physicalAfter || !sameHermesInput(before, after) || checkOpened() != nil || ctx.Err() != nil {
 		return "", errAutomaticHermesSeal
 	}
 	heldAfter, err := held.Stat()

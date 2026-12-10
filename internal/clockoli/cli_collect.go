@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -41,9 +42,21 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(io.Discard)
 	path := flags.String("db", "", "local activity database")
 	harness := flags.String("harness", "all", "agent harness")
+	activityStart := flags.String("activity-start-utc", "", "private normal-sync activity lower bound")
+	activityEnd := flags.String("activity-end-utc", "", "private normal-sync activity upper bound")
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "Invalid collection arguments")
 		return 2
+	}
+	var startUTC, endUTC time.Time
+	if *activityStart != "" || *activityEnd != "" {
+		var startErr, endErr error
+		startUTC, startErr = time.Parse(time.RFC3339Nano, *activityStart)
+		endUTC, endErr = time.Parse(time.RFC3339Nano, *activityEnd)
+		if startErr != nil || endErr != nil || startUTC.Location() != time.UTC || endUTC.Location() != time.UTC || !startUTC.Before(endUTC) {
+			fmt.Fprintln(stderr, "Invalid UTC activity window")
+			return 2
+		}
 	}
 	names := []string{"codex", "claude", "hermes", "opencode"}
 	if *harness != "all" {
@@ -176,7 +189,11 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 					out, readErr = activitycollect.CollectOpenCode(ctx, store, source)
 				}
 			case "hermes":
-				out, readErr = activitycollect.CollectHermes(ctx, store, source)
+				if startUTC.IsZero() {
+					out, readErr = activitycollect.CollectHermes(ctx, store, source)
+				} else {
+					out, readErr = activitycollect.CollectHermesDateRange(ctx, store, source, startUTC, endUTC)
+				}
 			default:
 				out, readErr = activitycollect.Collect(ctx, store, source)
 			}

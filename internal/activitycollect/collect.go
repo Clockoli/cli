@@ -444,6 +444,10 @@ func project(store *activitystore.Store, sourceID, harness string, records []ai.
 			}
 		case "usage", "token_count":
 			kind = "usage"
+		case "compacted":
+			// Native replacement history is not new user activity. Preserve its
+			// distinct record and cumulative owner usage without replaying echoes.
+			kind = "compacted"
 		}
 		if kind == "" {
 			continue

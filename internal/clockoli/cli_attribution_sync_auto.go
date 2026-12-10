@@ -130,7 +130,10 @@ func automaticEmptyHermesState(path string) error {
 // failures and late arrivals both fail closed instead of hiding live work.
 func automaticHermesState(ctx context.Context, root string, sources []ai.LocalActivitySource, discover func(context.Context) ([]ai.LocalActivitySource, error)) (string, error) {
 	if len(sources) != 0 {
-		return automaticSealedHermesState(ctx, root, sources)
+		// The default windowed workflow never materializes a whole live SQLite
+		// database. Until native mapping/preparation accept the direct reader,
+		// defer Hermes and continue independently complete agent sources.
+		return "", errAutomaticHermesSeal
 	}
 	again, err := discover(ctx)
 	if err != nil || len(again) != 0 || ctx.Err() != nil {
@@ -165,6 +168,15 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		return partial("time_scope_ambiguous")
 	}
 	root := filepath.Dir(consentPath)
+	graphBytes, err := clockolitime.VerifiedRelationshipGraph(t)
+	if err != nil {
+		return partial("graph_unavailable")
+	}
+	graphDigest := sha256.Sum256(graphBytes)
+	graph, err := automaticPrivateInput(root, "graph-"+hex.EncodeToString(graphDigest[:])+".json", graphBytes)
+	if err != nil {
+		return partial("graph_unavailable")
+	}
 	if len(selected) == 0 {
 		return automaticDeferredSyncReport(out, deferred)
 	}
@@ -208,13 +220,8 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			// A complete collector cursor does not prove that a bounded, sealed
 			// matching snapshot can be made. Defer only Hermes, never publish it
 			// as an empty or complete selected source.
-			for key := range allowed {
-				if strings.HasPrefix(key, "hermes\x00") {
-					delete(allowed, key)
-				}
-			}
+			deferred += deferSelectedHermes(allowed, hermesSources)
 			delete(selected, "hermes")
-			deferred += len(hermesSources)
 			state = ""
 			if len(selected) == 0 {
 				return automaticDeferredSyncReport(out, deferred)
@@ -242,7 +249,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	if err != nil {
 		return partial("codex_cli_unavailable")
 	}
-	progressScope := automaticMatchingProgressScope(t, c, executable, model)
+	progressScope := append(automaticMatchingProgressScope(t, c, executable, model), hex.EncodeToString(graphDigest[:]))
 	var progress *automaticProgress
 	if allowed != nil {
 		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
@@ -259,21 +266,6 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	var completed func(attributionsource.Entry) (bool, error)
 	if progress != nil {
 		completed = progress.done
-	}
-	oversized := false
-	for key := range allowed {
-		parts := strings.SplitN(key, "\x00", 2)
-		if len(parts) == 2 {
-			info, e := os.Stat(parts[1])
-			if e == nil && parts[0] == "opencode" && info.Size() > 8<<20 {
-				oversized = true
-			}
-		}
-	}
-	if state != "" {
-		if info, e := os.Stat(state); e == nil && info.Size() > 8<<20 {
-			oversized = true
-		}
 	}
 	mapRoot := ""
 	mapBudget := int64(32 << 20)
@@ -321,11 +313,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		return attributionRunReport(out, "complete", 0, "", 0, 0)
 	}
 	if err == nil && len(inventory) == 0 && deferred > 0 {
-		reason := "sources_deferred_retryable"
-		if oversized {
-			reason = "source_exceeds_matching_budget"
-		}
-		return automaticIdleDeferredSyncReport(out, deferred, reason)
+		return automaticIdleDeferredSyncReport(out, deferred, "sources_deferred_retryable")
 	}
 	if err != nil || len(inventory) == 0 {
 		return partial("source_map_incomplete")
@@ -352,15 +340,11 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	if err != nil {
 		return partial("source_map_incomplete")
 	}
-	graph, err := automaticPrivateInput(root, "empty-graph.json", []byte(`{"nodes":[],"edges":[]}`))
-	if err != nil {
-		return partial("graph_unavailable")
-	}
 	// Replay the sealed completion immediately before handing its directory to
 	// the advanced run's own complete-snapshot validator.
 	nonce := filepath.Base(t.Directory)
 	again, err := clockolitime.LoadTransport(filepath.Dir(t.Directory), nonce)
-	if err != nil || again.Repository != t.Repository || len(again.Actors) != 1 || again.Actors[0] != t.Actors[0] {
+	if err != nil || again.Repository != t.Repository || len(again.Actors) != 1 || again.Actors[0] != t.Actors[0] || !bytes.Equal(again.RelationshipMetadata, t.RelationshipMetadata) {
 		return partial("time_snapshot_changed")
 	}
 	c.prepare.DB = filepath.Join(root, "activity.sqlite")
@@ -451,11 +435,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		_, _ = out.Write(result.Bytes())
 		return code
 	}
-	if oversized {
-		report["reason"] = "source_exceeds_matching_budget"
-	} else {
-		report["reason"] = "sources_deferred_retryable"
-	}
+	report["reason"] = "sources_deferred_retryable"
 	report["state"] = "partial"
 	report["deferred_sources"] = deferred
 	if json.NewEncoder(out).Encode(report) != nil {
@@ -465,7 +445,9 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 }
 
 func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attributionRunFlags, executable, model string) []any {
-	return []any{automaticMatchingProgressVersion, t.Snapshot, t.Repository, t.Actors, c.prepare.CohortStartUTC, c.prepare.CutoffUTC, executable, model, portAlgorithmVersion, portPromptVersion}
+	// A new calendar day alone is not new activity. Source cursor, keyed index
+	// and context revisions are checked separately before reusing completion.
+	return []any{automaticMatchingProgressVersion, t.Snapshot, t.Repository, t.Actors, c.prepare.CohortStartUTC, executable, model, portAlgorithmVersion, portPromptVersion}
 }
 
 func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string) int {
@@ -480,6 +462,22 @@ func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string)
 		return 1
 	}
 	return 1
+}
+
+// The cursor filter already counted incomplete Hermes sources. Only sources
+// still admitted to matching need to be counted when the live seal is refused.
+func deferSelectedHermes(allowed map[string]bool, sources []ai.LocalActivitySource) int {
+	if allowed == nil {
+		return len(sources)
+	}
+	deferred := 0
+	for key := range allowed {
+		if strings.HasPrefix(key, "hermes\x00") {
+			delete(allowed, key)
+			deferred++
+		}
+	}
+	return deferred
 }
 
 func automaticDeferredSyncReport(out io.Writer, deferred int) int {

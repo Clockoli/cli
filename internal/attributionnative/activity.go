@@ -233,10 +233,16 @@ func codexBoundariesBefore(path, sourceID string, idKey, aliasKey []byte, cutoff
 
 // Config names the unchanged source artifacts and the create-once output. No
 // source discovery or live collector is performed by this package.
-type Config struct{ Corpus, SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC string }
+type Config struct {
+	Corpus, SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
+	HermesLive                                                                                            bool
+}
 type Result struct {
 	Counts        map[string]int
 	ActivityCount int
+	// HermesInputFingerprint covers selected session identity, origin and start
+	// in this stage's WAL snapshot; it does not cover message edits/deletes.
+	HermesInputFingerprint string
 }
 type inventoryEntry struct {
 	Agent           string `json:"agent"`
@@ -281,6 +287,15 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	cutoff, err := effectiveCutoff(c.CutoffUTC)
 	if err != nil {
 		return result, err
+	}
+	if c.HermesLive {
+		if c.CohortStartUTC == "" {
+			return result, errors.New("live Hermes cohort start required")
+		}
+		start, e := effectiveCutoff(c.CohortStartUTC)
+		if e != nil || !start.Before(cutoff) {
+			return result, errors.New("invalid live Hermes cohort start")
+		}
 	}
 	idKey, err := os.ReadFile(c.IdentityKey)
 	if err != nil {
@@ -416,30 +431,66 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	}
 	origin := map[string]string{}
 	if len(hermesNative) != 0 {
-		state, err := readOnly(c.HermesState, immutableState)
+		state, err := readOnly(c.HermesState, immutableState && !c.HermesLive)
 		if err != nil {
 			return result, err
 		}
 		defer state.Close()
-		stateRows, err := state.QueryContext(ctx, "select id,coalesce(created_source,\"legacy_null\") from sessions where started_at<?", float64(cutoff.UnixMilli())/1000)
-		if err != nil {
-			return result, err
-		}
-		for stateRows.Next() {
-			var id, kind string
-			if err = stateRows.Scan(&id, &kind); err != nil {
-				break
+		if c.HermesLive {
+			tx, e := state.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if e != nil {
+				return result, e
 			}
-			if sid, ok := hermesNative[id]; ok {
-				origin[sid] = kind
+			defer tx.Rollback()
+			ids := make([]string, 0, len(hermesNative))
+			for id := range hermesNative {
+				ids = append(ids, id)
 			}
-		}
-		if err == nil {
-			err = stateRows.Err()
-		}
-		stateRows.Close()
-		if err != nil {
-			return result, err
+			sort.Strings(ids)
+			h := sha256.New()
+			for _, id := range ids {
+				var kind sql.NullString
+				var started float64
+				e = tx.QueryRowContext(ctx, "select created_source,started_at from sessions where id=? and started_at<?", id, float64(cutoff.UnixMilli())/1000).Scan(&kind, &started)
+				if errors.Is(e, sql.ErrNoRows) {
+					return result, errors.New("selected Hermes session missing")
+				}
+				if e != nil {
+					return result, e
+				}
+				if kind.Valid {
+					origin[hermesNative[id]] = kind.String
+				} else {
+					origin[hermesNative[id]] = "legacy_null"
+				}
+				encoded, e := json.Marshal([]any{id, kind.String, kind.Valid, started})
+				if e != nil {
+					return result, e
+				}
+				io.WriteString(h, string(encoded)+"\n")
+			}
+			result.HermesInputFingerprint = hex.EncodeToString(h.Sum(nil))
+		} else {
+			stateRows, err := state.QueryContext(ctx, "select id,coalesce(created_source,\"legacy_null\") from sessions where started_at<?", float64(cutoff.UnixMilli())/1000)
+			if err != nil {
+				return result, err
+			}
+			for stateRows.Next() {
+				var id, kind string
+				if err = stateRows.Scan(&id, &kind); err != nil {
+					break
+				}
+				if sid, ok := hermesNative[id]; ok {
+					origin[sid] = kind
+				}
+			}
+			if err == nil {
+				err = stateRows.Err()
+			}
+			stateRows.Close()
+			if err != nil {
+				return result, err
+			}
 		}
 		counts["hermes_session_origin_rows"] = len(origin)
 	}

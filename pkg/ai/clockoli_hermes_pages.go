@@ -91,6 +91,12 @@ type LocalHermesSessionRow struct {
 	CacheReadTokens  sql.NullInt64
 	OutputTokens     sql.NullInt64
 	ReasoningTokens  sql.NullInt64
+	// Transient context is populated by the date-range reader only.
+	Title           sql.NullString `json:"-"`
+	CWD             sql.NullString `json:"-"`
+	GitRepoRoot     sql.NullString `json:"-"`
+	GitBranch       sql.NullString `json:"-"`
+	ParentSessionID sql.NullString `json:"-"`
 }
 
 func localHermesPageLimit(limit int) (int, error) {

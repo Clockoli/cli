@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +24,18 @@ import (
 
 // Config requires the existing, frozen Python source index and authorized
 // source inventory. Build does not ingest arbitrary native sources or labels.
-type Config struct{ SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC string }
-type Result struct{ Counts map[string]int }
+type Config struct {
+	SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
+	HermesLive                                                                                    bool
+}
+
+// HermesInputFingerprint hashes selected session identity, origin and start time
+// from this stage's read transaction. It does not fingerprint messages or prove
+// consistency with a separate source-index stage.
+type Result struct {
+	Counts                 map[string]int
+	HermesInputFingerprint string
+}
 type sourceRow struct{ ID, Agent, Lineage, Repository, Branch, Fingerprint string }
 type indexRow struct {
 	Source, UTC, Request string
@@ -205,6 +216,16 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	until, cutoff, err := effectiveCutoff(c.CutoffUTC)
 	if err != nil {
 		return result, err
+	}
+	var cohort time.Time
+	if c.HermesLive {
+		if c.CohortStartUTC == "" {
+			return result, errors.New("live Hermes cohort start required")
+		}
+		cohort, _, err = effectiveCutoff(c.CohortStartUTC)
+		if err != nil || !cohort.Before(until) {
+			return result, errors.New("invalid live Hermes cohort start")
+		}
 	}
 	if c.Output == "" || c.SourceIndex == "" || c.Inventory == "" || c.IdentityKey == "" || c.AliasKey == "" {
 		return result, errors.New("corpus input/output paths required")
@@ -546,44 +567,121 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		return result, errors.New("selected Hermes state mismatch")
 	}
 	if len(native) != 0 {
-		state, e := openReadOnly(c.HermesState, immutableState)
+		state, e := openReadOnly(c.HermesState, immutableState && !c.HermesLive)
 		if e != nil {
 			return result, e
 		}
 		defer state.Close()
-		hermes, e := state.QueryContext(ctx, "select m.id,m.session_id,m.timestamp,m.content from messages m join sessions s on s.id=m.session_id where s.started_at<? and m.timestamp<? and m.role='user' and m.display_kind is null and coalesce(m._compressed_summary,0)=0 order by m.id", float64(until.UnixMilli())/1000, float64(until.UnixMilli())/1000)
-		if e != nil {
-			return result, e
-		}
-		for hermes.Next() {
-			var id int64
-			var session string
-			var stamp float64
-			var text sql.NullString
-			if e = hermes.Scan(&id, &session, &stamp, &text); e != nil {
-				break
+		if c.HermesLive {
+			// A single SQLite read transaction pins one WAL snapshot for all
+			// selected sessions and their date-bounded indexed message lookups.
+			tx, err := state.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				return result, err
 			}
-			sid := native[session]
-			if sid == "" {
-				continue
+			defer tx.Rollback()
+			ids := make([]string, 0, len(native))
+			for id := range native {
+				ids = append(ids, id)
 			}
-			if _, ok := sources[sid]; !ok {
-				continue
-			}
-			eid := IdentityEvent(idKey, "hermes", sid, "row:"+strconv.FormatInt(id, 10))
-			if _, ok := indexed[eid]; ok {
-				e = add(eid, text.String)
-				if e != nil {
-					break
+			sort.Strings(ids)
+			hash := sha256.New()
+			matched := map[string]bool{}
+			for _, id := range ids {
+				var origin sql.NullString
+				var started float64
+				err = tx.QueryRowContext(ctx, "select created_source,started_at from sessions where id=? and started_at<?", id, float64(until.UnixMilli())/1000).Scan(&origin, &started)
+				if errors.Is(err, sql.ErrNoRows) {
+					return result, errors.New("selected Hermes session missing")
+				}
+				if err != nil {
+					return result, err
+				}
+				io.WriteString(hash, jsonString([]any{id, origin.String, origin.Valid, started})+"\n")
+				// The session-id leading column uses idx_messages_session on
+				// native Hermes; never scan all messages by timestamp.
+				rows, queryErr := tx.QueryContext(ctx, "select id,timestamp,content from messages indexed by idx_messages_session where session_id=? and timestamp>=? and timestamp<? and role='user' and display_kind is null and coalesce(_compressed_summary,0)=0 order by timestamp,id", id, float64(cohort.UnixMilli())/1000, float64(until.UnixMilli())/1000)
+				if queryErr != nil {
+					return result, queryErr
+				}
+				for rows.Next() {
+					var rowID int64
+					var stamp float64
+					var text sql.NullString
+					if err = rows.Scan(&rowID, &stamp, &text); err != nil {
+						break
+					}
+					sid := native[id]
+					if sources[sid].Agent != "hermes" {
+						continue
+					}
+					eid := IdentityEvent(idKey, "hermes", sid, "row:"+strconv.FormatInt(rowID, 10))
+					if indexedRow, ok := indexed[eid]; ok {
+						if indexedRow.Source != sid {
+							err = errors.New("Hermes indexed source mismatch")
+							break
+						}
+						excerpt, excerptErr := attributionsource.RequestExcerpt(text.String)
+						if excerptErr != nil || indexedRow.Request != excerpt || indexedRow.UTC != time.UnixMilli(int64(stamp*1000+0.5)).UTC().Format("2006-01-02T15:04:05.000Z") {
+							err = errors.New("Hermes indexed user changed since source index")
+							break
+						}
+						matched[eid] = true
+						err = add(eid, text.String)
+						if err != nil {
+							break
+						}
+					}
+				}
+				if err == nil {
+					err = rows.Err()
+				}
+				rows.Close()
+				if err != nil {
+					return result, err
 				}
 			}
-		}
-		if e == nil {
-			e = hermes.Err()
-		}
-		hermes.Close()
-		if e != nil {
-			return result, e
+			for eid, row := range indexed {
+				if sources[row.Source].Agent == "hermes" && row.UTC >= cohort.UTC().Format("2006-01-02T15:04:05.000Z") && !matched[eid] {
+					return result, errors.New("indexed Hermes user missing from live WAL snapshot")
+				}
+			}
+			result.HermesInputFingerprint = hex.EncodeToString(hash.Sum(nil))
+		} else {
+			hermes, e := state.QueryContext(ctx, "select m.id,m.session_id,m.timestamp,m.content from messages m join sessions s on s.id=m.session_id where s.started_at<? and m.timestamp<? and m.role='user' and m.display_kind is null and coalesce(m._compressed_summary,0)=0 order by m.id", float64(until.UnixMilli())/1000, float64(until.UnixMilli())/1000)
+			if e != nil {
+				return result, e
+			}
+			for hermes.Next() {
+				var id int64
+				var session string
+				var stamp float64
+				var text sql.NullString
+				if e = hermes.Scan(&id, &session, &stamp, &text); e != nil {
+					break
+				}
+				sid := native[session]
+				if sid == "" {
+					continue
+				}
+				if _, ok := sources[sid]; !ok {
+					continue
+				}
+				eid := IdentityEvent(idKey, "hermes", sid, "row:"+strconv.FormatInt(id, 10))
+				if _, ok := indexed[eid]; ok {
+					e = add(eid, text.String)
+					if e != nil {
+						break
+					}
+				}
+			}
+			if e == nil {
+				e = hermes.Err()
+			}
+			hermes.Close()
+			if e != nil {
+				return result, e
+			}
 		}
 	}
 	// Python's last pass selects sorted lineage/time/event and the last four

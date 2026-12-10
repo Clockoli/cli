@@ -78,6 +78,12 @@ func readClockoliJSONLSourceWithBudgetAndLineLimit(ctx context.Context, path str
 // readClockoliJSONLSourceWithProof is used only after a completed, authenticated
 // prefix proof. The public path above retains its strict double rehash.
 func readClockoliJSONLSourceWithProof(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget, lineLimit int, proof ClockoliJSONLVerification, key []byte) (result ClockoliJSONLReadResult, returnErr error) {
+	return readClockoliJSONLSourceWithProofCodex(ctx, path, previous, onLine, budget, lineLimit, proof, key, false)
+}
+
+// codexLarge enables streaming, bounded projection only for Codex compaction
+// lines. Other adapters keep their original strict line-size contract.
+func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, previous ClockoliJSONLCursor, onLine func(start int64, reset bool, line []byte) error, budget clockoliJSONLBudget, lineLimit int, proof ClockoliJSONLVerification, key []byte, codexLarge bool) (result ClockoliJSONLReadResult, returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -228,8 +234,23 @@ func readClockoliJSONLSourceWithProof(ctx context.Context, path string, previous
 			result.Partial = true
 			return result, ErrClockoliJSONLBudget
 		}
-		line, readErr := clockoliJSONLReadLineWithLimit(ctx, reader, lineLimit)
+		var line []byte
+		var consumed int
+		var readErr error
+		var hashCheckpoint codexHashCheckpoint
+		if codexLarge {
+			hashCheckpoint = checkpointCodexHash(fingerprint)
+			line, consumed, readErr = clockoliCodexReadLine(ctx, reader, lineLimit, fingerprint)
+			observedOffset = result.Cursor.Offset + int64(consumed)
+		} else {
+			line, readErr = clockoliJSONLReadLineWithLimit(ctx, reader, lineLimit)
+			consumed = len(line)
+		}
 		if errors.Is(readErr, io.EOF) {
+			if codexLarge {
+				restoreCodexHash(fingerprint, hashCheckpoint)
+				observedOffset = result.Cursor.Offset
+			}
 			result.Partial = result.Cursor.Offset < info.Size()
 			if info.Size()-readStart > budget.Bytes {
 				return result, ErrClockoliJSONLBudget
@@ -245,11 +266,17 @@ func readClockoliJSONLSourceWithProof(ctx context.Context, path string, previous
 			return result, err
 		}
 		start := result.Cursor.Offset
-		_, _ = fingerprint.Write(line)
-		observedOffset = start + int64(len(line))
+		if !codexLarge {
+			_, _ = fingerprint.Write(line)
+			observedOffset = start + int64(consumed)
+		}
 		if err := onLine(start, result.Reset, line); err != nil {
 			result.Partial = true
 			if errors.Is(err, ErrClockoliJSONLBudget) {
+				if codexLarge {
+					restoreCodexHash(fingerprint, hashCheckpoint)
+					observedOffset = result.Cursor.Offset
+				}
 				return result, ErrClockoliJSONLBudget
 			}
 			return result, ErrClockoliJSONLCallback

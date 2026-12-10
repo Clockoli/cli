@@ -14,6 +14,45 @@ import (
 )
 
 var errBridgeRequest = errors.New("Clockoli bridge request unavailable")
+// ErrBridgeRetryable means the extension explicitly deferred the exact nonce.
+// The pending request remains intact; this is not a completed time snapshot.
+var ErrBridgeRetryable = errors.New("Clockoli bridge snapshot retryable")
+
+func bridgeRetryableStatus(root *os.Root, nonce string) error {
+	name := nonce + ".retryable.json"
+	if _, err := root.Lstat(name); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return errBridgeRequest
+	}
+	f, err := checkedFile(root, name, "")
+	if err != nil {
+		return errBridgeRequest
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() < 1 || info.Size() > 256 {
+		return errBridgeRequest
+	}
+	body, err := io.ReadAll(io.LimitReader(f, 257))
+	if err != nil || int64(len(body)) != info.Size() {
+		return errBridgeRequest
+	}
+	raw, err := transportExactFile(body, "version", "nonce", "status", "reason")
+	if err != nil || string(raw["version"]) != "1" || string(raw["status"]) != `"retryable"` || string(raw["nonce"]) != `"`+nonce+`"` {
+		return errBridgeRequest
+	}
+	var reason string
+	if json.Unmarshal(raw["reason"], &reason) != nil {
+		return errBridgeRequest
+	}
+	switch reason {
+	case "access_unavailable", "state_unavailable", "local_work_pending", "snapshot_unavailable", "local_state_changed", "partial_output_blocked", "unavailable":
+		return ErrBridgeRetryable
+	default:
+		return errBridgeRequest
+	}
+}
 
 // AwaitBridgeTransport requests one sealed export from the locally selected
 // Clockoli extension bridge. The extension must already have been granted this
@@ -217,6 +256,9 @@ func awaitBridgeReady(ctx context.Context, bridge *os.Root, bridgePath string, i
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return TransportSnapshot{}, errBridgeRequest
+		}
+		if err := bridgeRetryableStatus(bridge, nonce); err != nil {
+			return TransportSnapshot{}, err
 		}
 		select {
 		case <-ctx.Done():

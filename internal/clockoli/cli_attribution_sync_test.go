@@ -5,16 +5,45 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/Clockoli/cli/internal/clockolitime"
+	"github.com/Clockoli/cli/pkg/ai"
 )
+
+func TestDeferOnlySelectedCompleteHermesSources(t *testing.T) {
+	sources := []ai.LocalActivitySource{{Harness: "hermes", Path: "first"}, {Harness: "hermes", Path: "second"}}
+	allowed := map[string]bool{"hermes\x00first": true, "codex\x00other": true}
+	if deferred := deferSelectedHermes(allowed, sources); deferred != 1 || allowed["hermes\x00first"] || !allowed["codex\x00other"] {
+		t.Fatalf("deferred=%d selected=%v", deferred, allowed)
+	}
+	if deferred := deferSelectedHermes(nil, sources); deferred != 2 {
+		t.Fatalf("unfiltered Hermes sources deferred=%d", deferred)
+	}
+}
 
 func TestAutomaticMatchingProgressScopeBindsPolicy(t *testing.T) {
 	scope := automaticMatchingProgressScope(clockolitime.TransportSnapshot{}, attributionRunFlags{}, "codex", "model")
 	if len(scope) < 2 || scope[len(scope)-2] != portAlgorithmVersion || scope[len(scope)-1] != portPromptVersion {
 		t.Fatal("matching completion ignores the publication algorithm or prompt version")
+	}
+}
+
+func TestAutomaticMatchingProgressScopeDoesNotChurnOnDayBoundary(t *testing.T) {
+	window := attributionRunFlags{}
+	window.prepare.CohortStartUTC = "2026-12-03T12:00:00Z"
+	window.prepare.CutoffUTC = "2026-12-11T00:00:00Z"
+	before := automaticMatchingProgressScope(clockolitime.TransportSnapshot{}, window, "codex", "model")
+	window.prepare.CutoffUTC = "2026-12-12T00:00:00Z"
+	after := automaticMatchingProgressScope(clockolitime.TransportSnapshot{}, window, "codex", "model")
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("a day boundary invalidated unchanged completed activity")
+	}
+	window.prepare.CohortStartUTC = "2026-12-02T12:00:00Z"
+	if reflect.DeepEqual(before, automaticMatchingProgressScope(clockolitime.TransportSnapshot{}, window, "codex", "model")) {
+		t.Fatal("a changed durable lower bound did not invalidate matching progress")
 	}
 }
 

@@ -28,6 +28,12 @@ func transportFixture(t *testing.T) (string, func()) {
 		t.Helper()
 		files := map[string]string{}
 		paths := []string{"times/2026-08/tester.jsonl", ".clockoli/tasks.json"}
+		if _, err := os.Stat(filepath.Join(gen, ".clockoli/attribution-relationships.json")); err == nil {
+			paths = append(paths, ".clockoli/attribution-relationships.json")
+		}
+		if _, err := os.Stat(filepath.Join(gen, ".clockoli/provisional-active-context.json")); err == nil {
+			paths = append(paths, ".clockoli/provisional-active-context.json")
+		}
 		if _, err := os.Stat(filepath.Join(gen, "active/tester.json")); err == nil {
 			paths = append(paths, "active/tester.json")
 		}
@@ -61,6 +67,26 @@ func TestTransportComplete(t *testing.T) {
 	}
 }
 
+func TestTransportSealedRelationshipMetadata(t *testing.T) {
+	root, seal := transportFixture(t)
+	path := filepath.Join(root, transportNonce, ".clockoli/attribution-relationships.json")
+	const metadata = `{"version":1,"nodes":[],"edges":[]}` + "\n"
+	if err := os.WriteFile(path, []byte(metadata), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seal()
+	got, err := LoadTransport(root, transportNonce)
+	if err != nil || string(got.RelationshipMetadata) != metadata {
+		t.Fatalf("sealed metadata missing: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(metadata+" "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTransport(root, transportNonce); err == nil {
+		t.Fatal("accepted altered relationship metadata")
+	}
+}
+
 func TestTransportWithActiveRecord(t *testing.T) {
 	root, seal := transportFixture(t)
 	put(t, filepath.Join(root, transportNonce), "active/tester.json", encoded(runningSample())+"\n")
@@ -68,6 +94,31 @@ func TestTransportWithActiveRecord(t *testing.T) {
 	got, err := LoadTransport(root, transportNonce)
 	if err != nil || len(got.Snapshot.Records) != 1 {
 		t.Fatalf("active snapshot rejected: %v", err)
+	}
+}
+
+func TestTransportKeepsSealedLocalAndRemoteTimersProvisional(t *testing.T) {
+	root, seal := transportFixture(t)
+	gen := filepath.Join(root, transportNonce)
+	running := runningSample()
+	put(t, gen, "active/tester.json", encoded(running)+"\n")
+	put(t, gen, ".clockoli/provisional-active-context.json", encoded(map[string]any{
+		"version": 1, "local": running, "remote": running,
+	})+"\n")
+	seal()
+	got, err := LoadTransport(root, transportNonce)
+	if err != nil || got.Provisional.Local == nil || got.Provisional.Remote == nil || len(got.Snapshot.Records) != 1 {
+		t.Fatalf("running records must remain separate from completed time: %v", err)
+	}
+	if got.Provisional.Local.ID != got.Provisional.Remote.ID {
+		t.Fatal("same running timer identity changed")
+	}
+	put(t, gen, ".clockoli/provisional-active-context.json", encoded(map[string]any{
+		"version": 1, "local": running, "remote": nil,
+	})+"\n")
+	seal()
+	if _, err := LoadTransport(root, transportNonce); err == nil {
+		t.Fatal("accepted provisional remote context contradicting pinned active file")
 	}
 }
 

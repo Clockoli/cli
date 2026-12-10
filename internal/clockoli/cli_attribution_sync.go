@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -152,13 +153,33 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	consent := flags.Bool("consent-history", false, "allow collection of Codex, Claude, Hermes and OpenCode history and inference with the authenticated Codex CLI")
+	backfill := flags.String("backfill", "", "reserved inclusive UTC activity date range YYYY-MM-DD..YYYY-MM-DD (not yet available)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history]")
+		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
 		fmt.Fprintln(out, "Consent: collect Codex, Claude Code, Hermes and OpenCode histories and analyze bounded context with the authenticated Codex CLI. Local experimental host-read and privacy limitations apply.")
+		fmt.Fprintln(out, "Historical --backfill is not yet available; a valid range returns partial without collecting it.")
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(diag, "Invalid attribution sync arguments")
 		return 2
+	}
+	var backfillDates []string
+	backfillRequested := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "backfill" {
+			backfillRequested = true
+		}
+	})
+	if backfillRequested {
+		backfillDates = strings.Split(*backfill, "..")
+		if len(backfillDates) != 2 {
+			fmt.Fprintln(diag, "Invalid UTC backfill date range")
+			return 2
+		}
+		if _, err := automaticActivityWindow("", time.Now(), backfillDates[0], backfillDates[1]); err != nil {
+			fmt.Fprintln(diag, "Invalid UTC backfill date range")
+			return 2
+		}
 	}
 	path, err := attributionConsentPath()
 	if err != nil {
@@ -177,10 +198,19 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, "Unable to initialize private attribution state")
 		return 1
 	}
+	if len(backfillDates) != 0 {
+		// Until every selected reader can reconcile this bounded native range,
+		// never silently substitute the ordinary full-history collector.
+		return attributionResult(out, diag, attributionSyncReport("partial", "backfill_collector_unavailable"), 1)
+	}
+	window, err := automaticActivityWindow(filepath.Dir(path), time.Now(), "", "")
+	if err != nil {
+		return attributionResult(out, diag, attributionSyncReport("partial", "activity_window_unavailable"), 1)
+	}
 	// Reuse the existing collector's four-harness discovery and incremental
 	// source checkpoints rather than introducing an unrelated source parser.
 	var collected bytes.Buffer
-	code := runPersistentCollect([]string{"collect"}, &collected, diag)
+	code := runPersistentCollect([]string{"collect", "--activity-start-utc", window.Start.Format(time.RFC3339Nano), "--activity-end-utc", window.End.Format(time.RFC3339Nano)}, &collected, diag)
 	if code != 0 {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_unavailable"), 1)
 	}
@@ -209,6 +239,9 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	defer cancel()
 	transport, err := clockolitime.AwaitBridgeTransport(ctx)
 	if err != nil {
+		if errors.Is(err, clockolitime.ErrBridgeRetryable) {
+			return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_retryable"), 1)
+		}
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_unavailable"), 1)
 	}
 	if _, err := automaticSyncScope(transport); err != nil {
@@ -279,9 +312,99 @@ func attributionSyncMatchingGap(report collectionReport) string {
 	return ""
 }
 
-// Scope comes only from the sealed bridge, never from a guessed account,
-// source repository, or truncated subset of the actors in a transport.
+// activityWindow is a half-open UTC interval. The default lower bound is
+// create-once state; explicit historical backfill never moves that bound.
+type activityWindow struct{ Start, End time.Time }
+
+const activityWindowFile = "initial-activity-window-utc"
+const activityDay = "2006-01-02"
+
+// automaticActivityWindow pins the first seven-day lower bound before source
+// discovery. A backfill is an inclusive UTC calendar-date pair, independent of
+// both this durable bound and the human work-record dates.
+func automaticActivityWindow(root string, now time.Time, backfillStart, backfillEnd string) (activityWindow, error) {
+	if backfillStart != "" || backfillEnd != "" {
+		start, err := time.Parse(activityDay, backfillStart)
+		if err != nil || start.Format(activityDay) != backfillStart {
+			return activityWindow{}, errors.New("invalid backfill start")
+		}
+		end, err := time.Parse(activityDay, backfillEnd)
+		if err != nil || end.Format(activityDay) != backfillEnd || end.Before(start) || end.After(now.UTC().Truncate(24*time.Hour)) {
+			return activityWindow{}, errors.New("invalid backfill end")
+		}
+		return activityWindow{start, end.Add(24 * time.Hour)}, nil
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return activityWindow{}, errors.New("unsafe activity window directory")
+	}
+	path := filepath.Join(root, activityWindowFile)
+	start := now.UTC().Add(-7 * 24 * time.Hour)
+	info, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		file, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if createErr == nil {
+			_, createErr = file.WriteString(start.Format(time.RFC3339Nano) + "\n")
+			if createErr == nil {
+				createErr = file.Sync()
+			}
+			if closeErr := file.Close(); createErr == nil {
+				createErr = closeErr
+			}
+			if createErr != nil {
+				return activityWindow{}, errors.New("unable to persist activity window")
+			}
+			directory, openErr := os.Open(root)
+			if openErr != nil {
+				return activityWindow{}, openErr
+			}
+			openErr = directory.Sync()
+			if closeErr := directory.Close(); openErr == nil {
+				openErr = closeErr
+			}
+			if openErr != nil {
+				return activityWindow{}, openErr
+			}
+		} else if !errors.Is(createErr, os.ErrExist) {
+			return activityWindow{}, errors.New("unable to persist activity window")
+		}
+		info, err = os.Lstat(path)
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() < 21 || info.Size() > 36 {
+		return activityWindow{}, errors.New("unsafe activity window")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 21 || len(data) > 36 || data[len(data)-1] != '\n' {
+		return activityWindow{}, errors.New("invalid activity window")
+	}
+	start, err = time.Parse(time.RFC3339Nano, string(data[:len(data)-1]))
+	if err != nil || start.Location() != time.UTC || start.Format(time.RFC3339Nano) != string(data[:len(data)-1]) || start.After(now.UTC()) {
+		return activityWindow{}, errors.New("invalid activity window")
+	}
+	return activityWindow{start, now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)}, nil
+}
+
+// Scope comes only from the sealed bridge and the independent activity window.
 func automaticSyncScope(t clockolitime.TransportSnapshot) (attributionRunFlags, error) {
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	window := activityWindow{now.Add(-7 * 24 * time.Hour), now.Add(24 * time.Hour)}
+	if consent, err := attributionConsentPath(); err == nil {
+		anchor := filepath.Join(filepath.Dir(consent), activityWindowFile)
+		if _, err := os.Lstat(anchor); err == nil {
+			window, err = automaticActivityWindow(filepath.Dir(consent), now, "", "")
+			if err != nil {
+				return attributionRunFlags{}, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return attributionRunFlags{}, err
+		}
+	}
+	return automaticSyncScopeForWindow(t, window)
+}
+
+// automaticSyncScopeForWindow is the normal-sync handoff. Task records validate
+// actor identity only; their dates never constrain the activity cohort.
+func automaticSyncScopeForWindow(t clockolitime.TransportSnapshot, window activityWindow) (attributionRunFlags, error) {
 	if t.Snapshot.Completeness != clockolitime.Complete || len(t.Actors) != 1 || t.Repository.ID <= 0 || t.Repository.Branch == "" || t.Repository.StorageLogin == "" || len(t.Snapshot.Records) == 0 {
 		return attributionRunFlags{}, errors.New("incomplete time scope")
 	}
@@ -289,27 +412,20 @@ func automaticSyncScope(t clockolitime.TransportSnapshot) (attributionRunFlags, 
 	if a.Name != t.Repository.StorageLogin || a.Kind == "" || a.ID == "" {
 		return attributionRunFlags{}, errors.New("ambiguous actor")
 	}
-	start := t.Snapshot.Records[0].StartUTC
 	for _, r := range t.Snapshot.Records {
 		if r.ActorKind != a.Kind || r.ActorID != a.ID || r.URL == "" || r.StartUTC.IsZero() || !r.EndUTC.After(r.StartUTC) {
 			return attributionRunFlags{}, errors.New("incomplete actor projection")
 		}
-		if r.StartUTC.Before(start) {
-			start = r.StartUTC
-		}
 	}
-	// A stable next-UTC-day boundary includes history up to this invocation,
-	// while preserving same-day exact-replay keys.
-	cutoff := time.Now().UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
-	if !start.Before(cutoff) {
-		return attributionRunFlags{}, errors.New("future time cohort")
+	if window.Start.IsZero() || !window.Start.Before(window.End) || window.Start.Location() != time.UTC || window.End.Location() != time.UTC {
+		return attributionRunFlags{}, errors.New("invalid activity window")
 	}
 	c := attributionRunFlags{provider: "codex", complete: true}
 	c.prepare = AttributionRunPreparation{Directory: t.Directory, StorageLogin: t.Repository.StorageLogin,
 		Destination: "github:" + strconv.FormatInt(t.Repository.ID, 10) + ":" + t.Repository.Branch,
 		ActorKind:   a.Kind, ActorID: a.ID, AttestUnfiltered: true,
-		CohortStartUTC: start.UTC().Format("2006-01-02T15:04:05.000Z"),
-		CutoffUTC:      cutoff.Format("2006-01-02T15:04:05.000Z")}
+		CohortStartUTC: window.Start.Format("2006-01-02T15:04:05.000Z"),
+		CutoffUTC:      window.End.Format("2006-01-02T15:04:05.000Z")}
 	return c, nil
 }
 

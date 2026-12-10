@@ -117,7 +117,10 @@ type localCodexLine struct {
 		Type   string `json:"type"`
 		Role   string `json:"role"`
 		TurnID string `json:"turn_id"`
-		Info   *struct {
+		Latest *struct {
+			Thread *localCodexCounters `json:"thread_token_usage"`
+		} `json:"latest_token_usage_record"`
+		Info *struct {
 			Total *localCodexCounters `json:"total_token_usage"`
 			Last  *localCodexCounters `json:"last_token_usage"`
 		} `json:"info"`
@@ -125,10 +128,11 @@ type localCodexLine struct {
 }
 
 type localCodexCounters struct {
-	Input     *int64 `json:"input_tokens"`
-	Cached    *int64 `json:"cached_input_tokens"`
-	Output    *int64 `json:"output_tokens"`
-	Reasoning *int64 `json:"reasoning_output_tokens"`
+	Input      *int64 `json:"input_tokens"`
+	Cached     *int64 `json:"cached_input_tokens"`
+	CacheWrite *int64 `json:"cache_write_input_tokens"`
+	Output     *int64 `json:"output_tokens"`
+	Reasoning  *int64 `json:"reasoning_output_tokens"`
 }
 
 // ReadLocalCodexSource reads only complete new lines and projects explicit
@@ -138,7 +142,9 @@ type localCodexCounters struct {
 // not inferred intervals: repeated or contradictory starts/ends are preserved
 // for the coordinator to classify as conflicts.
 func ReadLocalCodexSource(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor) (LocalActivityRead, error) {
-	return readLocalCodexSourceWithReader(ctx, source, cursor, ReadClockoliJSONLSource)
+	return readLocalCodexSourceWithReader(ctx, source, cursor, func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+		return readClockoliJSONLSourceWithProofCodex(ctx, path, cursor, onLine, defaultClockoliJSONLBudget(), maxTranscriptLineSize, ClockoliJSONLVerification{}, nil, true)
+	})
 }
 
 // ReadLocalCodexSourceVerified requires a complete prefix proof produced by
@@ -159,7 +165,7 @@ func ReadLocalCodexSourceVerifiedWithBudget(ctx context.Context, source LocalAct
 	}
 	budget.Bytes = maxNewBytes
 	reader := func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
-		return readClockoliJSONLSourceWithProof(ctx, path, cursor, onLine, budget, maxTranscriptLineSize, proof, key)
+		return readClockoliJSONLSourceWithProofCodex(ctx, path, cursor, onLine, budget, maxTranscriptLineSize, proof, key, true)
 	}
 	return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, reader, budget)
 }
@@ -251,6 +257,18 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 			record.Kind, record.Role = "message", "assistant"
 		case event.Type == "response_item" && event.Payload.Type == "message" && (event.Payload.Role == "user" || event.Payload.Role == "assistant"):
 			record.Kind, record.Role = "message", event.Payload.Role
+		case event.Type == "compacted":
+			// A compacted record is a native snapshot, not a replay of its
+			// replacement_history. Preserve it separately so the coordinator
+			// can reconcile the thread counters without double-counting turns.
+			record.Kind = "compacted"
+			if event.Payload.Latest != nil && event.Payload.Latest.Thread != nil {
+				usage, valid := localCodexUsage(event.Payload.Latest.Thread, "cumulative")
+				if !valid {
+					return errors.New("invalid Codex usage")
+				}
+				record.Usage = usage
+			}
 		default:
 			return nil
 		}
@@ -292,7 +310,7 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 }
 
 func localCodexUsage(c *localCodexCounters, semantics string) (*LocalActivityUsage, bool) {
-	for _, n := range []*int64{c.Input, c.Cached, c.Output, c.Reasoning} {
+	for _, n := range []*int64{c.Input, c.Cached, c.CacheWrite, c.Output, c.Reasoning} {
 		if n != nil && *n < 0 {
 			return nil, false
 		}
@@ -303,7 +321,7 @@ func localCodexUsage(c *localCodexCounters, semantics string) (*LocalActivityUsa
 	if c.Reasoning != nil && c.Output != nil && *c.Reasoning > *c.Output {
 		return nil, false
 	}
-	usage := &LocalActivityUsage{Semantics: semantics, CachedInput: c.Cached, Output: c.Output, Reasoning: c.Reasoning}
+	usage := &LocalActivityUsage{Semantics: semantics, CachedInput: c.Cached, CacheWrite: c.CacheWrite, Output: c.Output, Reasoning: c.Reasoning}
 	if c.Input != nil {
 		input := *c.Input
 		if c.Cached != nil {

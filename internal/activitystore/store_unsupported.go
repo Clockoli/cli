@@ -408,6 +408,12 @@ func (*Store) AdvanceStage(context.Context, StageBatch) error { return errUnsupp
 func (*Store) StageCounts(context.Context, StagedReplacement) (int, int, error) {
 	return 0, 0, errUnsupported
 }
+func (*Store) PreserveHermesDateHistory(context.Context, StagedReplacement, int64, int64) (StagedReplacement, error) {
+	return StagedReplacement{}, errUnsupported
+}
+
+var ErrHistoryBudget = errors.New("activitystore: history budget exceeded")
+
 func (*Store) PromoteStage(context.Context, StagedReplacement) error          { return errUnsupported }
 func (*Store) ConfirmUnchangedStage(context.Context, StagedReplacement) error { return errUnsupported }
 func (*Store) DiscardStage(context.Context, StagedReplacement) error          { return errUnsupported }

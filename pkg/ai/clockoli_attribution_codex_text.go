@@ -104,7 +104,9 @@ func codexDirectUserContexts(sourceID string, records []CodexDirectUserRecord, i
 // text or native IDs; only a separately reviewed, allowlisted derived signal
 // may leave process memory. Commit accepted records and cursor atomically.
 func ReadCodexDirectUserContext(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor) (CodexDirectUserRead, error) {
-	return readCodexDirectUserContextWithReader(ctx, source, cursor, ReadClockoliJSONLSource)
+	return readCodexDirectUserContextWithReader(ctx, source, cursor, func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+		return readClockoliJSONLSourceWithProofCodex(ctx, path, cursor, onLine, defaultClockoliJSONLBudget(), maxTranscriptLineSize, ClockoliJSONLVerification{}, nil, true)
+	})
 }
 func readCodexDirectUserContextWithReader(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error)) (CodexDirectUserRead, error) {
 	var out CodexDirectUserRead

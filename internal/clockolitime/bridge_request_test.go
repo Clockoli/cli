@@ -183,6 +183,44 @@ func TestBridgeRequestMalformedCompletionPreservesRequest(t *testing.T) {
 	}
 }
 
+func TestBridgeRequestRetryableStatusReturnsWithoutDeadline(t *testing.T) {
+	base := bridgeTestRoot(t)
+	bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+	bridge := filepath.Join(base, "clockoli", "bridge")
+	status := `{"version":1,"nonce":"`+transportNonce+`","status":"retryable","reason":"local_work_pending"}`+"\n"
+	if err := os.WriteFile(filepath.Join(bridge, transportNonce+".retryable.json"), []byte(status), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if _, err := awaitBridgeTransport(ctx, base, time.Millisecond); !errors.Is(err, ErrBridgeRetryable) {
+		t.Fatalf("expected prompt retryable result, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bridge, "request.json")); err != nil {
+		t.Fatalf("retry must preserve exact pending request: %v", err)
+	}
+}
+
+func TestBridgeRequestRejectsForgedRetryableStatus(t *testing.T) {
+	for name, value := range map[string]string{
+		"other nonce": `{"version":1,"nonce":"`+strings.Repeat("f", 32)+`","status":"retryable","reason":"local_work_pending"}`+"\n",
+		"unknown reason": `{"version":1,"nonce":"`+transportNonce+`","status":"retryable","reason":"private-path"}`+"\n",
+		"extra field": `{"version":1,"nonce":"`+transportNonce+`","status":"retryable","reason":"local_work_pending","path":"secret"}`+"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := bridgeTestRoot(t)
+			bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+			bridge := filepath.Join(base, "clockoli", "bridge")
+			if err := os.WriteFile(filepath.Join(bridge, transportNonce+".retryable.json"), []byte(value), 0600); err != nil { t.Fatal(err) }
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+			defer cancel()
+			if _, err := awaitBridgeTransport(ctx, base, time.Millisecond); errors.Is(err, ErrBridgeRetryable) || err == nil {
+				t.Fatalf("forged status accepted: %v", err)
+			}
+		})
+	}
+}
+
 func TestBridgeRequestRejectsMalformedAndUnsafePaths(t *testing.T) {
 	for name, body := range map[string]string{"extra": `{"version":1,"nonce":"` + transportNonce + `","extra":1}` + "\n", "duplicate": `{"version":1,"nonce":"` + transportNonce + `","nonce":"` + transportNonce + `"}` + "\n", "uppercase": `{"version":1,"nonce":"` + strings.ToUpper(transportNonce) + `"}` + "\n", "oversize": strings.Repeat("x", 4096)} {
 		t.Run(name, func(t *testing.T) {

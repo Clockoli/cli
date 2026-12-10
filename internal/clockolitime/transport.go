@@ -22,9 +22,12 @@ type RepositoryScope struct {
 	StorageLogin string `json:"storageLogin"`
 }
 type TransportSnapshot struct {
-	Snapshot   AttributionSnapshot
-	Repository RepositoryScope
-	Actors     []TransportActor
+	Snapshot    AttributionSnapshot
+	Repository  RepositoryScope
+	Actors      []TransportActor
+	Provisional ProvisionalActiveContext
+	// RelationshipMetadata is optional, sealed extension-supplied GitHub metadata.
+	RelationshipMetadata []byte
 	// Directory is the validated, sealed generation used by LoadDirectory.
 	Directory string
 }
@@ -115,7 +118,7 @@ func uniqueTransportTokens(d *json.Decoder) error {
 	}
 }
 func transportFilePath(path, login string) bool {
-	if path == ".clockoli/tasks.json" || path == "active/"+login+".json" {
+	if path == ".clockoli/tasks.json" || path == ".clockoli/attribution-relationships.json" || path == ".clockoli/provisional-active-context.json" || path == "active/"+login+".json" {
 		return true
 	}
 	parts := strings.Split(path, "/")
@@ -282,6 +285,9 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 	infos := map[string]os.FileInfo{}
 	seen := map[string]bool{}
 	foundActors := map[TransportActor]bool{}
+	var relationshipMetadata []byte
+	var provisionalMetadata []byte
+	var pinnedActive []byte
 	var total int64
 	var walk func(*os.Root, string) error
 	walk = func(dir *os.Root, prefix string) error {
@@ -316,6 +322,10 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 				limit := int64(32 << 20)
 				if strings.HasPrefix(path, "active/") {
 					limit = 1<<20 + 1
+				} else if path == ".clockoli/attribution-relationships.json" {
+					limit = 256 << 10
+				} else if path == ".clockoli/provisional-active-context.json" {
+					limit = 1 << 20
 				}
 				b, info, e := transportRead(dir, entry.Name(), limit)
 				if e != nil {
@@ -330,8 +340,15 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 					return errTransport
 				}
 				if path != ".clockoli/tasks.json" {
-					if e := transportActorsFromBytes(path, b, foundActors); e != nil {
+					if path == ".clockoli/attribution-relationships.json" {
+						relationshipMetadata = b
+					} else if path == ".clockoli/provisional-active-context.json" {
+						provisionalMetadata = b
+					} else if e := transportActorsFromBytes(path, b, foundActors); e != nil {
 						return e
+					}
+					if path == "active/"+login+".json" {
+						pinnedActive = b
 					}
 				}
 				infos[path] = info
@@ -352,6 +369,28 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 	snapshot, err := LoadDirectory(filepath.Join(abs, nonce), login, Complete)
 	if err != nil {
 		return fail()
+	}
+	provisional := ProvisionalActiveContext{}
+	if len(provisionalMetadata) != 0 {
+		provisional, err = DecodeProvisionalActiveContext(provisionalMetadata,
+			manifest.Files[".clockoli/provisional-active-context.json"], login, snapshot.Records)
+		if err != nil {
+			return fail()
+		}
+		if (len(pinnedActive) == 0) != (provisional.Remote == nil) {
+			return fail()
+		}
+		if provisional.Remote != nil {
+			remote, e := parseAttributionRecord(pinnedActive, "", login)
+			if e != nil || !remote.running || remote != *provisional.Remote {
+				return fail()
+			}
+		}
+		for _, record := range []*Record{provisional.Local, provisional.Remote} {
+			if record != nil {
+				foundActors[TransportActor{record.ActorKind, record.ActorID, login}] = true
+			}
+		}
 	}
 	for _, r := range snapshot.Records {
 		a := TransportActor{r.ActorKind, r.ActorID, login}
@@ -416,5 +455,5 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 			return fail()
 		}
 	}
-	return TransportSnapshot{Snapshot: snapshot, Repository: manifest.Repository, Actors: manifest.Actors, Directory: filepath.Join(abs, nonce)}, nil
+	return TransportSnapshot{Snapshot: snapshot, Repository: manifest.Repository, Actors: manifest.Actors, Provisional: provisional, RelationshipMetadata: relationshipMetadata, Directory: filepath.Join(abs, nonce)}, nil
 }

@@ -29,12 +29,30 @@ type LocalHermesSessionRow struct {
 	CacheReadTokens  sql.NullInt64
 	OutputTokens     sql.NullInt64
 	ReasoningTokens  sql.NullInt64
+	Title            sql.NullString `json:"-"`
+	CWD              sql.NullString `json:"-"`
+	GitRepoRoot      sql.NullString `json:"-"`
+	GitBranch        sql.NullString `json:"-"`
+	ParentSessionID  sql.NullString `json:"-"`
 }
 
 type LocalHermesSnapshotInfo struct {
 	SourceSize     int64
 	SourceIdentity string
 	PhysicalStamp  string
+}
+
+type LocalHermesDateMessage struct {
+	LocalHermesRow
+	ContentDigest     string `json:"-"`
+	UserContent       string `json:"-"`
+	DisplayKind       sql.NullString
+	CompressedSummary sql.NullInt64
+	Deleted           bool
+}
+
+func StreamLocalHermesDateRange(_ context.Context, _ string, _, _ time.Time, _ []int64, _ func([]LocalHermesDateMessage) error, _ func([]LocalHermesSessionRow) error) error {
+	return errors.New("Hermes SQLite is not supported on this platform")
 }
 
 func ProbeLocalHermesPhysicalSnapshot(context.Context, string) (string, error) {
