@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,6 +45,104 @@ func mapCursorFixture(t *testing.T) (string, string, map[string]bool) {
 
 func mapCursorSelect(root string, allowed map[string]bool) (map[string]attributionsource.Entry, int, error) {
 	return automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, map[string]bool{"claude": true}, 1, allowed, 0, func(attributionsource.Entry) (bool, error) { return false, nil }, root)
+}
+
+func TestAutomaticMapCursorDefersMultiSessionClaudeWithoutLosingCodex(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex := filepath.Join(root, "codex", "sessions", "2026", "12", "01", "rollout.jsonl")
+	claude := filepath.Join(root, "claude", "projects", "project", "session.jsonl")
+	for _, p := range []string{codex, claude} {
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(codex, []byte(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"native-codex"}}`+"\n"+`{"type":"event_msg","timestamp":"2026-12-01T10:00:01Z","payload":{"type":"user_message","message":"synthetic"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := `{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"native-a","message":{"role":"user","content":"synthetic"}}` + "\n"
+	second := `{"type":"user","timestamp":"2026-12-01T10:00:01Z","sessionId":"native-b","message":{"role":"user","content":"synthetic"}}` + "\n"
+	usage := `{"type":"assistant","timestamp":"2026-12-01T10:00:02Z","sessionId":"native-b","message":{"id":"synthetic-msg","role":"assistant","usage":{"input_tokens":10,"output_tokens":5}}}` + "\n"
+	original := first + second + usage
+	if err := os.WriteFile(claude, []byte(first), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("OPENCODE_DATA_DIR", filepath.Join(root, "absent-opencode"))
+	progress := filepath.Join(root, "progress")
+	allowed := map[string]bool{"codex\x00" + codex: true, "claude\x00" + claude: true}
+	selected := map[string]bool{"codex": true, "claude": true}
+	selectMap := func() {
+		t.Helper()
+		got, deferred, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, selected, 32, allowed, 0, func(attributionsource.Entry) (bool, error) { return false, nil }, progress)
+		if err != nil || len(got) != 1 || deferred != 1 {
+			t.Fatalf("Codex must survive while Claude remains retryable: entries=%d deferred=%d err=%v", len(got), deferred, err)
+		}
+		entry, ok := got[automaticSourceAlias("codex", codex)]
+		if !ok || entry.Agent != "codex" || entry.NativeSessionID != "native-codex" || entry.SourcePath != codex {
+			t.Fatalf("wrong surviving source map: %+v", got)
+		}
+	}
+	baseline, deferred, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, selected, 32, allowed, 0, nil, progress)
+	if err != nil || len(baseline) != 2 || deferred != 0 || baseline[automaticSourceAlias("claude", claude)].NativeSessionID != "native-a" {
+		t.Fatalf("single-session baseline must be complete: %d %d %v", len(baseline), deferred, err)
+	}
+	f, err := os.OpenFile(claude, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.WriteString(second + usage)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatal("synthetic append failed")
+	}
+	selectMap()
+	if raw, err := os.ReadFile(claude); err != nil || string(raw) != original {
+		t.Fatal("deferred source observations and usage must not be altered")
+	}
+	info, err := os.Stat(claude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := int64(32 << 20)
+	_, _, err = automaticMapReadIncrement(context.Background(), progress, ai.LocalActivitySource{Harness: "claude", Type: "jsonl", Path: claude}, info, &remaining)
+	if !errors.Is(err, errAutomaticUnsupportedNativeLayout) {
+		t.Fatalf("distinct native IDs need typed unsupported-layout error: %v", err)
+	}
+	var checkpoint automaticMapCheckpoint
+	if err := automaticMapLoad(automaticMapStatePath(progress, "claude\x00"+claude), &checkpoint); err != nil || checkpoint.Cursor.Offset >= info.Size() {
+		t.Fatalf("unsupported Claude source cannot have completed map cursor: %+v %v", checkpoint, err)
+	}
+	selectMap() // Retry must not claim complete or suppress the Codex source.
+	if err := os.WriteFile(claude, []byte(first+second+first), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selectMap() // A changed source remains deferred, not an old single-ID map.
+	if strict, _, err := automaticSelectedSourceMapProgress(context.Background(), "", 32<<20, selected, 32, allowed, 0, nil); err == nil || strict != nil {
+		t.Fatal("advanced non-cursor map must fail closed on multi-session physical Claude file")
+	}
+	if err := os.WriteFile(claude, []byte(first+`{"type":"user","timestamp":"2026-12-01T10:00:01Z","sessionId":`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, selected, 32, allowed, 0, nil, progress); err == nil || got != nil {
+		t.Fatalf("malformed native identity must remain a hard error, not deferred: %v", err)
+	}
+	if err := os.WriteFile(claude, []byte(first+`{"type":"user","timestamp":"2026-12-01T10:00:01Z","sessionId":"bad\u0000id","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, selected, 32, allowed, 0, nil, progress); err == nil || got != nil {
+		t.Fatalf("invalid nonempty identity must be a hard error, not unsupported layout: %v", err)
+	}
+	if err := os.WriteFile(claude, []byte(first), 0600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, deferred, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, selected, 32, allowed, 0, nil, progress)
+	if err != nil || len(recovered) != 2 || deferred != 0 || recovered[automaticSourceAlias("claude", claude)].NativeSessionID != "native-a" {
+		t.Fatalf("replaced single-session source must recover without stale identity: %d %d %v", len(recovered), deferred, err)
+	}
 }
 
 func TestAutomaticMapCursorLargeResumeAndRestart(t *testing.T) {
@@ -211,9 +310,9 @@ func TestAutomaticMapCursorRewriteReplaceAppendAndLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	got, _, err = mapCursorSelect(root, allowed)
-	if err == nil || len(got) != 0 {
-		t.Fatalf("mixed native after rewrite: %d %v", len(got), err)
+	got, deferred, err := mapCursorSelect(root, allowed)
+	if err != nil || len(got) != 0 || deferred != 1 {
+		t.Fatalf("mixed native after rewrite must stay deferred: %d %d %v", len(got), deferred, err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

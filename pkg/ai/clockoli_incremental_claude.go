@@ -2,6 +2,7 @@ package ai
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -140,7 +142,7 @@ func localClaudeSourcesFromDirs(ctx context.Context, dirs []string, entryInfo fu
 type localClaudeLine struct {
 	Type      string               `json:"type"`
 	Timestamp time.Time            `json:"timestamp"`
-	SessionID string               `json:"sessionId"`
+	SessionID *string              `json:"sessionId"`
 	Usage     *localClaudeCounters `json:"usage"`
 	Message   *struct {
 		ID      string                  `json:"id"`
@@ -164,6 +166,79 @@ type localClaudeContentTypes []struct {
 }
 
 const maxClaudeTranscriptLineSize = 16 * 1024 * 1024
+
+// Inspect only the top-level identity; discard every other value without
+// building a map of the line (which would retain message bodies).
+func claudeLineSessionID(line []byte) (string, bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('{') {
+		return "", false, errors.New("invalid Claude record")
+	}
+	var id string
+	var found bool
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return "", false, errors.New("invalid Claude record")
+		}
+		keyName, ok := key.(string)
+		if !ok {
+			return "", false, errors.New("invalid Claude record")
+		}
+		if keyName != "sessionId" && strings.EqualFold(keyName, "sessionId") {
+			return "", false, errors.New("invalid Claude session ID")
+		}
+		if key == "sessionId" {
+			if found {
+				return "", false, errors.New("duplicate Claude session ID")
+			}
+			found = true
+			value, err := dec.Token()
+			id, _ = value.(string)
+			if err != nil || id == "" || len(id) > 256 || strings.ContainsRune(id, 0) {
+				return "", false, errors.New("invalid Claude session ID")
+			}
+		} else {
+			if skipClaudeJSONValue(dec) != nil {
+				return "", false, errors.New("invalid Claude record")
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return "", false, errors.New("invalid Claude record")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", false, errors.New("invalid Claude record")
+	}
+	return id, found, nil
+}
+
+func skipClaudeJSONValue(dec *json.Decoder) error {
+	value, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	depth := 0
+	if delim, ok := value.(json.Delim); ok && (delim == '{' || delim == '[') {
+		depth++
+	}
+	for depth > 0 {
+		value, err = dec.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := value.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
 
 func (types *localClaudeContentTypes) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || data[0] != '[' { // plain-text and null content have no block types
@@ -264,6 +339,8 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 		return out, errors.New("stat Claude source failed")
 	}
 	var sessionID = seed
+	firstID := seed
+	var mixedIDs bool
 	var prefixInvalid bool
 	if proof != (ClockoliJSONLVerification{}) {
 		if _, _, err := checkClockoliJSONLProof(fh, source.Path, prefixInfo, cursor, proof, key); err != nil {
@@ -293,11 +370,18 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 			offset += int64(len(line))
 			_, _ = fingerprint.Write(line)
 			var event localClaudeLine
-			if json.Unmarshal(line, &event) != nil {
+			lineID, hasID, identityErr := claudeLineSessionID(line)
+			if identityErr != nil || json.Unmarshal(line, &event) != nil {
 				prefixInvalid = true
 			} else {
-				if event.SessionID != "" {
-					sessionID = event.SessionID
+				if hasID {
+					if firstID != "" && lineID != firstID {
+						mixedIDs = true
+					}
+					if firstID == "" {
+						firstID = lineID
+					}
+					sessionID = lineID
 				}
 				if sessionID != "" && !event.Timestamp.IsZero() {
 					if event.Usage != nil {
@@ -320,6 +404,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 		// Only a matching, fully validated prefix may seed resumed evidence.
 		if offset != cursor.Offset || hex.EncodeToString(fingerprint.Sum(nil)) != cursor.PrefixSHA256 {
 			sessionID = ""
+			firstID, mixedIDs = "", false
 			prefixInvalid = false
 		}
 		if prefixInvalid {
@@ -327,23 +412,34 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 		}
 	}
 	acceptedSeed := sessionID
+	acceptedFirst, acceptedMixed := firstID, mixedIDs
 	projectLine := func(start int64, reset bool, line []byte) (lineErr error) {
 		defer func() {
 			if lineErr == nil {
 				acceptedSeed = sessionID
+				acceptedFirst, acceptedMixed = firstID, mixedIDs
 			} else {
 				sessionID = acceptedSeed // rejected lines never advance lineage
+				firstID, mixedIDs = acceptedFirst, acceptedMixed
 			}
 		}()
 		if reset && start == 0 {
 			sessionID = "" // stale prefix evidence cannot cross a reset
+			firstID, mixedIDs = "", false
 		}
 		var event localClaudeLine
-		if json.Unmarshal(line, &event) != nil {
+		lineID, hasID, identityErr := claudeLineSessionID(line)
+		if identityErr != nil || json.Unmarshal(line, &event) != nil {
 			return errors.New("invalid Claude record")
 		}
-		if event.SessionID != "" {
-			sessionID = event.SessionID
+		if hasID {
+			if firstID != "" && lineID != firstID {
+				mixedIDs = true
+			}
+			if firstID == "" {
+				firstID = lineID
+			}
+			sessionID = lineID
 		}
 		if sessionID == "" || event.Timestamp.IsZero() {
 			return nil
@@ -454,6 +550,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 	}
 	if read.Cursor.Offset > 0 {
 		out.SessionSeed, out.SessionSeedKnown = acceptedSeed, true
+		out.MixedNativeIDs = acceptedMixed
 	}
 	return out, err
 }

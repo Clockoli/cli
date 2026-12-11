@@ -242,6 +242,10 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				if errors.Is(e, context.DeadlineExceeded) {
 					return deadlineSelection()
 				}
+				if source.Harness == "claude" && errors.Is(e, errAutomaticUnsupportedNativeLayout) {
+					deferred++
+					continue
+				}
 				return nil, 0, errAutomaticSourceMap
 			}
 			if partial {
@@ -275,6 +279,9 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				return nil, 0, errAutomaticSourceMap
 			}
 			if read.Reset || (!read.Partial && err != nil) {
+				return nil, 0, errAutomaticSourceMap
+			}
+			if source.Harness == "claude" && read.MixedNativeIDs {
 				return nil, 0, errAutomaticSourceMap
 			}
 			for _, r := range read.Records {

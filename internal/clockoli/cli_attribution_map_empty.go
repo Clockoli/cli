@@ -36,6 +36,14 @@ func automaticEmptySourceMapEntries(ctx context.Context, progress *automaticProg
 		if err := automaticMapLoad(path, &checkpoint); err != nil {
 			return nil, err
 		}
+		// A pre-upgrade Claude EOF did not verify metadata-only native IDs.
+		// The capped selector may not have visited it for replay this run.
+		if source.Harness == "claude" && !checkpoint.IdentityChecked {
+			continue
+		}
+		if source.Harness == "claude" && !automaticMapCheckpointValid(source.Harness, checkpoint) {
+			return nil, errAutomaticSourceMap
+		}
 		if checkpoint.Native != "" || checkpoint.Cursor.PrefixSHA256 == "" || checkpoint.Cursor.Offset != checkpoint.Cursor.SourceSize {
 			continue
 		}

@@ -58,6 +58,9 @@ type LocalActivityRead struct {
 	// a legacy/unknown cursor requiring strict prefix reconstruction.
 	SessionSeed      string `json:"-"`
 	SessionSeedKnown bool   `json:"-"`
-	Reset            bool   `json:"reset"`
-	Partial          bool   `json:"partial"`
+	// MixedNativeIDs records physical explicit Claude IDs, including lines
+	// without projected observations. Never serialize this evidence.
+	MixedNativeIDs bool `json:"-"`
+	Reset          bool `json:"reset"`
+	Partial        bool `json:"partial"`
 }

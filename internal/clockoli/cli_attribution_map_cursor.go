@@ -17,12 +17,23 @@ import (
 )
 
 type automaticMapCheckpoint struct {
-	Cursor       ai.ClockoliJSONLCursor       `json:"cursor"`
-	Native       string                       `json:"native"`
-	SessionSeed  string                       `json:"session_seed,omitempty"`
-	SeedKnown    bool                         `json:"seed_known,omitempty"`
-	Verification ai.ClockoliJSONLVerification `json:"verification,omitempty"`
+	Cursor          ai.ClockoliJSONLCursor       `json:"cursor"`
+	Native          string                       `json:"native"`
+	SessionSeed     string                       `json:"session_seed,omitempty"`
+	SeedKnown       bool                         `json:"seed_known,omitempty"`
+	IdentityChecked bool                         `json:"identity_checked,omitempty"`
+	Verification    ai.ClockoliJSONLVerification `json:"verification,omitempty"`
 }
+
+// A physical Claude JSONL source has no single native identity when it
+// contains records from multiple sessions. This category carries no IDs.
+type automaticUnsupportedNativeLayoutError struct{}
+
+func (automaticUnsupportedNativeLayoutError) Error() string {
+	return "unsupported native source layout"
+}
+
+var errAutomaticUnsupportedNativeLayout error = automaticUnsupportedNativeLayoutError{}
 
 func automaticMapStatePath(root, key string) string {
 	sum := sha256.Sum256([]byte(key))
@@ -164,6 +175,25 @@ func sortSourcesByPath(s []ai.LocalActivitySource) {
 	})
 }
 
+func automaticMapCheckpointValid(harness string, checkpoint automaticMapCheckpoint) bool {
+	cursor := checkpoint.Cursor
+	if cursor.Offset < 0 || cursor.SourceSize < 0 || cursor.Offset > cursor.SourceSize ||
+		(cursor.Offset > 0 && len(cursor.PrefixSHA256) != 64) {
+		return false
+	}
+	if len(checkpoint.Native) > 256 || strings.ContainsRune(checkpoint.Native, 0) ||
+		len(checkpoint.SessionSeed) > 256 || strings.ContainsRune(checkpoint.SessionSeed, 0) {
+		return false
+	}
+	if (!checkpoint.SeedKnown && checkpoint.SessionSeed != "") || (cursor.Offset == 0 && checkpoint.SeedKnown) {
+		return false
+	}
+	if harness == "claude" && checkpoint.IdentityChecked && cursor.Offset > 0 && !checkpoint.SeedKnown {
+		return false
+	}
+	return harness != "claude" || checkpoint.Native == "" || !checkpoint.SeedKnown || checkpoint.SessionSeed == checkpoint.Native
+}
+
 // One native reader batch per source per invocation. No prefix is ever
 // published to the provider: only a stable, complete reader return can map.
 func automaticMapReadIncrement(ctx context.Context, root string, source ai.LocalActivitySource, info os.FileInfo, remaining *int64) (attributionsource.Entry, bool, error) {
@@ -177,8 +207,17 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 		return empty, false, err
 	}
 	cursor := checkpoint.Cursor
-	if cursor.Offset < 0 || cursor.SourceSize < 0 || cursor.Offset > cursor.SourceSize || (cursor.Offset > 0 && len(cursor.PrefixSHA256) != 64) || len(checkpoint.Native) > 256 || len(checkpoint.SessionSeed) > 256 || (!checkpoint.SeedKnown && checkpoint.SessionSeed != "") || (cursor.Offset == 0 && checkpoint.SeedKnown) {
+	if !automaticMapCheckpointValid(source.Harness, checkpoint) {
 		return empty, false, errAutomaticSourceMap
+	}
+	// Old map checkpoints authenticated bytes, but never checked physical
+	// mixed IDs. Rebuild only this map's Claude identity from zero.
+	if source.Harness == "claude" && cursor.Offset > 0 && !checkpoint.IdentityChecked {
+		checkpoint = automaticMapCheckpoint{}
+		cursor = ai.ClockoliJSONLCursor{}
+		if err := automaticMapSave(root, path, checkpoint); err != nil {
+			return empty, false, err
+		}
 	}
 	// The same owner-private key creation/check used by attribution sync is
 	// stable across process restarts. Never persist its bytes in the map JSON.
@@ -329,16 +368,28 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 		if read.Cursor.Offset > 0 && !read.SessionSeedKnown {
 			return empty, false, errAutomaticSourceMap
 		}
+		if read.MixedNativeIDs {
+			return empty, false, errAutomaticUnsupportedNativeLayout
+		}
 		seed, seedKnown = read.SessionSeed, read.SessionSeedKnown
-		if len(seed) > 256 || strings.ContainsRune(seed, 0) || (native != "" && seed != "" && seed != native) {
+		if len(seed) > 256 || strings.ContainsRune(seed, 0) {
 			return empty, false, errAutomaticSourceMap
 		}
 	}
 	for _, record := range read.Records {
-		if record.SessionID == "" || (native != "" && record.SessionID != native) {
+		if record.SessionID == "" || len(record.SessionID) > 256 || strings.ContainsRune(record.SessionID, 0) {
+			return empty, false, errAutomaticSourceMap
+		}
+		if native != "" && record.SessionID != native {
+			if source.Harness == "claude" {
+				return empty, false, errAutomaticUnsupportedNativeLayout
+			}
 			return empty, false, errAutomaticSourceMap
 		}
 		native = record.SessionID
+	}
+	if source.Harness == "claude" && native != "" && seed != "" && seed != native {
+		return empty, false, errAutomaticUnsupportedNativeLayout
 	}
 	if read.Cursor.Offset < 0 || (read.Partial && read.Cursor.Offset <= cursor.Offset && !read.Reset) {
 		return empty, false, errAutomaticSourceMap
@@ -346,12 +397,12 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 	if read.Reset && read.Partial && read.Cursor.Offset == 0 {
 		return empty, false, errAutomaticSourceMap
 	}
-	if read.Cursor.PrefixSHA256 != "" && (read.Cursor != cursor || native != checkpoint.Native || seed != checkpoint.SessionSeed || seedKnown != checkpoint.SeedKnown || proof != checkpoint.Verification) {
+	if read.Cursor.PrefixSHA256 != "" && (read.Cursor != cursor || native != checkpoint.Native || seed != checkpoint.SessionSeed || seedKnown != checkpoint.SeedKnown || proof != checkpoint.Verification || (source.Harness == "claude" && !checkpoint.IdentityChecked)) {
 		newProof := read.Verification
 		if newProof == (ai.ClockoliJSONLVerification{}) && read.Cursor == cursor {
 			newProof = proof
 		}
-		if err := automaticMapSave(root, path, automaticMapCheckpoint{Cursor: read.Cursor, Native: native, SessionSeed: seed, SeedKnown: seedKnown, Verification: newProof}); err != nil {
+		if err := automaticMapSave(root, path, automaticMapCheckpoint{Cursor: read.Cursor, Native: native, SessionSeed: seed, SeedKnown: seedKnown, Verification: newProof, IdentityChecked: source.Harness == "claude"}); err != nil {
 			return empty, false, err
 		}
 	}

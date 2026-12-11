@@ -150,7 +150,11 @@ func (p *automaticProgress) name(e attributionsource.Entry) (string, error) {
 	if e.Agent == "codex" || e.Agent == "claude" {
 		native = ""
 	} // verified complete source cursor binds the single native session
-	body, err := json.Marshal([]string{p.context, e.Agent, e.SourcePath, native, fingerprint})
+	identity := []string{p.context, e.Agent, e.SourcePath, native, fingerprint}
+	if e.Agent == "claude" {
+		identity = append(identity, "claude-physical-identity-v2")
+	}
+	body, err := json.Marshal(identity)
 	if err != nil {
 		return "", err
 	}
