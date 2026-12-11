@@ -274,7 +274,12 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		mapBudget = automaticSourceMapWorkLimit
 	}
 	inventory, extra, err := automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, 32, allowed, shift, completed, mapRoot)
-	deferred += extra
+	if extra < 0 {
+		// The deadline left native SQLite session cardinality unknown.
+		deferred = -1
+	} else {
+		deferred += extra
+	}
 	if err == nil && progress != nil {
 		// Complete only sources the native reader proved to have zero eligible
 		// records. A metadata-only source must not occupy the backlog forever.
@@ -287,7 +292,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			if e != nil || !reflect.DeepEqual(again, allowed) || progress.commit(empty) != nil {
 				return partial("source_selection_changed")
 			}
-			if len(empty) <= extra {
+			if deferred >= 0 && len(empty) <= extra {
 				deferred -= len(empty)
 			}
 		}
@@ -312,7 +317,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		}
 		return attributionRunReport(out, "complete", 0, "", 0, 0)
 	}
-	if err == nil && len(inventory) == 0 && deferred > 0 {
+	if err == nil && len(inventory) == 0 && deferred != 0 {
 		return automaticIdleDeferredSyncReport(out, deferred, "sources_deferred_retryable")
 	}
 	if err != nil || len(inventory) == 0 {
@@ -478,7 +483,11 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	}
 	report["reason"] = "sources_deferred_retryable"
 	report["state"] = "partial"
-	report["deferred_sources"] = deferred
+	if deferred >= 0 {
+		report["deferred_sources"] = deferred
+	} else {
+		delete(report, "deferred_sources")
+	}
 	if json.NewEncoder(out).Encode(report) != nil {
 		return 1
 	}
@@ -503,8 +512,8 @@ func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string)
 		ProviderCases   int    `json:"provider_cases"`
 		ProviderCalls   int    `json:"provider_calls"`
 		Published       int    `json:"published_decisions"`
-		DeferredSources int    `json:"deferred_sources"`
-	}{"partial", reason, 0, 0, 0, deferred}) != nil {
+		DeferredSources *int   `json:"deferred_sources,omitempty"`
+	}{"partial", reason, 0, 0, 0, automaticExactDeferredCount(deferred)}) != nil {
 		return 1
 	}
 	return 1
@@ -529,11 +538,20 @@ func deferSelectedHermes(allowed map[string]bool, sources []ai.LocalActivitySour
 func automaticDeferredSyncReport(out io.Writer, deferred int) int {
 	if json.NewEncoder(out).Encode(struct {
 		attributionReport
-		DeferredSources int `json:"deferred_sources"`
-	}{attributionSyncReport("partial", "sources_deferred_retryable"), deferred}) != nil {
+		DeferredSources *int `json:"deferred_sources,omitempty"`
+	}{attributionSyncReport("partial", "sources_deferred_retryable"), automaticExactDeferredCount(deferred)}) != nil {
 		return 1
 	}
 	return 1
+}
+
+// Negative internal counts mean unknown native-session cardinality. Never
+// serialize them as exact deferred source totals.
+func automaticExactDeferredCount(deferred int) *int {
+	if deferred < 0 {
+		return nil
+	}
+	return &deferred
 }
 
 // A readable source map is not proof that each source was collected completely.

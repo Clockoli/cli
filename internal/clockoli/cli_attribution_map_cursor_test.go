@@ -1,8 +1,11 @@
 package clockoli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -406,6 +409,189 @@ func TestAutomaticMapCursorCancelledDoesNotPublish(t *testing.T) {
 	got, _, err := automaticSelectedSourceMapCursorProgress(ctx, "", 32<<20, map[string]bool{"claude": true}, 1, allowed, 0, nil, root)
 	if err == nil || got != nil {
 		t.Fatalf("cancelled map %d %v", len(got), err)
+	}
+}
+
+func TestAutomaticMapCursorDeadlineRetainsOnlyCompletedSource(t *testing.T) {
+	root, first, allowed := mapCursorFixture(t)
+	if err := os.WriteFile(first, []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"first","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(filepath.Dir(first), "second.jsonl")
+	if err := os.WriteFile(second, []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"second","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	allowed["claude\x00"+second] = true
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(first, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	calls := 0
+	got, deferred, err := automaticSelectedSourceMapCursorProgress(ctx, "", 32<<20, map[string]bool{"claude": true}, 32, allowed, 0, func(e attributionsource.Entry) (bool, error) {
+		calls++
+		// The first two calls filter markers; the next two select sources.
+		if calls == 4 {
+			<-ctx.Done()
+		}
+		return false, nil
+	}, root)
+	if err != nil || deferred != 1 || len(got) != 1 || got[automaticSourceAlias("claude", first)].NativeSessionID != "first" {
+		t.Fatalf("deadline must keep only verified first source: count=%d deferred=%d err=%v", len(got), deferred, err)
+	}
+	if _, included := got[automaticSourceAlias("claude", second)]; included {
+		t.Fatal("unfinished source entered map")
+	}
+	// Exercise the normal sync's next boundary: the selected map can be
+	// sealed for preparation even though the overall run stays deferred.
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := automaticPrivateInput(filepath.Dir(root), "selected-source-map.json", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var downstream map[string]attributionsource.Entry
+	if err := json.Unmarshal(mustReadMap(t, sealed), &downstream); err != nil || len(downstream) != 1 || downstream[automaticSourceAlias("claude", first)].NativeSessionID != "first" {
+		t.Fatalf("verified source did not reach preparation: count=%d err=%v", len(downstream), err)
+	}
+}
+
+func TestAutomaticMapCursorDeadlineUnknownOpenCodeSessions(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "matching-progress")
+	t.Setenv("CODEX_HOME", filepath.Join(base, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(base, "claude"))
+	t.Setenv("OPENCODE_DATA_DIR", filepath.Join(base, "absent-opencode"))
+	first := filepath.Join(base, "codex", "sessions", "2026", "12", "01", "rollout-first.jsonl")
+	second := filepath.Join(base, "codex", "sessions", "2026", "12", "01", "rollout-second.jsonl")
+	for _, path := range []string{first, second} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(first, []byte(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"codex-native"}}`+"\n"+`{"type":"event_msg","timestamp":"2026-12-01T10:00:00Z","payload":{"type":"user_message","text":"synthetic"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, []byte(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"second"}}`+"\n"+`{"type":"event_msg","timestamp":"2026-12-01T10:00:00Z","payload":{"type":"user_message","text":"synthetic"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"codex\x00" + first: true, "codex\x00" + second: true}
+	// The cursor admits this SQLite source, but its native session count is
+	// not known until the pinned reader runs after the JSONL loop.
+	allowed["opencode\x00"+filepath.Join(base, "opencode.db")] = true
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(first, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	calls := 0
+	got, deferred, err := automaticSelectedSourceMapCursorProgress(ctx, "", 32<<20, map[string]bool{"codex": true, "claude": true, "opencode": true}, 32, allowed, 0, func(attributionsource.Entry) (bool, error) {
+		calls++
+		if calls == 4 {
+			<-ctx.Done()
+		}
+		return false, nil
+	}, root)
+	if err != nil || deferred != -1 || len(got) != 1 || got[automaticSourceAlias("codex", first)].NativeSessionID != "codex-native" {
+		t.Fatalf("deadline must retain verified Codex and unknown cardinality: map=%+v deferred=%d err=%v", got, deferred, err)
+	}
+	var out bytes.Buffer
+	if code := automaticIdleDeferredSyncReport(&out, deferred, "sources_deferred_retryable"); code != 1 || strings.Contains(out.String(), "deferred_sources") || strings.Contains(out.String(), "-1") || !strings.Contains(out.String(), `"state":"partial"`) {
+		t.Fatalf("unknown count must be partial without an exact total: %s", out.String())
+	}
+	out.Reset()
+	if code := automaticDeferredSyncReport(&out, deferred); code != 1 || strings.Contains(out.String(), "deferred_sources") || strings.Contains(out.String(), "-1") || !strings.Contains(out.String(), `"state":"partial"`) {
+		t.Fatalf("selection-only report leaked unknown count: %s", out.String())
+	}
+}
+
+func TestAutomaticDeferredReportsRetainExactCountWithoutOpenCode(t *testing.T) {
+	for _, report := range []func(io.Writer, int) int{
+		func(w io.Writer, n int) int {
+			return automaticIdleDeferredSyncReport(w, n, "sources_deferred_retryable")
+		},
+		automaticDeferredSyncReport,
+	} {
+		var out bytes.Buffer
+		if code := report(&out, 2); code != 1 || !strings.Contains(out.String(), `"deferred_sources":2`) {
+			t.Fatalf("known count must remain exact: %s", out.String())
+		}
+	}
+}
+
+func TestAutomaticMapCursorDeadlineRejectsChangedCompletedSource(t *testing.T) {
+	root, first, allowed := mapCursorFixture(t)
+	if err := os.WriteFile(first, []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"first","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(filepath.Dir(first), "second.jsonl")
+	if err := os.WriteFile(second, []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"second","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	allowed["claude\x00"+second] = true
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(first, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	calls := 0
+	got, _, err := automaticSelectedSourceMapCursorProgress(ctx, "", 32<<20, map[string]bool{"claude": true}, 32, allowed, 0, func(attributionsource.Entry) (bool, error) {
+		calls++
+		if calls == 4 {
+			f, e := os.OpenFile(first, os.O_APPEND|os.O_WRONLY, 0600)
+			if e != nil {
+				return false, e
+			}
+			_, e = f.WriteString("changed\n")
+			if closeErr := f.Close(); e == nil {
+				e = closeErr
+			}
+			if e != nil {
+				return false, e
+			}
+			<-ctx.Done()
+		}
+		return false, nil
+	}, root)
+	if err == nil || got != nil {
+		t.Fatalf("changed completed source was retained: count=%d err=%v", len(got), err)
+	}
+}
+
+func TestAutomaticMapCursorManualCancellationStillFailsClosed(t *testing.T) {
+	root, first, allowed := mapCursorFixture(t)
+	if err := os.WriteFile(first, []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"first","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(filepath.Dir(first), "second.jsonl")
+	if err := os.WriteFile(second, []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"second","message":{"role":"user"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	allowed["claude\x00"+second] = true
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(first, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	got, _, err := automaticSelectedSourceMapCursorProgress(ctx, "", 32<<20, map[string]bool{"claude": true}, 32, allowed, 0, func(attributionsource.Entry) (bool, error) {
+		calls++
+		if calls == 4 {
+			cancel()
+		}
+		return false, nil
+	}, root)
+	if err == nil || got != nil {
+		t.Fatalf("manual cancellation retained map: count=%d err=%v", len(got), err)
 	}
 }
 

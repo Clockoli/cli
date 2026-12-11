@@ -248,6 +248,8 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 				if err := automaticMapSave(root, path, checkpoint); err != nil {
 					return empty, false, err
 				}
+			} else if errors.Is(verifyErr, context.DeadlineExceeded) {
+				return empty, false, verifyErr
 			} else {
 				// Transient I/O or cancellation does not invalidate the
 				// committed generation, and must not publish an old identity.
@@ -306,7 +308,16 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 			read, err = ai.ReadLocalClaudeSource(ctx, source, cursor)
 		}
 	}
-	if ctx.Err() != nil || (err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget)) || (err != nil && !read.Partial) {
+	if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return empty, false, err
+		}
+		return empty, false, errAutomaticSourceMap
+	}
+	if ctx.Err() != nil {
+		return empty, false, ctx.Err()
+	}
+	if err != nil && !read.Partial {
 		return empty, false, errAutomaticSourceMap
 	}
 	native := checkpoint.Native

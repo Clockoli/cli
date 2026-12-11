@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/attributionopencode"
@@ -147,8 +148,47 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		sources = append(sources[start:], sources[:start]...)
 	}
 	out := make(map[string]attributionsource.Entry, len(sources))
+	validated := make(map[string]os.FileInfo)
+	remainingSources := len(sources)
+	// Only cursor-backed normal syncs may retain a verified EOF on deadline.
+	// The rest of the inventory is deferred, never claimed complete.
+	deadlineSelection := func() (map[string]attributionsource.Entry, int, error) {
+		if root == "" || limit <= 0 || allowed == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) || len(out) == 0 {
+			return nil, 0, errAutomaticSourceMap
+		}
+		for alias, entry := range out {
+			original, ok := validated[alias]
+			if !ok {
+				return nil, 0, errAutomaticSourceMap
+			}
+			current, e := os.Stat(entry.SourcePath)
+			if e != nil || !current.Mode().IsRegular() || !os.SameFile(original, current) || current.Size() != original.Size() || !current.ModTime().Equal(original.ModTime()) {
+				return nil, 0, errAutomaticSourceMap
+			}
+		}
+		pending := deferred + remainingSources
+		for key := range allowed {
+			if (selected["opencode"] && strings.HasPrefix(key, "opencode\x00")) || (selected["hermes"] && strings.HasPrefix(key, "hermes\x00")) {
+				// A SQLite source can contain zero or many unfinished sessions.
+				// Deadline precludes counting them; never claim an exact total.
+				return out, -1, nil
+			}
+		}
+		if pending == 0 {
+			// All discovered JSONL entries were visited, but the deadline
+			// cannot certify the remaining native discovery as exhaustive.
+			return out, -1, nil
+		}
+		return out, pending, nil
+	}
 	unique := make([]os.FileInfo, 0, len(sources))
-	for _, source := range sources {
+	for i, source := range sources {
+		remainingSources = 0
+		for _, candidate := range sources[i:] {
+			if allowed == nil || allowed[candidate.Harness+"\x00"+candidate.Path] {
+				remainingSources++
+			}
+		}
 		if allowed != nil && !allowed[source.Harness+"\x00"+source.Path] {
 			continue
 		}
@@ -175,8 +215,11 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				continue
 			}
 		}
-		if ctx.Err() != nil || (source.Harness != "codex" && source.Harness != "claude") || source.Type != "jsonl" || !filepath.IsAbs(source.Path) {
+		if (source.Harness != "codex" && source.Harness != "claude") || source.Type != "jsonl" || !filepath.IsAbs(source.Path) {
 			return nil, 0, errAutomaticSourceMap
+		}
+		if ctx.Err() != nil {
+			return deadlineSelection()
 		}
 		info, err := os.Stat(source.Path)
 		if err != nil || !info.Mode().IsRegular() {
@@ -196,6 +239,9 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		if root != "" && limit > 0 {
 			entry, partial, e := automaticMapReadIncrement(ctx, root, source, info, &remaining)
 			if e != nil {
+				if errors.Is(e, context.DeadlineExceeded) {
+					return deadlineSelection()
+				}
 				return nil, 0, errAutomaticSourceMap
 			}
 			if partial {
@@ -207,6 +253,7 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				return nil, 0, errAutomaticSourceMap
 			}
 			out[alias] = entry
+			validated[alias] = info
 			continue
 		}
 		var cursor ai.ClockoliJSONLCursor
@@ -258,6 +305,10 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 			return nil, 0, errAutomaticSourceMap
 		}
 		out[alias] = attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path, NativeSessionID: native}
+	}
+	remainingSources = 0
+	if ctx.Err() != nil {
+		return deadlineSelection()
 	}
 	if selected == nil || selected["opencode"] {
 		legacy, err := ai.LocalOpenCodeFileSources(ctx)
