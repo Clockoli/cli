@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/attributionsource"
@@ -16,7 +17,10 @@ import (
 // inventing an identity or publishing a matching decision. A future append or
 // rewrite invalidates the collector cursor and therefore the marker name.
 func automaticEmptySourceMapEntries(ctx context.Context, progress *automaticProgress, allowed map[string]bool) (map[string]attributionsource.Entry, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	result := map[string]attributionsource.Entry{}
+	remainingHashBytes := int64(64 << 20)
 	if progress == nil || progress.store == nil {
 		return result, nil
 	}
@@ -63,13 +67,8 @@ func automaticEmptySourceMapEntries(ctx context.Context, progress *automaticProg
 			return nil, err
 		}
 		if !verified {
-			info, statErr := os.Stat(source.Path)
-			if statErr != nil || !info.Mode().IsRegular() || info.Size() != cursor.SourceSize {
-				continue
-			}
-			digest, hashErr := runPreparationHash(source.Path)
-			if hashErr != nil || digest != cursor.Fingerprint {
-				continue
+			if !automaticVerifiedJSONLHash(ctx, source.Path, cursor.SourceSize, cursor.Fingerprint, &remainingHashBytes) {
+				return nil, errAutomaticSourceMap
 			}
 		}
 		entry := attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path}
@@ -80,6 +79,9 @@ func automaticEmptySourceMapEntries(ctx context.Context, progress *automaticProg
 		if !finished {
 			result[automaticSourceAlias(source.Harness, source.Path)] = entry
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

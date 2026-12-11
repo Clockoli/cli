@@ -779,6 +779,38 @@ func TestAutomaticMapCursorCodexLargeResume(t *testing.T) {
 	}
 }
 
+func TestAutomaticMapDefersOversizedCodexWithoutBlockingIndependentSource(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(root, "codex", "sessions", "2026", "12", "01")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
+	large := filepath.Join(base, "large.jsonl")
+	file, err := os.OpenFile(large, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(65 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(base, "small.jsonl")
+	if err := os.WriteFile(small, []byte(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"small-session"}}`+"\n"+`{"type":"event_msg","timestamp":"2026-12-01T10:00:01Z","payload":{"type":"user_message","text":"synthetic task"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"codex\x00" + large: true, "codex\x00" + small: true}
+	got, deferred, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, map[string]bool{"codex": true}, 1, allowed, 0, func(attributionsource.Entry) (bool, error) { return false, nil }, filepath.Join(root, "progress"))
+	if err != nil || len(got) != 1 || deferred != 1 || got[automaticSourceAlias("codex", small)].NativeSessionID != "small-session" {
+		t.Fatalf("independent source blocked: count=%d deferred=%d err=%v", len(got), deferred, err)
+	}
+}
+
 func TestAutomaticMapAgedRotationWithSustainedNewSources(t *testing.T) {
 	root, path, allowed := mapCursorFixture(t)
 	// Keep the large source older than each new source; each invocation should

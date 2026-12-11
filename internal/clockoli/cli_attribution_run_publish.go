@@ -47,6 +47,21 @@ func runPrivateJSON(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// The complete collector cursor is the JSONL digest consumed by the mapper.
+// Physical proof belongs to the mapper and publication-boundary callback;
+// hashing the whole file here duplicates an unbounded native-source read.
+func selectedJSONLCursorDigest(ctx context.Context, store *activitystore.Store, sourceID, path string) (string, error) {
+	cursor, found, err := store.Cursor(ctx, sourceID)
+	if err != nil || !found || cursor.Generation < 1 || cursor.Status != "complete" || cursor.Offset != cursor.SourceSize || cursor.SourceSize < 0 || !portDigest(cursor.Fingerprint) {
+		return "", errors.New("selected JSONL cursor unavailable")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != cursor.SourceSize {
+		return "", errors.New("selected JSONL source size changed")
+	}
+	return cursor.Fingerprint, nil
+}
+
 // Resolve every native alias and task URL against the same complete collected
 // store before a provider call. Preparation has refreshed the Hermes snapshot
 // fingerprint through the existing collector; the mapper additionally checks
@@ -93,20 +108,6 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		if entry.Agent == "hermes" {
 			path = c.prepare.HermesState
 		}
-		digest := ""
-		if entry.Agent == "opencode" {
-			snapshot, snapshotErr := attributionopencode.Read(ctx, path)
-			if snapshotErr != nil || !snapshot.Sessions[entry.NativeSessionID] {
-				return fail(errors.New("selected OpenCode source unavailable"))
-			}
-			digest = snapshot.Fingerprint
-		} else {
-			digest, err = runPreparationHash(path)
-			if err != nil {
-				return fail(errors.New("selected native source unavailable"))
-			}
-		}
-		sources[id] = attributionmapping.Source{Agent: entry.Agent, SourcePath: path, NativeSessionID: entry.NativeSessionID, SHA256: digest}
 		typ := "jsonl"
 		if entry.Agent == "hermes" || entry.Agent == "opencode" {
 			typ = "sqlite"
@@ -115,6 +116,25 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		if err != nil {
 			return fail(err)
 		}
+		digest := ""
+		if entry.Agent == "opencode" {
+			snapshot, snapshotErr := attributionopencode.Read(ctx, path)
+			if snapshotErr != nil || !snapshot.Sessions[entry.NativeSessionID] {
+				return fail(errors.New("selected OpenCode source unavailable"))
+			}
+			digest = snapshot.Fingerprint
+		} else if typ == "jsonl" {
+			digest, err = selectedJSONLCursorDigest(ctx, store, sourceID, path)
+			if err != nil {
+				return fail(errors.New("selected native source unavailable"))
+			}
+		} else {
+			digest, err = runPreparationHash(path)
+			if err != nil {
+				return fail(errors.New("selected native source unavailable"))
+			}
+		}
+		sources[id] = attributionmapping.Source{Agent: entry.Agent, SourcePath: path, NativeSessionID: entry.NativeSessionID, SHA256: digest}
 		sourceHashes[sourceID] = digest
 	}
 	activity := filepath.Join(prepared.Port, "activity.sqlite")
@@ -241,10 +261,73 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	return &attributionRunPublication{store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
 }
 
-// Publish only after SaveAttributionBatch atomically binds every selection and
-// measured usage. A restart can replay the validated response and each batch
-// of decisions without another provider invocation.
-func (p *attributionRunPublication) publish(ctx context.Context, record portBatchRecord) (int, error) {
+// Bind measured usage first, but keep choices pending until the final physical
+// source gate and decision translation have both succeeded.
+func (p *attributionRunPublication) saveUsage(ctx context.Context, record portBatchRecord) error {
+	batch, err := p.recordBatch(record)
+	if err != nil || len(p.cases) == 0 {
+		return err
+	}
+	return p.store.SaveAttributionUsage(ctx, batch)
+}
+
+func (p *attributionRunPublication) recordBatch(record portBatchRecord) (activitystore.AttributionBatch, error) {
+	if len(p.cases) != 0 {
+		if record.Model != p.model || record.WireSHA256 == "" || len(record.Results) != len(p.cases) {
+			return activitystore.AttributionBatch{}, errors.New("batch result does not match the prepared request")
+		}
+		batch := p.query
+		batch.Cases = make([]activitystore.AttributionBatchCase, len(p.query.Cases))
+		for i, candidate := range p.query.Cases {
+			batch.Cases[i] = activitystore.AttributionBatchCase{ID: candidate.ID, Offers: append([]activitystore.AttributionBatchOffer(nil), candidate.Offers...)}
+		}
+		batch.InputTokens, batch.OutputTokens = record.InputTokens, record.OutputTokens
+		for i, decision := range record.Results {
+			if decision.ID != p.cases[i].ID {
+				return activitystore.AttributionBatch{}, errors.New("batch decision order differs from request")
+			}
+			selected := map[string]bool{}
+			for _, alias := range decision.SelectedTaskIDs {
+				selected[alias] = true
+			}
+			for j, alias := range p.cases[i].TaskOptions {
+				task := p.input.Tasks[alias]
+				choice := p.store.ScopedID("python-port-abstain-v4", batch.ContextID, batch.Cases[i].ID, task.TaskID)
+				if selected[alias] {
+					choice = task.TaskID
+				}
+				batch.Cases[i].Offers[j].ChoiceID = choice
+			}
+		}
+		return batch, nil
+	}
+	return activitystore.AttributionBatch{}, nil
+}
+
+// Choices are committed only after translation and the last physical prewrite
+// check; SaveAttributionBatch checks task revisions and promotes pending usage.
+func (p *attributionRunPublication) saveBatch(ctx context.Context, record portBatchRecord) error {
+	if len(p.cases) == 0 {
+		return nil
+	}
+	batch, err := p.recordBatch(record)
+	if err != nil {
+		return err
+	}
+	if err := p.store.SaveAttributionBatch(ctx, batch); err != nil {
+		return err
+	}
+	stored, ok, err := p.store.ReadAttributionBatch(ctx, p.query)
+	if err != nil || !ok || stored.InputTokens != batch.InputTokens || stored.OutputTokens != batch.OutputTokens {
+		return fmt.Errorf("batch usage and choices not durable: found=%t read=%v input_match=%t output_match=%t", ok, err, stored.InputTokens == batch.InputTokens, stored.OutputTokens == batch.OutputTokens)
+	}
+	return nil
+}
+
+func (p *attributionRunPublication) publish(ctx context.Context, record portBatchRecord, beforeWrite ...func() error) (int, error) {
+	if err := p.saveUsage(ctx, record); err != nil {
+		return 0, err
+	}
 	input := p.input
 	input.Results = record.Results
 	if len(p.reused) > 0 {
@@ -262,42 +345,6 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 				return 0, errors.New("missing incremental decision")
 			}
 			input.Results = append(input.Results, d)
-		}
-	}
-	if len(p.cases) != 0 {
-		if record.Model != p.model || record.WireSHA256 == "" || len(record.Results) != len(p.cases) {
-			return 0, errors.New("batch result does not match the prepared request")
-		}
-		batch := p.query
-		batch.Cases = make([]activitystore.AttributionBatchCase, len(p.query.Cases))
-		for i, candidate := range p.query.Cases {
-			batch.Cases[i] = activitystore.AttributionBatchCase{ID: candidate.ID, Offers: append([]activitystore.AttributionBatchOffer(nil), candidate.Offers...)}
-		}
-		batch.InputTokens, batch.OutputTokens = record.InputTokens, record.OutputTokens
-		for i, decision := range record.Results {
-			if decision.ID != p.cases[i].ID {
-				return 0, errors.New("batch decision order differs from request")
-			}
-			selected := map[string]bool{}
-			for _, alias := range decision.SelectedTaskIDs {
-				selected[alias] = true
-			}
-			for j, alias := range p.cases[i].TaskOptions {
-				task := input.Tasks[alias]
-				choice := p.store.ScopedID("python-port-abstain-v4", batch.ContextID, batch.Cases[i].ID, task.TaskID)
-				if selected[alias] {
-					choice = task.TaskID
-				}
-				batch.Cases[i].Offers[j].ChoiceID = choice
-			}
-		}
-		if err := p.store.SaveAttributionBatch(ctx, batch); err != nil {
-			return 0, err
-		}
-		query := p.query
-		stored, ok, err := p.store.ReadAttributionBatch(ctx, query)
-		if err != nil || !ok || stored.InputTokens != batch.InputTokens || stored.OutputTokens != batch.OutputTokens {
-			return 0, fmt.Errorf("batch usage and choices not durable: found=%t read=%v input_match=%t output_match=%t", ok, err, stored.InputTokens == batch.InputTokens, stored.OutputTokens == batch.OutputTokens)
 		}
 	}
 	var trace struct {
@@ -406,6 +453,16 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 		publication := p.publications[id]
 		sets = append(sets, publication)
 		published += len(publication.Decisions)
+	}
+	// Translation and manual-override lookups may be slow. Revalidate the
+	// selected physical inputs after that work, at the database write boundary.
+	if len(beforeWrite) != 0 && beforeWrite[0] != nil {
+		if err := beforeWrite[0](); err != nil {
+			return 0, err
+		}
+	}
+	if err := p.saveBatch(ctx, record); err != nil {
+		return 0, err
 	}
 	if err := p.store.PublishReconciliationCandidateSets(ctx, sets); err != nil {
 		return 0, err

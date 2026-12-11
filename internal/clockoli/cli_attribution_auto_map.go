@@ -20,9 +20,34 @@ const (
 	automaticSourceMapLimit           = 2048
 	automaticSourceMapDeadline        = 30 * time.Second
 	automaticSourceMapWorkLimit int64 = 1024 * 1024 * 1024
+	// Native candidate mapping currently verifies one whole JSONL source
+	// within 64 MiB. Defer a larger file before it enters a frozen batch;
+	// retain its collector cursor and retry when the mapper can page it.
+	automaticNativeMappingSourceLimit int64 = 64 << 20
 )
 
 var errAutomaticSourceMap = errors.New("automatic source map incomplete")
+
+// One Claude native session can appear in several physical files. The port
+// requires unique session ownership, so defer every colliding file rather than
+// choosing a winner or silently dropping evidence from another file.
+func automaticDeferDuplicateClaudeNative(out map[string]attributionsource.Entry, validated map[string]os.FileInfo) int {
+	counts := map[string]int{}
+	for _, entry := range out {
+		if entry.Agent == "claude" {
+			counts[entry.NativeSessionID]++
+		}
+	}
+	deferred := 0
+	for alias, entry := range out {
+		if entry.Agent == "claude" && counts[entry.NativeSessionID] > 1 {
+			delete(out, alias)
+			delete(validated, alias)
+			deferred++
+		}
+	}
+	return deferred
+}
 
 // automaticAttributionSourceMap selects only native discovered Codex/Claude
 // transcripts. An optional already sealed Hermes snapshot supplies session IDs.
@@ -166,7 +191,7 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				return nil, 0, errAutomaticSourceMap
 			}
 		}
-		pending := deferred + remainingSources
+		pending := deferred + remainingSources + automaticDeferDuplicateClaudeNative(out, validated)
 		for key := range allowed {
 			if (selected["opencode"] && strings.HasPrefix(key, "opencode\x00")) || (selected["hermes"] && strings.HasPrefix(key, "hermes\x00")) {
 				// A SQLite source can contain zero or many unfinished sessions.
@@ -224,6 +249,10 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		info, err := os.Stat(source.Path)
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, 0, errAutomaticSourceMap
+		}
+		if root != "" && limit > 0 && info.Size() > automaticNativeMappingSourceLimit {
+			deferred++
+			continue
 		}
 		duplicate := false
 		for _, other := range unique {
@@ -314,6 +343,12 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		out[alias] = attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path, NativeSessionID: native}
 	}
 	remainingSources = 0
+	if duplicates := automaticDeferDuplicateClaudeNative(out, validated); duplicates != 0 {
+		if root == "" || limit <= 0 {
+			return nil, 0, errAutomaticSourceMap
+		}
+		deferred += duplicates
+	}
 	if ctx.Err() != nil {
 		return deadlineSelection()
 	}

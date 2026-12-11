@@ -61,6 +61,8 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		}
 		defer evidence.Close()
 	}
+	sourceCursors := map[string]activitystore.CursorState{}
+	physicalInputs := map[string]string{}
 	for key := range allowed {
 		sep := -1
 		for i := range key {
@@ -85,6 +87,7 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		if e != nil || !ok || cursor.Status != "complete" {
 			return nil, errors.New("source cursor changed")
 		}
+		sourceCursors[key] = cursor
 		fingerprint, e := store.SourceMatchingFingerprint(ctx, id, cursor)
 		if e != nil {
 			return nil, e
@@ -93,19 +96,25 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		if e != nil {
 			return nil, e
 		}
-		if harness == "opencode" {
-			// SQLite may rewrite earlier pages without advancing the collector
-			// cursor; bind the physical main/WAL bytes as well.
-			for _, suffix := range []string{"", "-wal"} {
-				physical, hashErr := runPreparationHash(path + suffix)
-				if hashErr != nil {
-					if suffix == "-wal" && errors.Is(hashErr, os.ErrNotExist) {
-						continue
-					}
-					return nil, hashErr
-				}
-				input = append(input, physical...)
+		if harness == "codex" || harness == "claude" {
+			// Selection already verified the complete cursor against the
+			// source (using its authenticated marker or a bounded hash).
+			// This version keeps the completion key tied to that physical
+			// revision even when date-range collection has no marker.
+			physical, e := runPhysicalInputVersion(path)
+			if e != nil {
+				return nil, e
 			}
+			physicalInputs[key] = physical
+			input = append(input, physical...)
+		}
+		if harness == "opencode" {
+			physical, e := runSQLiteInputVersion(path)
+			if e != nil {
+				return nil, e
+			}
+			physicalInputs[key] = physical
+			input = append(input, physical...)
 		}
 		inputHash := sha256.Sum256(input)
 		p.sourceInputs[key] = hex.EncodeToString(inputHash[:])
@@ -122,8 +131,41 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		h := sha256.Sum256(body)
 		p.fingerprints[key] = hex.EncodeToString(h[:])
 	}
+	// Never publish a pre-rewrite cursor with a post-rewrite physical revision.
+	for key := range allowed {
+		sep := -1
+		for i := range key {
+			if key[i] == 0 {
+				sep = i
+				break
+			}
+		}
+		if sep < 0 {
+			return nil, errors.New("invalid source identity")
+		}
+		harness, path := key[:sep], key[sep+1:]
+		typ := "jsonl"
+		read := runPhysicalInputVersion
+		if harness == "opencode" || harness == "hermes" {
+			typ = "sqlite"
+			read = runSQLiteInputVersion
+		}
+		id, e := store.SourceID(harness, typ, path)
+		if e != nil {
+			return nil, e
+		}
+		cursor, ok, e := store.Cursor(ctx, id)
+		if e != nil || !ok || cursor != sourceCursors[key] {
+			return nil, errors.New("source cursor changed")
+		}
+		if harness != "hermes" {
+			if current, e := read(path); e != nil || current != physicalInputs[key] {
+				return nil, errors.New("selected physical input changed")
+			}
+		}
+	}
 	if hermesState != "" {
-		fingerprint, e := runPreparationHash(hermesState)
+		fingerprint, e := runSQLiteInputVersion(hermesState)
 		if e != nil {
 			return nil, e
 		}

@@ -2,11 +2,13 @@ package attributionmapping
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -23,14 +25,23 @@ func claudeCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nat
 	}
 	defer f.Close()
 	r := bufio.NewReader(f)
+	limits := candidateLimitsFor(ctx)
 	result := map[string]nativeCandidate{}
 	var offset int64
 	line := 0
+	ownerKnown := false
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		raw, e := r.ReadBytes('\n')
+		if limits.bytes <= 0 {
+			if _, e := r.Peek(1); e == io.EOF {
+				break
+			}
+			return nil, ErrUnsupported
+		}
+		raw, consumed, e := readNativeLine(ctx, r, 16<<20, limits.bytes)
+		limits.bytes -= consumed
 		if len(raw) == 0 && e == io.EOF {
 			break
 		}
@@ -39,6 +50,49 @@ func claudeCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nat
 		}
 		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
 			return nil, ErrUnsupported
+		}
+		// A source-map entry represents exactly one physical Claude session.
+		// Inspect every accepted line, including metadata-only A→B→A lines;
+		// struct unmarshaling alone hides duplicate/case-folded identity keys.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		if token, e := dec.Token(); e != nil || token != json.Delim('{') {
+			return nil, ErrMismatch
+		}
+		seenID := false
+		for dec.More() {
+			key, e := dec.Token()
+			if e != nil {
+				return nil, ErrMismatch
+			}
+			name, ok := key.(string)
+			if !ok || strings.EqualFold(name, "sessionId") && (name != "sessionId" || seenID) {
+				return nil, ErrMismatch
+			}
+			if name == "sessionId" {
+				seenID = true
+				value, e := dec.Token()
+				id, ok := value.(string)
+				if e != nil || !ok || id == "" || len(id) > 256 || strings.ContainsRune(id, 0) || id != s.NativeSessionID {
+					return nil, ErrMismatch
+				}
+			} else {
+				var ignored json.RawMessage
+				if dec.Decode(&ignored) != nil {
+					return nil, ErrMismatch
+				}
+			}
+		}
+		if seenID {
+			ownerKnown = true
+		}
+		if !ownerKnown {
+			return nil, ErrMismatch
+		}
+		if _, e := dec.Token(); e != nil {
+			return nil, ErrMismatch
+		}
+		if _, e := dec.Token(); e != io.EOF {
+			return nil, ErrMismatch
 		}
 		line++
 		var rec struct {
@@ -55,8 +109,8 @@ func claudeCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nat
 		}
 		if rec.Type == "user" && !rec.Timestamp.IsZero() {
 			// The collector discards contradictory user roles and pure tool-result
-			// lines. A missing explicit native ID cannot attest this frozen source.
-			if rec.SessionID == s.NativeSessionID && (rec.Message.Role == "" || rec.Message.Role == "user") {
+			// lines. An omitted ID inherits only the earlier verified owner.
+			if ownerKnown && (rec.SessionID == "" || rec.SessionID == s.NativeSessionID) && (rec.Message.Role == "" || rec.Message.Role == "user") {
 				var content string
 				var blocks []struct {
 					Type string `json:"type"`
@@ -77,6 +131,10 @@ func claudeCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nat
 					}
 				}
 				if hasText {
+					if limits.count >= maxNativeCandidates {
+						return nil, ErrUnsupported
+					}
+					limits.count++
 					event := attributioncorpus.IdentityEvent(idKey, "claude", native, "line:"+strconv.Itoa(line))
 					alias := attributioncorpus.DigestAlias(aliasKey, "E", event)
 					result[alias] = nativeCandidate{evidence: store.ScopedID("observation", sourceID, strconv.FormatInt(offset, 10), "message", "user")}

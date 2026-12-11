@@ -30,11 +30,149 @@ import (
 var ErrUnsupported = errors.New("attributionmapping: exact source mapping unsupported")
 var ErrMismatch = errors.New("attributionmapping: exact identity or evidence mismatch")
 
+const maxNativeCandidates = 10000
+const nativeCandidateByteBudget int64 = 64 << 20
+
+type candidateLimits struct {
+	bytes int64
+	count int
+}
+type candidateLimitsKey struct{}
+
+func candidateLimitsFor(ctx context.Context) *candidateLimits {
+	if v, ok := ctx.Value(candidateLimitsKey{}).(*candidateLimits); ok {
+		return v
+	}
+	return &candidateLimits{bytes: nativeCandidateByteBudget}
+}
+
+// ReadSlice keeps allocations bounded even when an untrusted line has no newline.
+func readNativeLine(ctx context.Context, r *bufio.Reader, lineLimit int, remaining int64) ([]byte, int64, error) {
+	return readCandidateLine(ctx, r, lineLimit, remaining, nil)
+}
+func readCandidateLine(ctx context.Context, r *bufio.Reader, lineLimit int, remaining int64, projection *codexCandidateProjection) ([]byte, int64, error) {
+	var raw []byte
+	var consumed int64
+	projecting := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, consumed, err
+		}
+		chunk, err := r.ReadSlice('\n')
+		consumed += int64(len(chunk))
+		if consumed > remaining || (projection == nil && consumed > int64(lineLimit)) {
+			return nil, consumed, ErrUnsupported
+		}
+		if projection != nil && consumed > int64(lineLimit) {
+			if !projecting {
+				if e := projection.feed(raw); e != nil {
+					return nil, consumed, ErrUnsupported
+				}
+				raw = nil
+				projecting = true
+			}
+			if e := projection.feed(chunk); e != nil {
+				return nil, consumed, ErrUnsupported
+			}
+		}
+		if !projecting {
+			raw = append(raw, chunk...)
+		}
+		if err == nil {
+			return raw, consumed, nil
+		}
+		if err != bufio.ErrBufferFull {
+			return raw, consumed, err
+		}
+	}
+}
+
+// For oversized Codex compactions, retain JSON structure and bounded scalar
+// metadata, but not the historical message strings or replacement history.
+type codexCandidateProjection struct {
+	out                          []byte
+	stack                        []byte
+	inString, escaped, key, keep bool
+	unicodeDigits                int
+	lastKey                      []byte
+	previous                     byte
+}
+
+func (p *codexCandidateProjection) feed(chunk []byte) error {
+	for _, b := range chunk {
+		if p.inString {
+			if p.unicodeDigits > 0 {
+				if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+					return ErrUnsupported
+				}
+				p.unicodeDigits--
+			} else if p.escaped {
+				if b == 'u' {
+					p.unicodeDigits = 4
+				} else if b != '"' && b != '\\' && b != '/' && b != 'b' && b != 'f' && b != 'n' && b != 'r' && b != 't' {
+					return ErrUnsupported
+				}
+				p.escaped = false
+			} else if b == '\\' {
+				p.escaped = true
+			} else if b == '"' {
+				p.inString = false
+				if p.key {
+					start := len(p.out) - 1
+					for start > 0 && p.out[start-1] != '"' {
+						start--
+					}
+					p.lastKey = append(p.lastKey[:0], p.out[start:len(p.out)]...)
+				}
+				p.out = append(p.out, '"')
+				p.previous = '"'
+				continue
+			} else if b < 0x20 {
+				return ErrUnsupported
+			}
+			if p.keep {
+				p.out = append(p.out, b)
+			}
+			if len(p.out) > 1<<20 {
+				return ErrUnsupported
+			}
+			continue
+		}
+		if b == '"' {
+			p.inString = true
+			p.key = len(p.stack) > 0 && p.stack[len(p.stack)-1] == '{' && (p.previous == '{' || p.previous == ',')
+			p.keep = p.key || string(p.lastKey) == "type" || string(p.lastKey) == "timestamp" || string(p.lastKey) == "role" || string(p.lastKey) == "turn_id"
+			p.out = append(p.out, '"')
+			continue
+		}
+		if b == '{' || b == '[' {
+			if len(p.stack) >= 64 {
+				return ErrUnsupported
+			}
+			p.stack = append(p.stack, b)
+		}
+		if b == '}' || b == ']' {
+			if len(p.stack) == 0 {
+				return ErrUnsupported
+			}
+			p.stack = p.stack[:len(p.stack)-1]
+		}
+		p.out = append(p.out, b)
+		if len(p.out) > 1<<20 {
+			return ErrUnsupported
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			p.previous = b
+		}
+	}
+	return nil
+}
+
 type Source struct {
 	Agent           string
 	SourcePath      string // Explicit sealed native source; never returned or logged.
 	NativeSessionID string // Required for Hermes and Claude source-map entries.
-	SHA256          string // Digest of the sealed file, checked before and after mapping.
+	SHA256          string // JSONL: exact complete collector cursor fingerprint; SQLite: sealed file digest.
 }
 type Config struct {
 	ActivityDB                string            // Immutable, sidecar-free native activity SQLite.
@@ -95,6 +233,84 @@ func sealed(path, expected string, sqlite bool) error {
 	}
 	return nil
 }
+
+// JSONL fallback is deliberately small and charged across all selected sources.
+// A physical-version proof has no total-file-size cap on supported platforms.
+const mappingJSONLFallbackBudget int64 = 64 << 20
+
+func verifyMappingJSONL(ctx context.Context, store *activitystore.Store, s Source, cursor activitystore.CursorState, remaining *int64) error {
+	if ctx.Err() != nil || remaining == nil || s.SourcePath == "" ||
+		cursor.Status != "complete" || cursor.Offset < 0 || cursor.Offset != cursor.SourceSize ||
+		cursor.SourceIdentity == "" || len(cursor.Fingerprint) != 64 || s.SHA256 != cursor.Fingerprint {
+		return ErrUnsupported
+	}
+	source := ai.LocalActivitySource{Harness: s.Agent, Type: "jsonl", Path: s.SourcePath}
+	verified, err := activitycollect.VerifiedJSONLSource(ctx, store, source, cursor)
+	if err != nil {
+		return ErrUnsupported
+	}
+	if verified {
+		return nil
+	}
+	// Charge before opening: no unsupported-platform source can evade the
+	// cumulative cap by presenting a huge file or a changed EOF.
+	// The strict cursor reader hashes the committed prefix twice as well as
+	// this independent file check; charge all three physical passes.
+	if cursor.SourceSize > *remaining/3 || cursor.SourceSize < 0 {
+		return ErrUnsupported
+	}
+	*remaining -= 3 * cursor.SourceSize
+	f, err := os.Open(s.SourcePath)
+	if err != nil {
+		return ErrUnsupported
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil || !before.Mode().IsRegular() || before.Size() != cursor.SourceSize {
+		return ErrMismatch
+	}
+	h := sha256.New()
+	buf := make([]byte, 64*1024)
+	for left := cursor.SourceSize; left > 0; {
+		if ctx.Err() != nil {
+			return ErrUnsupported
+		}
+		n := int64(len(buf))
+		if left < n {
+			n = left
+		}
+		read, e := io.ReadFull(f, buf[:int(n)])
+		if e != nil {
+			return ErrMismatch
+		}
+		h.Write(buf[:read])
+		left -= int64(read)
+	}
+	end, e := f.Stat()
+	atPath, pathErr := os.Stat(s.SourcePath)
+	if e != nil || pathErr != nil || !os.SameFile(before, end) || !os.SameFile(end, atPath) ||
+		before.Size() != end.Size() || end.Size() != atPath.Size() ||
+		!before.ModTime().Equal(end.ModTime()) || !end.ModTime().Equal(atPath.ModTime()) {
+		return ErrMismatch
+	}
+	if hex.EncodeToString(h.Sum(nil)) != cursor.Fingerprint {
+		return ErrMismatch
+	}
+	read, err := ai.ReadClockoliJSONLSource(ctx, s.SourcePath, ai.ClockoliJSONLCursor{
+		Offset: cursor.Offset, SourceSize: cursor.SourceSize,
+		PrefixSHA256: cursor.Fingerprint, SourceID: cursor.SourceIdentity,
+	}, func(int64, bool, []byte) error { return ErrMismatch })
+	if err != nil || read.Partial || read.Reset || read.Cursor.Offset != cursor.Offset ||
+		read.Cursor.SourceSize != cursor.SourceSize || read.Cursor.PrefixSHA256 != cursor.Fingerprint ||
+		read.Cursor.SourceID != cursor.SourceIdentity {
+		return ErrMismatch
+	}
+	return nil
+}
+func strictClaudePhysicalRead(read ai.LocalActivityRead, cursor activitystore.CursorState) bool {
+	return !read.MixedNativeIDs && !read.Partial && !read.Reset &&
+		read.Cursor.SourceID == cursor.SourceIdentity && read.Cursor.Offset == cursor.Offset
+}
 func openImmutable(path string) (*sql.DB, error) {
 	if err := ai.CheckHermesSourceSealed(path); err != nil {
 		return nil, ErrUnsupported
@@ -130,7 +346,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, `select activity_alias,event_alias,agent,logical_alias,utc,coalesce(native_turn_alias,''),source_id from activities order by source_id,event_alias`)
+	rows, err := db.QueryContext(ctx, `select activity_alias,event_alias,agent,logical_alias,utc,coalesce(native_turn_alias,''),source_id from activities order by source_id,event_alias limit ?`, maxNativeCandidates+1)
 	if err != nil {
 		return nil, ErrUnsupported
 	}
@@ -145,6 +361,10 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			err = ErrMismatch
 			break
 		}
+		if len(used) >= maxNativeCandidates {
+			err = ErrUnsupported
+			break
+		}
 		used[v.alias] = true
 		activities[v.source] = append(activities[v.source], v)
 	}
@@ -153,10 +373,18 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 	}
 	rows.Close()
 	if err != nil {
+		if errors.Is(err, ErrUnsupported) {
+			return nil, ErrUnsupported
+		}
 		return nil, ErrMismatch
 	}
 	result := map[string]Mapping{}
 	matched := map[string]bool{}
+	fallbackBudget := mappingJSONLFallbackBudget
+	// A timeout bounds fallback work even on slow filesystems.
+	verificationCtx, cancelVerification := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelVerification()
+	verificationCtx = context.WithValue(verificationCtx, candidateLimitsKey{}, &candidateLimits{bytes: nativeCandidateByteBudget})
 	for native, group := range activities {
 		s, ok := c.Sources[native]
 		if !ok || s.Agent != group[0].agent || s.SourcePath == "" {
@@ -182,8 +410,10 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			if err != nil || attributionopencode.Verify(s.SHA256, openCodeSnapshot) != nil || !openCodeSnapshot.Sessions[s.NativeSessionID] {
 				return nil, ErrMismatch
 			}
-		} else if err = sealed(s.SourcePath, s.SHA256, s.Agent == "hermes"); err != nil {
-			return nil, fmt.Errorf("%w: source_seal", err)
+		} else if s.Agent == "hermes" {
+			if err = sealed(s.SourcePath, s.SHA256, true); err != nil {
+				return nil, fmt.Errorf("%w: source_seal", err)
+			}
 		}
 		typ := "jsonl"
 		if s.Agent == "hermes" || s.Agent == "opencode" {
@@ -217,23 +447,9 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 				return nil, fmt.Errorf("%w: source_eof", ErrUnsupported)
 			}
 		}
-		if s.Agent == "codex" && cursor.Fingerprint != s.SHA256 {
-			return nil, fmt.Errorf("%w: codex_prefix", ErrUnsupported) // Missing exact collected JSONL prefix.
-		}
-		if s.Agent == "codex" && ai.VerifyLocalCodexContextSource(ctx, ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: s.SourcePath}, ai.ClockoliJSONLCursor{
-			Offset: cursor.Offset, SourceSize: cursor.SourceSize, PrefixSHA256: cursor.Fingerprint, SourceID: cursor.SourceIdentity,
-		}) != nil {
-			return nil, fmt.Errorf("%w: codex_physical_identity", ErrUnsupported) // Hash alone does not attest the physical file.
-		}
-		if s.Agent == "claude" {
-			if cursor.Fingerprint != s.SHA256 || cursor.SourceIdentity == "" {
-				return nil, ErrMismatch
-			}
-			read, e := ai.ReadLocalClaudeSource(ctx, ai.LocalActivitySource{Harness: "claude", Type: "jsonl", Path: s.SourcePath}, ai.ClockoliJSONLCursor{
-				Offset: cursor.Offset, SourceSize: cursor.SourceSize, PrefixSHA256: cursor.Fingerprint, SourceID: cursor.SourceIdentity,
-			})
-			if e != nil || read.Partial || read.Reset || read.Cursor.SourceID != cursor.SourceIdentity || read.Cursor.Offset != cursor.Offset {
-				return nil, fmt.Errorf("%w: claude_physical_identity", ErrUnsupported)
+		if s.Agent == "codex" || s.Agent == "claude" {
+			if err := verifyMappingJSONL(verificationCtx, c.Store, s, cursor, &fallbackBudget); err != nil {
+				return nil, fmt.Errorf("%w: jsonl_source", err)
 			}
 		}
 		if s.Agent == "hermes" {
@@ -260,13 +476,13 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 		}
 		candidates := map[string]nativeCandidate{}
 		if s.Agent == "codex" {
-			candidates, err = codexCandidates(ctx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
+			candidates, err = codexCandidates(verificationCtx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
 		} else if s.Agent == "hermes" {
 			candidates, err = hermesCandidates(ctx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
 		} else if s.Agent == "opencode" {
 			candidates, err = openCodeCandidates(openCodeSnapshot, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
 		} else {
-			candidates, err = claudeCandidates(ctx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
+			candidates, err = claudeCandidates(verificationCtx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s_native_candidate", err, s.Agent)
@@ -298,7 +514,11 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			if afterErr != nil || attributionopencode.Verify(s.SHA256, after) != nil {
 				return nil, ErrMismatch
 			}
-		} else if err = sealed(s.SourcePath, s.SHA256, s.Agent == "hermes"); err != nil {
+		} else if s.Agent == "hermes" {
+			if err = sealed(s.SourcePath, s.SHA256, true); err != nil {
+				return nil, err
+			}
+		} else if err = verifyMappingJSONL(verificationCtx, c.Store, s, cursor, &fallbackBudget); err != nil {
 			return nil, err
 		}
 		current, ok, e := c.Store.Cursor(ctx, sourceID)
@@ -337,6 +557,7 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 	}
 	defer f.Close()
 	r := bufio.NewReader(f)
+	limits := candidateLimitsFor(ctx)
 	result := map[string]nativeCandidate{}
 	var offset int64
 	line := 0
@@ -347,12 +568,32 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		raw, err := r.ReadBytes('\n')
+		if limits.bytes <= 0 {
+			if _, e := r.Peek(1); e == io.EOF {
+				break
+			}
+			return nil, ErrUnsupported
+		}
+		projection := &codexCandidateProjection{}
+		raw, consumed, err := readCandidateLine(ctx, r, 10<<20, limits.bytes, projection)
+		limits.bytes -= consumed
 		if len(raw) == 0 && err == io.EOF {
 			break
 		}
 		if err != nil && err != io.EOF {
 			return nil, ErrUnsupported
+		}
+		if consumed > 10<<20 {
+			if !json.Valid(projection.out) {
+				return nil, ErrUnsupported
+			}
+			var kind struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(projection.out, &kind) != nil || kind.Type != "compacted" {
+				return nil, ErrUnsupported
+			}
+			raw = projection.out
 		}
 		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
 			return nil, ErrUnsupported
@@ -396,6 +637,9 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 			}
 		}
 		if rec.Type == "response_item" && rec.Payload.Type == "message" && rec.Payload.Role == "user" {
+			if limits.count >= maxNativeCandidates {
+				return nil, ErrUnsupported
+			}
 			if session == "" || delegated {
 				return nil, ErrUnsupported
 			}
@@ -409,9 +653,13 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 			if active != "" {
 				candidate.turn = nativeAlias(aliasKey, "T", "native_codex_turn", session, active)
 			}
+			if _, exists := result[alias]; exists {
+				return nil, ErrMismatch
+			}
 			result[alias] = candidate
+			limits.count++
 		}
-		offset += int64(len(raw))
+		offset += consumed
 	}
 	if delegated {
 		return nil, ErrUnsupported

@@ -171,3 +171,65 @@ func TestAttributionBatchRollbackAndValidation(t *testing.T) {
 		t.Fatalf("partial replay: %v", err)
 	}
 }
+
+func TestAttributionBatchUsageSurvivesTaskRevisionConflict(t *testing.T) {
+	s, _, _ := fixture(t)
+	defer s.Close()
+	ctx := context.Background()
+	task := s.ScopedID("task", "usage-conflict")
+	if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: task, Text: "before"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	batch := AttributionBatch{ID: s.ScopedID("invocation", "usage-conflict"), ContextID: s.ScopedID("context", "usage-conflict"), ModelID: "model", PromptVersion: "v1", InputTokens: 11, OutputTokens: 7,
+		Cases: []AttributionBatchCase{{ID: s.ScopedID("case", "usage-conflict"), Offers: []AttributionBatchOffer{{TaskID: task, TaskRevision: 1, ChoiceID: task}}}},
+	}
+	if err := s.SaveAttributionUsage(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	query := batch
+	query.Cases = []AttributionBatchCase{{ID: batch.Cases[0].ID, Offers: []AttributionBatchOffer{{TaskID: task, TaskRevision: 1}}}}
+	if _, found, err := s.ReadAttributionBatch(ctx, query); !errors.Is(err, ErrConflict) || found {
+		t.Fatalf("pending batch incorrectly published: found=%t err=%v", found, err)
+	}
+	if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: task, Text: "after"}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveAttributionBatch(ctx, batch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale choice published: %v", err)
+	}
+	if total, err := s.AttributionUsageTotal(ctx); err != nil || total != 18 {
+		t.Fatalf("paid invocation usage lost: total=%d err=%v", total, err)
+	}
+	var predictions int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM attribution_predictions WHERE invocation_id=?`, batch.ID).Scan(&predictions); err != nil || predictions != 0 {
+		t.Fatalf("stale choices persisted: %d %v", predictions, err)
+	}
+	if err := s.SaveAttributionUsage(ctx, batch); err != nil {
+		t.Fatalf("same paid invocation not idempotent: %v", err)
+	}
+	changed := batch
+	changed.Cases = []AttributionBatchCase{{ID: batch.Cases[0].ID, Offers: []AttributionBatchOffer{{TaskID: task, TaskRevision: 2, ChoiceID: task}}}}
+	if err := s.SaveAttributionUsage(ctx, changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed offer reused invocation ID: %v", err)
+	}
+	pending := changed
+	pending.ID = s.ScopedID("invocation", "usage-recovery")
+	pending.ContextID = s.ScopedID("context", "usage-recovery")
+	if err := s.SaveAttributionUsage(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveAttributionBatch(ctx, pending); err != nil {
+		t.Fatalf("unchanged pending invocation not recoverable: %v", err)
+	}
+	pendingQuery := pending
+	pendingQuery.Cases = []AttributionBatchCase{{ID: pending.Cases[0].ID, Offers: []AttributionBatchOffer{{TaskID: task, TaskRevision: 2}}}}
+	if _, found, err := s.ReadAttributionBatch(ctx, pendingQuery); err != nil || !found {
+		t.Fatalf("recovered choices absent: found=%t err=%v", found, err)
+	}
+	if err := s.SaveAttributionUsage(ctx, pending); err != nil {
+		t.Fatalf("completed usage retry failed: %v", err)
+	}
+	if total, err := s.AttributionUsageTotal(ctx); err != nil || total != 36 {
+		t.Fatalf("two distinct invocations not counted once each: %d %v", total, err)
+	}
+}

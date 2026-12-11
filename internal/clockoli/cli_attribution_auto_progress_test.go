@@ -135,7 +135,7 @@ func TestAutomaticProgressRecentAndAgedBacklog(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		body := []byte(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"native","message":{"role":"user","content":"synthetic"}}` + "\n")
+		body := []byte(fmt.Sprintf(`{"type":"user","timestamp":"2026-12-01T10:00:00Z","sessionId":"native-%02d","message":{"role":"user","content":"synthetic"}}`+"\n", i))
 		if err := os.WriteFile(path, body, 0600); err != nil {
 			t.Fatal(err)
 		}

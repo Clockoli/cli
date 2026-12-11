@@ -66,7 +66,48 @@ lines still count toward mixed physical identity. Existing Claude map checkpoint
 without the identity-check flag replay from zero within the per-invocation work
 budget; collector cursors and stored observations are not reset. The advanced
 explicit source map does not silently convert a mixed Claude file into a
-complete source.
+complete source. It rejects multiple physical Claude files with the same native
+session ID. Normal sync defers every file in such a collision and continues
+independent sources; it does not choose one file or discard collected evidence.
+Before admitting any Claude file, normal sync checks the current, verified
+native identity of every allowed Claude file, including files completed in a
+prior batch or deferred by the selection cap. An unvisited or changed file
+leaves Claude ownership unknown and defers Claude attribution while Codex can
+continue. The physical-hash fallback in selection, ownership, and empty-source
+checks reads at most the committed size plus one EOF probe, within a 64 MiB
+budget and ten-second deadline per verification pass. An unverified source is
+deferred or makes the sync partial, never accepted as an empty completion. This
+may leave Claude partial on large or unsupported histories.
+Claude discovery is not required for a Codex-only pass. When Claude is selected,
+ownership is checked again immediately before publication so a newly discovered
+physical file cannot silently inherit an already selected native identity.
+Selected physical JSONL revisions are rechecked after inference and again at
+the database-write boundary. On systems without a dependable physical change
+counter, the explicit run verifies the complete selected cursor with a
+30-second deadline and defers an unprovable source. Preparation and automatic
+progress do not hash entire selected files or SQLite main/WAL files; without a
+dependable physical revision they fail closed rather than reuse stale work.
+Validated provider usage is saved separately before task-revision and ownership checks;
+if either check defers publication, the invocation remains counted once while
+stale decisions stay unpublished. A changed context may require a new call.
+If an invocation is recorded but its exact validated result is unavailable,
+retry stops without another provider call rather than assuming usage implies
+recoverable decisions.
+
+For a bounded Codex-only MVP pass, run `clockoli attribution sync --codex-only`
+after the existing one-time `--consent-history` authorization. Collection still
+retains all four agent histories locally, but matching selects only complete,
+verified Codex sources and reports other installed sources as deferred. Codex-only
+matching admits one native source per invocation; the existing source-map cursor
+and aged-source rotation allow a later run to select another file. A JSONL file
+larger than the current 64 MiB whole-source native-candidate mapping allowance
+is deferred **before** preparation; its collector evidence and source-map cursor
+are retained, not deleted or marked matched. This is a visible, currently
+non-resumable mapping limitation, not a total database-size limit or an excuse
+to publish a partially verified source. The explicit `attribution run` retains
+its strict all-selected-sources contract. Task eligibility is not restricted by
+the seven-day AI-activity window; no timer or production time repository is
+written by this CLI command.
 
 ### Advanced batch workflow
 

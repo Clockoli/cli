@@ -1,6 +1,7 @@
 package clockoli
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,11 +12,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/Clockoli/cli/internal/activitycollect"
+	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionopencode"
 	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/internal/clockolitime"
+	"github.com/Clockoli/cli/pkg/ai"
 )
 
 type attributionRunFlags struct {
@@ -87,11 +92,110 @@ func attributionRunReport(out io.Writer, state string, cases int, fingerprint st
 	return 0
 }
 
+// The explicit path has no automatic progress callback. Bind every selected
+// JSONL file to its complete collected cursor at each publication boundary.
+// A verified physical version is constant-time; otherwise hash only the
+// cursor's exact EOF extent, with bounded memory and one deadline for the set.
+func explicitRunSelectedJSONLProof(ctx context.Context, p *attributionRunPublication, inventory map[string]attributionsource.Entry) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for _, entry := range inventory {
+		if entry.Agent != "codex" && entry.Agent != "claude" {
+			continue // OpenCode has its own Read fingerprint check below.
+		}
+		source := ai.LocalActivitySource{Harness: entry.Agent, Type: "jsonl", Path: entry.SourcePath}
+		id, err := p.store.SourceID(source.Harness, source.Type, source.Path)
+		if err != nil {
+			return errors.New("selected JSONL source changed before publication")
+		}
+		cursor, exists, err := p.store.Cursor(ctx, id)
+		if err != nil || !exists || cursor.Status != "complete" || cursor.Offset != cursor.SourceSize || cursor.SourceSize < 0 || cursor.Fingerprint != p.sourceHashes[id] {
+			return errors.New("selected JSONL source changed before publication")
+		}
+		verified, err := activitycollect.VerifiedJSONLSource(ctx, p.store, source, cursor)
+		if err != nil {
+			return errors.New("selected JSONL source changed before publication")
+		}
+		if !verified {
+			// Charge each fallback against its own proven cursor extent, not
+			// a shared size cap; large complete files can still be verified.
+			remaining := cursor.SourceSize
+			if !automaticVerifiedJSONLHash(ctx, source.Path, cursor.SourceSize, cursor.Fingerprint, &remaining) {
+				return errors.New("selected JSONL source changed before publication")
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// Check selected OpenCode sessions and direct-user text including committed WAL
+// changes, even when the SQLite main-file cursor remains unchanged.
+func explicitRunSelectedOpenCodeProof(ctx context.Context, p *attributionRunPublication, inventory map[string]attributionsource.Entry) error {
+	for _, entry := range inventory {
+		if entry.Agent != "opencode" {
+			continue
+		}
+		id, err := p.store.SourceID("opencode", "sqlite", entry.SourcePath)
+		if err != nil {
+			return errors.New("OpenCode source changed before publication")
+		}
+		current, err := attributionopencode.Read(ctx, entry.SourcePath)
+		if err != nil || !current.Sessions[entry.NativeSessionID] || current.Fingerprint != p.sourceHashes[id] {
+			return errors.New("OpenCode source changed before publication")
+		}
+	}
+	return nil
+}
+
+// Keep the same source checks at the early gate and the final post-translation
+// prewrite boundary; never let automatic runs bypass OpenCode fingerprinting.
+func attributionRunSourceGate(ctx context.Context, p *attributionRunPublication, inventory map[string]attributionsource.Entry, automatic bool, callerCheck func() error) func() error {
+	return func() error {
+		if callerCheck != nil {
+			if err := callerCheck(); err != nil {
+				return err
+			}
+		}
+		if !automatic {
+			if err := explicitRunSelectedJSONLProof(ctx, p, inventory); err != nil {
+				return err
+			}
+		}
+		return explicitRunSelectedOpenCodeProof(ctx, p, inventory)
+	}
+}
+
+// A pending paid usage row can only replay this exact owner-only validated
+// result. Never route pending recovery through the inference entry point.
+func pendingAttributionValidatedResult(path, fingerprint, model string, cases []attributionprovider.BatchCase) (portBatchRecord, error) {
+	raw, err := runPrivateJSON(path)
+	if err != nil {
+		return portBatchRecord{}, errors.New("validated result unavailable")
+	}
+	var record portBatchRecord
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&record) != nil || decoder.Decode(new(any)) != io.EOF || record.WireSHA256 != fingerprint || record.Model != model || record.Invocations != 1 || record.InputTokens < 0 || record.OutputTokens < 0 {
+		return portBatchRecord{}, errors.New("validated result mismatch")
+	}
+	response, _ := json.Marshal(struct {
+		Results []attributionprovider.BatchDecision `json:"results"`
+	}{record.Results})
+	if _, err := attributionprovider.DecodeBatchResponse(response, cases); err != nil {
+		return portBatchRecord{}, errors.New("validated result offers mismatch")
+	}
+	return record, nil
+}
+
 func runAttributionRun(args []string, out, diag io.Writer) int {
 	return runAttributionRunScoped(args, out, diag, false)
 }
 
 func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool) int {
+	return runAttributionRunScopedChecked(args, out, diag, automatic, nil)
+}
+
+func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automatic bool, beforePublish func() error) int {
 	c, ok := parseAttributionRun(args)
 	if !ok {
 		fmt.Fprintln(diag, "Run requires an explicit complete attested local snapshot, selected source map, UTC cohort and private store/cache paths; selected Hermes requires a sealed state; Codex requires private v2 consent or reviewed input with risk acceptance")
@@ -244,6 +348,7 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 		return 1
 	}
 	defer p.store.Close()
+	beforePublish = attributionRunSourceGate(ctx, p, inventory, automatic, beforePublish)
 	inferPort := prepared.Port
 	if len(cases) != 0 {
 		var planErr error
@@ -265,20 +370,17 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 		return 1
 	}
 	publish := func(record portBatchRecord) (int, error) {
-		for _, entry := range inventory {
-			if entry.Agent != "opencode" {
-				continue
-			}
-			id, sourceErr := p.store.SourceID("opencode", "sqlite", entry.SourcePath)
-			if sourceErr != nil {
-				return 0, errors.New("OpenCode source changed before publication")
-			}
-			current, sourceErr := attributionopencode.Read(ctx, entry.SourcePath)
-			if sourceErr != nil || !current.Sessions[entry.NativeSessionID] || current.Fingerprint != p.sourceHashes[id] {
-				return 0, errors.New("OpenCode source changed before publication")
+		// Persist measured usage as pending before the source gate, without
+		// making any choice durable for a rejected physical source.
+		if err := p.saveUsage(ctx, record); err != nil {
+			return 0, err
+		}
+		if beforePublish != nil {
+			if err := beforePublish(); err != nil {
+				return 0, err
 			}
 		}
-		n, err := p.publish(ctx, record)
+		n, err := p.publish(ctx, record, beforePublish)
 		if err != nil {
 			return n, err
 		}
@@ -316,9 +418,24 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 	// A persisted batch with a missing private response must never cause an
 	// automatic second paid call. Exact durable choices suffice for publication.
 	stored, exists, err := p.store.ReadAttributionBatch(ctx, p.query)
+	pendingUsage := errors.Is(err, activitystore.ErrConflict)
 	if err != nil {
-		fmt.Fprintln(diag, "Persisted batch context conflicts with current inputs")
-		return 1
+		// Pending usage forbids a second paid invocation. The test provider
+		// may decode its same owner-only fixture (part of the workspace key);
+		// Codex must have its exact owner-only validated result on disk.
+		if !errors.Is(err, activitystore.ErrConflict) {
+			fmt.Fprintln(diag, "Persisted batch context conflicts with current inputs; no reinference")
+			return 1
+		}
+		if c.provider == "codex" {
+			path := filepath.Join(inferPort, "batch", "validated-results.json")
+			info, fileErr := os.Lstat(path)
+			if fileErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+				fmt.Fprintln(diag, "Persisted batch context conflicts with current inputs; no reinference")
+				return 1
+			}
+		}
+		exists = false
 	}
 	if exists {
 		path := filepath.Join(inferPort, "batch", "validated-results.json")
@@ -341,7 +458,9 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 	}
 	var record portBatchRecord
 	var calls int
-	if c.provider == "test" && len(p.reused) != 0 {
+	if pendingUsage && c.provider == "codex" {
+		record, err = pendingAttributionValidatedResult(filepath.Join(inferPort, "batch", "validated-results.json"), fingerprint, c.codexModel, cases)
+	} else if c.provider == "test" && len(p.reused) != 0 {
 		record, calls, err = incrementalTestResponse(c, fingerprint, p.fullCases, cases)
 	} else {
 		record, calls, err = runAttributionValidatedBatch(c, inferPort, fingerprint, cases)

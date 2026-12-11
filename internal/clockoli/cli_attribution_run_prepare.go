@@ -107,6 +107,50 @@ func runPreparationHash(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// This is an input revision, not a content hash. Without a dependable change
+// counter we cannot cheaply prove that a large file is unchanged.
+func runPhysicalInputVersion(path string) (string, error) {
+	version, ok := activitycollect.PhysicalFileVersion(path)
+	if !ok {
+		return "", errors.New("physical input revision unavailable")
+	}
+	return version, nil
+}
+
+// Bind the SQLite main and optional WAL without reading their byte ranges.
+func runSQLiteInputVersion(path string) (string, error) {
+	main, err := runPhysicalInputVersion(path)
+	if err != nil {
+		return "", err
+	}
+	wal := "absent"
+	if _, err := os.Lstat(path + "-wal"); err == nil {
+		wal, err = runPhysicalInputVersion(path + "-wal")
+		if err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	check, err := runPhysicalInputVersion(path)
+	if err != nil || check != main {
+		return "", errors.New("SQLite input changed during revision check")
+	}
+	if wal == "absent" {
+		if _, err := os.Lstat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("SQLite WAL changed during revision check")
+		}
+	} else if check, err := runPhysicalInputVersion(path + "-wal"); err != nil || check != wal {
+		return "", errors.New("SQLite WAL changed during revision check")
+	}
+	encoded, err := json.Marshal([]string{"sqlite-physical-input-v1", main, wal})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // Cache reuse verifies every artifact, not only the provider batch.
 func runPreparationArtifacts(root string) (map[string]string, error) {
 	artifacts := map[string]string{}
@@ -174,7 +218,7 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 		h.Write([]byte(digest))
 	}
 	if c.HermesState != "" {
-		digest, err := runPreparationHash(c.HermesState)
+		digest, err := runSQLiteInputVersion(c.HermesState)
 		if err != nil {
 			return "", err
 		}
@@ -186,9 +230,16 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 	}
 	sort.Strings(ids)
 	openCodeFingerprints := map[string]string{}
+	physicalInputs := map[string]string{}
 	for _, id := range ids {
 		entry := inventory[id]
 		if entry.Agent == "opencode" {
+			physical, err := runSQLiteInputVersion(entry.SourcePath)
+			if err != nil {
+				return "", err
+			}
+			physicalInputs["sqlite\x00"+entry.SourcePath] = physical
+			h.Write([]byte(physical))
 			fingerprint, ok := openCodeFingerprints[entry.SourcePath]
 			if !ok {
 				snapshot, err := attributionopencode.Read(context.Background(), entry.SourcePath)
@@ -201,11 +252,23 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 			h.Write([]byte(fingerprint))
 		}
 		if entry.Agent == "codex" || entry.Agent == "claude" {
-			digest, err := runPreparationHash(entry.SourcePath)
+			digest, err := runPhysicalInputVersion(entry.SourcePath)
 			if err != nil {
 				return "", err
 			}
+			physicalInputs["jsonl\x00"+entry.SourcePath] = digest
 			h.Write([]byte(digest))
+		}
+	}
+	for key, version := range physicalInputs {
+		path := key[len("sqlite\x00"):]
+		read := runSQLiteInputVersion
+		if strings.HasPrefix(key, "jsonl\x00") {
+			path = key[len("jsonl\x00"):]
+			read = runPhysicalInputVersion
+		}
+		if current, err := read(path); err != nil || current != version {
+			return "", errors.New("selected physical input changed")
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

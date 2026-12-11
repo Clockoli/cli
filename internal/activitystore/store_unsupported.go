@@ -363,6 +363,7 @@ type AttributionBatchOffer struct {
 }
 
 func (*Store) SaveAttributionBatch(context.Context, AttributionBatch) error { return errUnsupported }
+func (*Store) SaveAttributionUsage(context.Context, AttributionBatch) error { return errUnsupported }
 func (*Store) ReadAttributionBatch(context.Context, AttributionBatch) (AttributionBatch, bool, error) {
 	return AttributionBatch{}, false, errUnsupported
 }

@@ -273,23 +273,63 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		mapRoot = progress.root
 		mapBudget = automaticSourceMapWorkLimit
 	}
-	inventory, extra, err := automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, 32, allowed, shift, completed, mapRoot)
+	mapLimit := 32
+	if len(selected) == 1 && selected["codex"] {
+		// One source per bounded Codex-only publication keeps an unsupported
+		// native mapping from invalidating an independently valid peer.
+		// The existing aged rotation advances past deferred sources on retry.
+		mapLimit = 1
+	}
+	inventory, extra, err := automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, mapLimit, allowed, shift, completed, mapRoot)
 	if extra < 0 {
 		// The deadline left native SQLite session cardinality unknown.
 		deferred = -1
 	} else {
 		deferred += extra
 	}
-	if err == nil && progress != nil {
-		// Complete only sources the native reader proved to have zero eligible
-		// records. A metadata-only source must not occupy the backlog forever.
-		empty, e := automaticEmptySourceMapEntries(context.Background(), progress, allowed)
+	claudeOwnershipBlocked := false
+	if err == nil && progress != nil && selected["claude"] {
+		ownershipCtx, cancelOwnership := context.WithTimeout(context.Background(), 10*time.Second)
+		filtered, blocked, e := automaticFilterClaudeNativeOwnership(ownershipCtx, progress, allowed, inventory)
+		cancelOwnership()
 		if e != nil {
 			return partial("source_map_incomplete")
 		}
+		removed := len(inventory) - len(filtered)
+		inventory = filtered
+		claudeOwnershipBlocked = blocked || removed != 0
+		if blocked {
+			deferred = -1
+		} else if deferred >= 0 {
+			deferred += removed
+		}
+	}
+	if err == nil && progress != nil {
+		// Complete only sources the native reader proved to have zero eligible
+		// records. A metadata-only source must not occupy the backlog forever.
+		emptyAllowed := allowed
+		if claudeOwnershipBlocked {
+			emptyAllowed = make(map[string]bool, len(allowed))
+			for key, enabled := range allowed {
+				if !strings.HasPrefix(key, "claude\x00") {
+					emptyAllowed[key] = enabled
+				}
+			}
+		}
+		empty, e := automaticEmptySourceMapEntries(context.Background(), progress, emptyAllowed)
+		if e != nil {
+			return partial("source_map_incomplete")
+		}
+		if claudeOwnershipBlocked {
+			for alias, entry := range empty {
+				if entry.Agent == "claude" {
+					delete(empty, alias)
+				}
+			}
+		}
 		if len(empty) != 0 {
 			again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
-			if e != nil || !reflect.DeepEqual(again, allowed) || progress.commit(empty) != nil {
+			if e != nil || !reflect.DeepEqual(again, allowed) || !automaticClaudeOwnershipCurrent(progress, allowed, nil, selected["claude"] && !claudeOwnershipBlocked) || progress.commit(empty) != nil {
 				return partial("source_selection_changed")
 			}
 			if deferred >= 0 && len(empty) <= extra {
@@ -308,7 +348,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		}
 		unchanged := reflect.DeepEqual(fresh.fingerprints, progress.fingerprints)
 		fresh.close()
-		if !unchanged {
+		if !unchanged || !automaticClaudeOwnershipCurrent(progress, allowed, nil, selected["claude"]) {
 			return partial("source_selection_changed")
 		}
 		sealed, e := clockolitime.LoadTransport(filepath.Dir(t.Directory), filepath.Base(t.Directory))
@@ -399,8 +439,42 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	} else if again, _, e := automaticSelectedSourceMapProgress(context.Background(), state, 32<<20, selected, 32, allowed, shift, completed); e != nil || !reflect.DeepEqual(again, inventory) {
 		return partial("source_map_changed")
 	}
+	claudeInInventory := false
+	for _, entry := range inventory {
+		claudeInInventory = claudeInInventory || entry.Agent == "claude"
+	}
 	var result bytes.Buffer
-	code := runAttributionRunScoped(args, &result, diag, true)
+	code := runAttributionRunScopedChecked(args, &result, diag, true, func() error {
+		// Advanced run publishes before returning. The collector cursor may
+		// still name old bytes if a selected Codex/Claude file changed during
+		// inference, so recheck physical sources at this boundary as well.
+		if len(collected.Harnesses) != 0 {
+			again, _, err := automaticSelectedCursors(context.Background(), root, collected, selected)
+			if err != nil || !reflect.DeepEqual(again, allowed) {
+				return errAutomaticSourceMap
+			}
+		}
+		if progress != nil {
+			if !automaticFrozenSourceMap(context.Background(), progress, inventory) {
+				return errAutomaticSourceMap
+			}
+			fresh, err := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+			if err != nil || fresh == nil {
+				return errAutomaticSourceMap
+			}
+			unchanged := reflect.DeepEqual(fresh.sourceInputs, progress.sourceInputs)
+			fresh.close()
+			if !unchanged {
+				return errAutomaticSourceMap
+			}
+		}
+		// Claude discovery is scoped to selected Claude identities. Unrelated
+		// Claude uncertainty cannot block an independently selected Codex file.
+		if !automaticClaudeOwnershipCurrent(progress, allowed, inventory, claudeInInventory) {
+			return errAutomaticSourceMap
+		}
+		return nil
+	})
 	if code != 0 {
 		_, _ = out.Write(result.Bytes())
 		return code
@@ -436,6 +510,10 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		if e != nil || !empty {
 			fresh.close()
 			return partial("source_map_changed")
+		}
+		if !automaticClaudeOwnershipCurrent(progress, allowed, inventory, claudeInInventory) {
+			fresh.close()
+			return partial("source_selection_changed")
 		}
 		e = fresh.commit(inventory)
 		fresh.close()
@@ -492,6 +570,33 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		return 1
 	}
 	return 1
+}
+
+func automaticClaudeOwnershipCurrent(progress *automaticProgress, allowed map[string]bool, inventory map[string]attributionsource.Entry, required bool) bool {
+	if !required {
+		return true
+	}
+	if progress == nil {
+		return false
+	}
+	if inventory == nil {
+		inventory = map[string]attributionsource.Entry{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	filtered, blocked, err := automaticFilterClaudeNativeOwnership(ctx, progress, allowed, inventory)
+	if err != nil || !reflect.DeepEqual(filtered, inventory) {
+		return false
+	}
+	// A known collision between other files must not block a uniquely owned
+	// selected Claude file (or Codex). With no selected Claude entry, however,
+	// a collision among completed files still forbids a false complete result.
+	for _, entry := range inventory {
+		if entry.Agent == "claude" {
+			return true
+		}
+	}
+	return !blocked
 }
 
 func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attributionRunFlags, executable, model string) []any {
@@ -556,8 +661,11 @@ func automaticExactDeferredCount(deferred int) *int {
 
 // A readable source map is not proof that each source was collected completely.
 func automaticSelectedCursors(ctx context.Context, root string, report collectionReport, selected map[string]bool) (map[string]bool, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	allowed := map[string]bool{}
 	deferred := 0
+	remainingHashBytes := int64(64 << 20)
 	store, err := activitystore.OpenExisting(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if err != nil {
 		return nil, 0, err
@@ -618,8 +726,7 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 					return nil, 0, e
 				}
 				if !verified {
-					digest, hashErr := runPreparationHash(source.Path)
-					if hashErr != nil || digest != cursor.Fingerprint {
+					if !automaticVerifiedJSONLHash(ctx, source.Path, cursor.SourceSize, cursor.Fingerprint, &remainingHashBytes) {
 						deferred++
 						continue
 					}
@@ -627,6 +734,9 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 			}
 			allowed[source.Harness+"\x00"+source.Path] = true
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 	return allowed, deferred, nil
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,137 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	response, _ := json.Marshal(map[string]any{"results": results})
 	fixture := put("response.json", string(response))
 	args := append(append([]string(nil), base...), "--provider", "test", "--test-response", fixture)
+	out.Reset()
+	diag.Reset()
+	gateCalled := false
+	if code := runAttributionRunScopedChecked(args[2:], &out, &diag, true, func() error {
+		gateCalled = true
+		return errors.New("synthetic source changed before publication")
+	}); code != 1 || !gateCalled || !strings.Contains(out.String(), `"state":"partial"`) {
+		t.Fatalf("blocked publication: code=%d gate=%t out=%q diag=%q", code, gateCalled, out.String(), diag.String())
+	}
+	before, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retainedUsage, pendingUsage, prematureChoices, prematurePublications int
+	err = before.QueryRow(`SELECT count(*), count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM attribution_predictions WHERE invocation_id=attribution_usage.id)) FROM attribution_usage WHERE model_id='synthetic-test'`).Scan(&retainedUsage, &pendingUsage)
+	if err == nil {
+		err = before.QueryRow(`SELECT count(*) FROM attribution_predictions WHERE model_id='synthetic-test'`).Scan(&prematureChoices)
+	}
+	if err == nil {
+		err = before.QueryRow(`SELECT count(*) FROM reconciliation_publications WHERE model_id='synthetic-test'`).Scan(&prematurePublications)
+	}
+	before.Close()
+	if err != nil || retainedUsage != 1 || pendingUsage != 1 || prematureChoices != 0 || prematurePublications != 0 {
+		t.Fatalf("blocked response provenance: usage=%d pending=%d choices=%d publication=%d err=%v", retainedUsage, pendingUsage, prematureChoices, prematurePublications, err)
+	}
+	// The physical gate must also run after decision translation, immediately
+	// before the database write, not just after the provider has returned.
+	out.Reset()
+	diag.Reset()
+	gateChecks := 0
+	if code := runAttributionRunScopedChecked(args[2:], &out, &diag, true, func() error {
+		gateChecks++
+		if gateChecks == 1 {
+			return nil // source changes while the prepared result is translated
+		}
+		return errors.New("synthetic source changed before database write")
+	}); code != 1 || gateChecks != 2 || !strings.Contains(out.String(), `"state":"partial"`) {
+		t.Fatalf("write-boundary guard: code=%d checks=%d out=%q diag=%q", code, gateChecks, out.String(), diag.String())
+	}
+	before, err = sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = before.QueryRow(`SELECT count(*) FROM reconciliation_publications WHERE model_id='synthetic-test'`).Scan(&prematurePublications)
+	if err == nil {
+		err = before.QueryRow(`SELECT count(*) FROM attribution_predictions WHERE model_id='synthetic-test'`).Scan(&prematureChoices)
+	}
+	before.Close()
+	if err != nil || prematurePublications != 0 || prematureChoices != 0 {
+		t.Fatalf("late rejection published %d decisions or %d choices: %v", prematurePublications, prematureChoices, err)
+	}
+	{
+		// A task revision race after the paid result must leave usage pending
+		// and never save an obsolete choice, even when physical files are stable.
+		mutate, err := sql.Open("sqlite", db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		diag.Reset()
+		checks := 0
+		code := runAttributionRunScopedChecked(args[2:], &out, &diag, true, func() error {
+			checks++
+			if checks == 1 {
+				_, err := mutate.Exec(`UPDATE attribution_tasks SET revision=revision+1`)
+				return err
+			}
+			return nil
+		})
+		if code != 1 || checks == 0 || !strings.Contains(out.String(), `"state":"partial"`) {
+			t.Fatalf("task revision conflict: code=%d checks=%d out=%q diag=%q", code, checks, out.String(), diag.String())
+		}
+		if err := mutate.QueryRow(`SELECT count(*) FROM attribution_predictions WHERE model_id='synthetic-test'`).Scan(&prematureChoices); err != nil || prematureChoices != 0 {
+			t.Fatalf("task conflict saved choices=%d err=%v", prematureChoices, err)
+		}
+		if err := mutate.QueryRow(`SELECT count(*) FROM attribution_usage WHERE model_id='synthetic-test'`).Scan(&retainedUsage); err != nil || retainedUsage != 1 {
+			t.Fatalf("task conflict lost usage=%d err=%v", retainedUsage, err)
+		}
+		if _, err := mutate.Exec(`UPDATE attribution_tasks SET revision=revision-1`); err != nil {
+			t.Fatal(err)
+		}
+		mutate.Close()
+	}
+	{
+		// In the explicit advanced path there is no automatic source callback.
+		// Rewrite the selected physical source after preparation, at the
+		// post-provider boundary; a cursor-only publication would still succeed.
+		original, err := os.ReadFile(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := bytes.Replace(original, []byte("Fix private task"), []byte("Fxx private task"), 1)
+		if bytes.Equal(changed, original) || len(changed) != len(original) {
+			t.Fatal("invalid same-size source rewrite fixture")
+		}
+		stat, err := os.Stat(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		diag.Reset()
+		mutated := false
+		code := runAttributionRunScopedChecked(args[2:], &out, &diag, false, func() error {
+			if mutated {
+				return nil
+			}
+			mutated = true
+			if err := os.WriteFile(journal, changed, 0600); err != nil {
+				return err
+			}
+			return os.Chtimes(journal, stat.ModTime(), stat.ModTime())
+		})
+		if code != 1 || !mutated || !strings.Contains(out.String(), `"state":"partial"`) {
+			t.Fatalf("explicit selected-source rewrite published: code=%d mutated=%t out=%q diag=%q", code, mutated, out.String(), diag.String())
+		}
+		before, err = sql.Open("sqlite", db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = before.QueryRow(`SELECT count(*) FROM reconciliation_publications WHERE model_id='synthetic-test'`).Scan(&prematurePublications)
+		if err == nil {
+			err = before.QueryRow(`SELECT count(*) FROM attribution_predictions WHERE model_id='synthetic-test'`).Scan(&prematureChoices)
+		}
+		before.Close()
+		if err != nil || prematurePublications != 0 || prematureChoices != 0 {
+			t.Fatalf("explicit rewrite published %d decisions or %d choices: %v", prematurePublications, prematureChoices, err)
+		}
+		if err := os.WriteFile(journal, original, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var firstVersions int64
 	var firstPublications int
 	for pass := 0; pass < 2; pass++ {
@@ -198,7 +330,9 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	if err := read.QueryRow(`select count(*) from reconciliation_links`).Scan(&storedLinks); err != nil || storedLinks != 2 {
 		t.Fatalf("multi-task edges duplicated: links=%d err=%v", storedLinks, err)
 	}
-	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil || usage != 1 {
+	// The explicit rejected publication retained its separate validated usage
+	// alongside the original batch; neither run may duplicate on replay.
+	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil || usage != 2 {
 		t.Fatalf("batch usage count=%d err=%v", usage, err)
 	}
 	// The advanced command cannot claim a completed new cohort without its

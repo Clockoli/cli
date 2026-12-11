@@ -80,6 +80,19 @@ func TestAutomaticSyncSelectsIndependentCompleteHarnesses(t *testing.T) {
 	}
 }
 
+func TestAutomaticSyncCodexOnlyDefersOtherSources(t *testing.T) {
+	report := collectionReport{State: "partial", Harnesses: []collectionHarness{
+		{Harness: "codex", State: "complete", Sources: 2},
+		{Harness: "claude", State: "partial", Sources: 1, Missing: 1, ErrorCode: "io"},
+		{Harness: "hermes", State: "partial", Sources: 1, ErrorCode: "io"},
+		{Harness: "opencode", State: "complete", Sources: 1},
+	}}
+	selected, deferred, err := automaticSyncSelectionForAgents(report, true)
+	if err != nil || len(selected) != 1 || !selected["codex"] || deferred != 4 {
+		t.Fatalf("codex-only selection=%v deferred=%d err=%v", selected, deferred, err)
+	}
+}
+
 func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

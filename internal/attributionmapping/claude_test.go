@@ -110,3 +110,15 @@ func TestClaudeExactNativeLineMappingAndReplay(t *testing.T) {
 		t.Fatal("invalid fixture alias")
 	}
 }
+
+func TestStrictClaudePhysicalReadRejectsMetadataOnlyMixedNativeIDs(t *testing.T) {
+	cursor := activitystore.CursorState{Offset: 5, SourceSize: 5, SourceIdentity: "synthetic"}
+	read := ai.LocalActivityRead{Cursor: ai.ClockoliJSONLCursor{Offset: 5, SourceID: "synthetic"}, MixedNativeIDs: true}
+	if strictClaudePhysicalRead(read, cursor) {
+		t.Fatal("mixed native IDs accepted when final cursor and projected records agree")
+	}
+	read.MixedNativeIDs = false
+	if !strictClaudePhysicalRead(read, cursor) {
+		t.Fatal("unmixed complete read rejected")
+	}
+}

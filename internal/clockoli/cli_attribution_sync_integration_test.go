@@ -23,6 +23,14 @@ func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
+func TestAutomaticSyncCodexOnlyWithPartialPeerSources(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, true, false, true, false, false, false, false, false, true)
+}
+
+func TestAutomaticSyncCodexChangesDuringInferenceCannotPublish(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, false, true)
+}
+
 func TestAutomaticSyncEmptyCohortCompletes32SourcesAndAppendReopens(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, true)
 }
@@ -64,6 +72,8 @@ func TestAutomaticSyncVerifiedGraphCandidateOnly(t *testing.T) {
 
 func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missingConfig, withOpenCode, changeText, partialHermes, missingAfterReplay, sealFailure bool, options ...bool) {
 	emptyCohort := len(options) > 1 && options[1]
+	mutateDuringInference := len(options) > 2 && options[2]
+	codexOnly := len(options) > 3 && options[3]
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS Codex adapter")
 	}
@@ -179,6 +189,9 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 printf x >> %q
 python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n",1)[1]; cases=json.loads(data)["cases"]; result={"results":[{"case_id":c["case_id"],"selected_task_ids":[],"confidence":"high","reason_code":"unrelated"} for c in cases]}; print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":json.dumps(result)}})); print(json.dumps({"type":"turn.completed","usage":{"input_tokens":23,"output_tokens":7}}))'
 `, calls)
+	if mutateDuringInference {
+		script = strings.Replace(script, "python3 -c", fmt.Sprintf("printf '\\n' >> %q\npython3 -c", journal), 1)
+	}
 	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +316,30 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 		var out, diag bytes.Buffer
-		code := Run([]string{"attribution", "sync"}, &out, &diag)
+		arguments := []string{"attribution", "sync"}
+		if codexOnly {
+			arguments = append(arguments, "--codex-only")
+		}
+		code := Run(arguments, &out, &diag)
+		if mutateDuringInference {
+			if code != 1 || !strings.Contains(out.String(), `"state":"partial"`) || !strings.Contains(out.String(), `"provider_calls":1`) {
+				t.Fatalf("changed during inference: code=%d out=%q diag=%q", code, out.String(), diag.String())
+			}
+			read, err := sql.Open("sqlite", filepath.Join(filepath.Dir(consent), "activity.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var usage, publications int
+			err = read.QueryRow(`SELECT count(*) FROM attribution_usage`).Scan(&usage)
+			if err == nil {
+				err = read.QueryRow(`SELECT count(*) FROM reconciliation_publications`).Scan(&publications)
+			}
+			read.Close()
+			if err != nil || usage != 1 || publications != 0 {
+				t.Fatalf("changed Codex published stale decisions or lost usage: usage=%d publications=%d err=%v", usage, publications, err)
+			}
+			break
+		}
 		expectedCalls := 1 - pass
 		if emptyCohort {
 			expectedCalls = 0
@@ -315,12 +351,34 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 		if withHermes {
 			wantState, wantCode = `"state":"partial"`, 1
 		}
-		if code != wantCode || !strings.Contains(out.String(), wantState) || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, expectedCalls)) || partialHermes && !strings.Contains(out.String(), `"deferred_sources":2`) || withHermes && !partialHermes && !strings.Contains(out.String(), `"deferred_sources":1`) {
+		if code != wantCode || !strings.Contains(out.String(), wantState) || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, expectedCalls)) || partialHermes && !codexOnly && strings.Contains(out.String(), `"deferred_sources":`) || withHermes && !partialHermes && !strings.Contains(out.String(), `"deferred_sources":1`) {
 			var collected bytes.Buffer
 			runPersistentCollect([]string{"collect"}, &collected, &diag)
 			var report collectionReport
 			_ = json.Unmarshal(collected.Bytes(), &report)
 			t.Fatalf("pass=%d code=%d out=%q diag=%q harnesses=%+v", pass, code, out.String(), diag.String(), report.Harnesses)
+		}
+		if codexOnly && pass == 0 {
+			maps, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "source-map-*.json"))
+			if err != nil || len(maps) != 1 {
+				t.Fatalf("Codex-only source map missing: count=%d err=%v", len(maps), err)
+			}
+			selected, err := os.ReadFile(maps[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var inventory map[string]struct{ Agent string `json:"agent"` }
+			if err := json.Unmarshal(selected, &inventory); err != nil || len(inventory) != 1 {
+				t.Fatalf("Codex-only source inventory invalid: count=%d err=%v", len(inventory), err)
+			}
+			for _, entry := range inventory {
+				if entry.Agent != "codex" {
+					t.Fatal("peer source entered Codex-only publication")
+				}
+			}
+			if !strings.Contains(out.String(), `"provider_cases":1`) || !strings.Contains(out.String(), `"published_decisions":1`) || !strings.Contains(out.String(), `"deferred_sources":4`) {
+				t.Fatalf("Codex-only publication accounting missing: %q", out.String())
+			}
 		}
 		if emptyCohort && pass == 0 {
 			markers, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "matching-progress", "*.done"))
@@ -385,7 +443,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			}
 		}
 	}
-	if partialHermes {
+	if partialHermes && !codexOnly {
 		var collected bytes.Buffer
 		var diag bytes.Buffer
 		if runPersistentCollect([]string{"collect"}, &collected, &diag) != 0 {
@@ -427,7 +485,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatalf("absent Hermes created placeholder: %v", err)
 		}
 	}
-	if withOpenCode {
+	if withOpenCode && !codexOnly {
 		activityFiles, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "cache", "*", "port", "activity.sqlite"))
 		wantArtifacts := 1
 		if changeText {
@@ -521,7 +579,11 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			}
 		}
 		var incomplete int
-		if err := db.QueryRow(`SELECT count(*) FROM sources WHERE harness IN ('hermes','claude') AND status='partial'`).Scan(&incomplete); err != nil || incomplete != 2 {
+		wantIncomplete := 2
+		if codexOnly {
+			wantIncomplete = 1 // peer collection is retained, not selected for publication
+		}
+		if err := db.QueryRow(`SELECT count(*) FROM sources WHERE harness IN ('hermes','claude') AND status='partial'`).Scan(&incomplete); err != nil || incomplete != wantIncomplete {
 			t.Fatalf("partial sources=%d err=%v", incomplete, err)
 		}
 	}
@@ -533,7 +595,16 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	if err := db.QueryRow(`select count(*) from attribution_usage where model_id=?`, model).Scan(&usage); err != nil || usage != wantUsage {
 		t.Fatalf("usage=%d err=%v", usage, err)
 	}
-	if withHermes && withOpenCode {
+	if codexOnly {
+		var codexPublished, otherPublished int
+		if err := db.QueryRow(`SELECT count(*) FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id JOIN sources s ON s.source_id=o.source_id WHERE s.harness='codex'`).Scan(&codexPublished); err != nil || codexPublished != 1 {
+			t.Fatalf("Codex-only publication count=%d err=%v", codexPublished, err)
+		}
+		if err := db.QueryRow(`SELECT count(*) FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id JOIN sources s ON s.source_id=o.source_id WHERE s.harness!='codex'`).Scan(&otherPublished); err != nil || otherPublished != 0 {
+			t.Fatalf("deferred peers published=%d err=%v", otherPublished, err)
+		}
+	}
+	if withHermes && withOpenCode && !codexOnly {
 		var published int
 		if err := db.QueryRow(`SELECT count(*) FROM reconciliation_publications`).Scan(&published); err != nil || published < 1 {
 			t.Fatalf("normal publication missing: count=%d err=%v", published, err)

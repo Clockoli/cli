@@ -153,9 +153,10 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	consent := flags.Bool("consent-history", false, "allow collection of Codex, Claude, Hermes and OpenCode history and inference with the authenticated Codex CLI")
+	codexOnly := flags.Bool("codex-only", false, "attribute only verified Codex sources; report other agent histories as deferred")
 	backfill := flags.String("backfill", "", "reserved inclusive UTC activity date range YYYY-MM-DD..YYYY-MM-DD (not yet available)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
+		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
 		fmt.Fprintln(out, "Consent: collect Codex, Claude Code, Hermes and OpenCode histories and analyze bounded context with the authenticated Codex CLI. Local experimental host-read and privacy limitations apply.")
 		fmt.Fprintln(out, "Historical --backfill is not yet available; a valid range returns partial without collecting it.")
 		return 0
@@ -218,7 +219,7 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	if json.Unmarshal(collected.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" && report.State != "partial" {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
-	selected, deferred, err := automaticSyncSelection(report)
+	selected, deferred, err := automaticSyncSelectionForAgents(report, *codexOnly)
 	if err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
@@ -275,6 +276,10 @@ func automaticPersistentMissingSources(ctx context.Context, root string) (int, e
 // Only independently complete and present histories may enter inference.
 // Missing and partial histories remain in the collector ledger for retry.
 func automaticSyncSelection(report collectionReport) (map[string]bool, int, error) {
+	return automaticSyncSelectionForAgents(report, false)
+}
+
+func automaticSyncSelectionForAgents(report collectionReport, codexOnly bool) (map[string]bool, int, error) {
 	selected := map[string]bool{}
 	seen := map[string]bool{}
 	deferred := 0
@@ -288,7 +293,7 @@ func automaticSyncSelection(report collectionReport) (map[string]bool, int, erro
 			return nil, 0, errors.New("invalid collection inventory")
 		}
 		seen[item.Harness] = true
-		if item.Sources > 0 && (item.State == "complete" && item.ErrorCode == "" || item.Harness != "hermes" && item.State == "partial" && item.ErrorCode != "discovery" && item.ErrorCode != "mixed_formats") {
+		if item.Sources > 0 && (!codexOnly || item.Harness == "codex") && (item.State == "complete" && item.ErrorCode == "" || item.Harness != "hermes" && item.State == "partial" && item.ErrorCode != "discovery" && item.ErrorCode != "mixed_formats") {
 			selected[item.Harness] = true
 			deferred += item.Missing
 		} else {

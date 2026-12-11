@@ -128,6 +128,17 @@ func incrementalSource(p *attributionRunPublication, inventory map[string]attrib
 			}
 			return path, snapshot.Cursor.SourceSize, snapshot.Fingerprint, nil
 		}
+		if typ == "jsonl" {
+			digest, err := selectedJSONLCursorDigest(context.Background(), p.store, id, path)
+			if err != nil {
+				return "", 0, "", err
+			}
+			cursor, found, err := p.store.Cursor(context.Background(), id)
+			if err != nil || !found || cursor.Fingerprint != digest {
+				return "", 0, "", errors.New("selected JSONL cursor changed")
+			}
+			return path, cursor.SourceSize, digest, nil
+		}
 		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() {
 			return "", 0, "", errors.New("source unavailable")
@@ -137,10 +148,21 @@ func incrementalSource(p *attributionRunPublication, inventory map[string]attrib
 	}
 	return "", 0, "", errors.New("source mapping unavailable")
 }
+
+// Append-only reuse is optional. Bound the per-candidate prefix proof, not
+// the supported source size: larger appends simply run normal inference.
+const incrementalPrefixMaxBytes int64 = 8 << 20
+
 func incrementalPrefix(path string, size int64, want string) bool {
-	if size < 0 || size > 1<<32 || !portDigest(want) {
+	remaining := incrementalPrefixMaxBytes
+	return incrementalPrefixBudget(path, size, want, &remaining)
+}
+
+func incrementalPrefixBudget(path string, size int64, want string, remaining *int64) bool {
+	if remaining == nil || size < 0 || size > incrementalPrefixMaxBytes || size > *remaining || !portDigest(want) {
 		return false
 	}
+	*remaining -= size
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -156,6 +178,11 @@ func incrementalPrefix(path string, size int64, want string) bool {
 }
 
 func incrementalSourceContentStable(path string, entry incrementalEntry, cursor activitystore.CursorState, size int64, sqlite bool) bool {
+	remaining := incrementalPrefixMaxBytes
+	return incrementalSourceContentStableBudget(path, entry, cursor, size, sqlite, &remaining)
+}
+
+func incrementalSourceContentStableBudget(path string, entry incrementalEntry, cursor activitystore.CursorState, size int64, sqlite bool, remaining *int64) bool {
 	if cursor.Status != "complete" || cursor.SourceSize != size || cursor.SourceIdentity == "" || entry.SourceIdentity != cursor.SourceIdentity || !portDigest(entry.SourceSHA) {
 		return false
 	}
@@ -173,7 +200,7 @@ func incrementalSourceContentStable(path string, entry incrementalEntry, cursor 
 		// bind the same decision input without assuming byte-prefix stability.
 		return ai.CheckHermesSourceSealed(path) == nil
 	}
-	return incrementalPrefix(path, entry.SourceSize, entry.SourceSHA)
+	return incrementalPrefixBudget(path, entry.SourceSize, entry.SourceSHA, remaining)
 }
 
 // An owner-private decision index is written only after the store transaction
@@ -316,6 +343,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 	result := map[string]attributionprovider.BatchDecision{}
 	batches := map[string]activitystore.AttributionBatch{}
 	picked := map[string]string{} // Preserve ReadDir's former filename-order preference.
+	prefixBudget := incrementalPrefixMaxBytes
 	hermesID := ""
 	if hermes != "" {
 		hermesID, err = p.store.SourceID("hermes", "sqlite", hermes)
@@ -458,7 +486,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					continue
 				}
 				path, size, digest, err := incrementalSource(p, inventory, hermes, ev.SourceID)
-				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !incrementalSourceContentStable(path, entry, ev.Cursor, size, ev.SourceID == hermesID) {
+				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget) {
 					continue
 				}
 				match := true

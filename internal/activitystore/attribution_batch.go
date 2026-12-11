@@ -5,6 +5,7 @@ package activitystore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -29,6 +30,56 @@ type AttributionBatchOffer struct {
 
 const maxAttributionBatchCases = 128
 const maxAttributionBatchOffers = 8192
+
+// Pending usage binds the exact offered case/revision set without storing any
+// source text. A completed batch uses its ordinary context ID instead.
+func (s *Store) pendingBatchContext(batch AttributionBatch) string {
+	type offer struct {
+		TaskID       string
+		TaskRevision int64
+	}
+	type caseKey struct {
+		ID     string
+		Offers []offer
+	}
+	cases := make([]caseKey, len(batch.Cases))
+	for i, c := range batch.Cases {
+		cases[i] = caseKey{ID: c.ID, Offers: make([]offer, len(c.Offers))}
+		for j, o := range c.Offers {
+			cases[i].Offers[j] = offer{o.TaskID, o.TaskRevision}
+		}
+	}
+	raw, _ := json.Marshal(cases) // bounded validated IDs and slice sizes
+	return s.ScopedID("attribution-batch-pending-usage-v1", batch.ContextID, string(raw))
+}
+
+// SaveAttributionUsage preserves measured cost even when task revisions change
+// before choices can be published. An identical retry is create-once.
+func (s *Store) SaveAttributionUsage(ctx context.Context, batch AttributionBatch) error {
+	if _, err := s.batchKeys(batch, true); err != nil {
+		return err
+	}
+	pending := s.pendingBatchContext(batch)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("activitystore: usage begin failed")
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO attribution_usage(id,context_id,model_id,prompt_version,input_tokens,output_tokens) VALUES(?,?,?,?,?,?)`, batch.ID, pending, batch.ModelID, batch.PromptVersion, batch.InputTokens, batch.OutputTokens); err != nil {
+		return errors.New("activitystore: usage write failed")
+	}
+	var old AttributionBatch
+	if err := tx.QueryRowContext(ctx, `SELECT context_id,model_id,prompt_version,input_tokens,output_tokens FROM attribution_usage WHERE id=?`, batch.ID).Scan(&old.ContextID, &old.ModelID, &old.PromptVersion, &old.InputTokens, &old.OutputTokens); err != nil {
+		return errors.New("activitystore: usage read failed")
+	}
+	if old.ContextID != pending && old.ContextID != batch.ContextID || old.ModelID != batch.ModelID || old.PromptVersion != batch.PromptVersion || old.InputTokens != batch.InputTokens || old.OutputTokens != batch.OutputTokens {
+		return ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.New("activitystore: usage commit failed")
+	}
+	return nil
+}
 
 func (s *Store) batchKeys(batch AttributionBatch, requireChoices bool) (map[string][2]int, error) {
 	if !digest(batch.ID) || !digest(batch.ContextID) || !validLabel(batch.ModelID) || !validLabel(batch.PromptVersion) || batch.InputTokens < 0 || batch.OutputTokens < 0 || len(batch.Cases) == 0 || len(batch.Cases) > maxAttributionBatchCases {
@@ -74,22 +125,35 @@ func (s *Store) SaveAttributionBatch(ctx context.Context, batch AttributionBatch
 	var old AttributionBatch
 	err = tx.QueryRowContext(ctx, `SELECT context_id,model_id,prompt_version,input_tokens,output_tokens FROM attribution_usage WHERE id=?`, batch.ID).Scan(&old.ContextID, &old.ModelID, &old.PromptVersion, &old.InputTokens, &old.OutputTokens)
 	if err == nil {
-		if old.ContextID != batch.ContextID || old.ModelID != batch.ModelID || old.PromptVersion != batch.PromptVersion || old.InputTokens != batch.InputTokens || old.OutputTokens != batch.OutputTokens {
+		if old.ModelID != batch.ModelID || old.PromptVersion != batch.PromptVersion || old.InputTokens != batch.InputTokens || old.OutputTokens != batch.OutputTokens {
 			return ErrConflict
 		}
-		if err = compareBatchRows(ctx, tx, s, batch, keys, true); err != nil {
-			return err
+		if old.ContextID == batch.ContextID {
+			if err = compareBatchRows(ctx, tx, s, batch, keys, true); err != nil {
+				return err
+			}
+			if err = tx.Commit(); err != nil {
+				return errors.New("activitystore: batch commit failed")
+			}
+			return nil
 		}
-		if err = tx.Commit(); err != nil {
-			return errors.New("activitystore: batch commit failed")
+		if old.ContextID != s.pendingBatchContext(batch) {
+			return ErrConflict
 		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return errors.New("activitystore: batch usage read failed")
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO attribution_usage(id,context_id,model_id,prompt_version,input_tokens,output_tokens) VALUES(?,?,?,?,?,?)`, batch.ID, batch.ContextID, batch.ModelID, batch.PromptVersion, batch.InputTokens, batch.OutputTokens); err != nil {
-		return errors.New("activitystore: batch usage write failed")
+		var rows int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM attribution_predictions WHERE invocation_id=?`, batch.ID).Scan(&rows); err != nil || rows != 0 {
+			return ErrConflict
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE attribution_usage SET context_id=? WHERE id=? AND context_id=?`, batch.ContextID, batch.ID, old.ContextID); err != nil {
+			return ErrConflict
+		}
+	} else {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return errors.New("activitystore: batch usage read failed")
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO attribution_usage(id,context_id,model_id,prompt_version,input_tokens,output_tokens) VALUES(?,?,?,?,?,?)`, batch.ID, batch.ContextID, batch.ModelID, batch.PromptVersion, batch.InputTokens, batch.OutputTokens); err != nil {
+			return errors.New("activitystore: batch usage write failed")
+		}
 	}
 	for _, c := range batch.Cases {
 		caseContext := s.ScopedID("attribution-batch-case-v1", batch.ContextID, c.ID)
@@ -130,6 +194,15 @@ func (s *Store) ReadAttributionBatch(ctx context.Context, query AttributionBatch
 	}
 	if err != nil {
 		return AttributionBatch{}, false, errors.New("activitystore: batch usage read failed")
+	}
+	if result.ContextID == s.pendingBatchContext(query) && result.ModelID == query.ModelID && result.PromptVersion == query.PromptVersion {
+		var rows int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM attribution_predictions WHERE invocation_id=?`, query.ID).Scan(&rows); err != nil || rows != 0 {
+			return AttributionBatch{}, false, ErrConflict
+		}
+		// Usage alone proves an invocation happened, not that another call is
+		// safe. The caller may recover only its exact validated result file.
+		return AttributionBatch{}, false, ErrConflict
 	}
 	if result.ContextID != query.ContextID || result.ModelID != query.ModelID || result.PromptVersion != query.PromptVersion {
 		return AttributionBatch{}, false, ErrConflict
