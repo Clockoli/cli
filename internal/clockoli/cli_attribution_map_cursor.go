@@ -111,6 +111,69 @@ type automaticAgedPosition struct {
 	CutoffNS int64  `json:"cutoff_ns"`
 }
 
+type automaticCodexPosition struct {
+	Last          string `json:"last"`
+	LastModTimeNS int64  `json:"last_mod_time_ns"`
+}
+
+// Rotate a single Codex source through the already recent-first ordered
+// inventory. The position advances before mapping so an unsupported source
+// cannot pin every later file; no partial candidate map is ever published.
+func automaticMapSingleCodexRotation(root string, sources []ai.LocalActivitySource) ([]ai.LocalActivitySource, error) {
+	if err := automaticMapRoot(root); err != nil {
+		return nil, err
+	}
+	if len(sources) < 2 {
+		return sources, nil
+	}
+	path := automaticMapStatePath(root, "codex-single-rotation")
+	var position automaticCodexPosition
+	if err := automaticMapLoad(path, &position); err != nil {
+		return nil, err
+	}
+	if (position.Last == "") != (position.LastModTimeNS == 0) {
+		return nil, errAutomaticSourceMap
+	}
+	index := 0
+	found := false
+	for i, source := range sources {
+		if source.Harness+"\x00"+source.Path == position.Last {
+			index = (i + 1) % len(sources)
+			found = true
+			break
+		}
+	}
+	if !found && position.Last != "" {
+		// A successfully completed source was filtered before rotation. Use
+		// its saved age as the boundary instead of restarting at the newest
+		// source, which could starve older files under steady arrivals.
+		for i, source := range sources {
+			info, err := os.Stat(source.Path)
+			if err != nil || !info.Mode().IsRegular() {
+				return nil, errAutomaticSourceMap
+			}
+			mtime := info.ModTime().UnixNano()
+			if mtime < position.LastModTimeNS || mtime == position.LastModTimeNS && source.Harness+"\x00"+source.Path > position.Last {
+				index = i
+				break
+			}
+		}
+	}
+	chosen := sources[index]
+	info, err := os.Stat(chosen.Path)
+	if err != nil || !info.Mode().IsRegular() || info.ModTime().UnixNano() <= 0 {
+		return nil, errAutomaticSourceMap
+	}
+	position.Last = chosen.Harness + "\x00" + chosen.Path
+	position.LastModTimeNS = info.ModTime().UnixNano()
+	if err := automaticMapSave(root, path, position); err != nil {
+		return nil, err
+	}
+	result := []ai.LocalActivitySource{chosen}
+	result = append(result, sources[:index]...)
+	return append(result, sources[index+1:]...), nil
+}
+
 // Rotate the reserved aged slot within a fixed age cohort by path, not
 // index. Sources arriving during a cycle are handled by recent slots and
 // cannot endlessly leap ahead of an older unfinished source.

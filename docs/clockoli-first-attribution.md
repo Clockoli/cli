@@ -98,8 +98,9 @@ For a bounded Codex-only MVP pass, run `clockoli attribution sync --codex-only`
 after the existing one-time `--consent-history` authorization. Collection still
 retains all four agent histories locally, but matching selects only complete,
 verified Codex sources and reports other installed sources as deferred. Codex-only
-matching admits one native source per invocation; the existing source-map cursor
-and aged-source rotation allow a later run to select another file. A JSONL file
+matching admits one native source per invocation and rotates recent-first, then
+across the historical backlog on later runs; source-map cursors retain partial
+read progress. A JSONL file
 larger than the current 64 MiB whole-source native-candidate mapping allowance
 is deferred **before** preparation; its collector evidence and source-map cursor
 are retained, not deleted or marked matched. This is a visible, currently

@@ -157,7 +157,14 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		})
 		if root != "" && limit > 0 {
 			var e error
-			sources, e = automaticMapAgedRotation(root, sources)
+			if limit == 1 && len(selected) == 1 && selected["codex"] {
+				// Each selected file is mapped alone. Move to the next current
+				// source even when the previous one remains unsupported; the
+				// existing completion markers remove successfully finished files.
+				sources, e = automaticMapSingleCodexRotation(root, sources)
+			} else {
+				sources, e = automaticMapAgedRotation(root, sources)
+			}
 			if e != nil {
 				return nil, 0, errAutomaticSourceMap
 			}
@@ -207,6 +214,7 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		return out, pending, nil
 	}
 	unique := make([]os.FileInfo, 0, len(sources))
+	attemptedSingleCodex := 0
 	for i, source := range sources {
 		remainingSources = 0
 		for _, candidate := range sources[i:] {
@@ -226,7 +234,7 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				continue
 			}
 		}
-		if limit > 0 && len(out) >= limit {
+		if limit > 0 && (len(out) >= limit || root != "" && limit == 1 && len(selected) == 1 && selected["codex"] && attemptedSingleCodex != 0) {
 			deferred++
 			continue
 		}
@@ -266,6 +274,9 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		}
 		unique = append(unique, info)
 		if root != "" && limit > 0 {
+			if limit == 1 && len(selected) == 1 && selected["codex"] {
+				attemptedSingleCodex++
+			}
 			entry, partial, e := automaticMapReadIncrement(ctx, root, source, info, &remaining)
 			if e != nil {
 				if errors.Is(e, context.DeadlineExceeded) {

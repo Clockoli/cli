@@ -27,6 +27,10 @@ func TestAutomaticSyncCodexOnlyWithPartialPeerSources(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, true, false, true, false, false, false, false, false, true)
 }
 
+func TestAutomaticSyncCodexOnlyIncludesRecentBesideAgedSource(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, true, false, true, false, false, false, false, false, true, true)
+}
+
 func TestAutomaticSyncCodexChangesDuringInferenceCannotPublish(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, false, true)
 }
@@ -74,6 +78,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	emptyCohort := len(options) > 1 && options[1]
 	mutateDuringInference := len(options) > 2 && options[2]
 	codexOnly := len(options) > 3 && options[3]
+	agedCodex := len(options) > 4 && options[4]
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS Codex adapter")
 	}
@@ -177,6 +182,17 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	}
 	if !withOpenCode || withHermes {
 		if err := os.WriteFile(journal, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if agedCodex {
+		old := recent.Add(-30 * 24 * time.Hour)
+		other := filepath.Join(codexHome, "sessions", "aged.jsonl")
+		text := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"aged-synthetic","source":"cli"}}`, old.Format(time.RFC3339)) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Historical synthetic request"}]}}`, old.Add(time.Second).Format(time.RFC3339)) + "\n"
+		if err := os.WriteFile(other, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(other, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -367,7 +383,10 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			if err != nil {
 				t.Fatal(err)
 			}
-			var inventory map[string]struct{ Agent string `json:"agent"` }
+			var inventory map[string]struct {
+				Agent string `json:"agent"`
+				SourcePath string `json:"source_path"`
+			}
 			if err := json.Unmarshal(selected, &inventory); err != nil || len(inventory) != 1 {
 				t.Fatalf("Codex-only source inventory invalid: count=%d err=%v", len(inventory), err)
 			}
@@ -375,8 +394,15 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 				if entry.Agent != "codex" {
 					t.Fatal("peer source entered Codex-only publication")
 				}
+				if agedCodex && entry.SourcePath != journal {
+					t.Fatal("aged source displaced valid recent Codex activity")
+				}
 			}
-			if !strings.Contains(out.String(), `"provider_cases":1`) || !strings.Contains(out.String(), `"published_decisions":1`) || !strings.Contains(out.String(), `"deferred_sources":4`) {
+			wantDeferred := 4
+			if agedCodex {
+				wantDeferred++ // the unselected historical source remains available
+			}
+			if !strings.Contains(out.String(), `"provider_cases":1`) || !strings.Contains(out.String(), `"published_decisions":1`) || !strings.Contains(out.String(), fmt.Sprintf(`"deferred_sources":%d`, wantDeferred)) {
 				t.Fatalf("Codex-only publication accounting missing: %q", out.String())
 			}
 		}
@@ -574,7 +600,11 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	if partialHermes {
 		for _, agent := range []string{"codex", "claude"} {
 			var complete int
-			if err := db.QueryRow(`SELECT count(*) FROM sources WHERE harness=? AND status='complete'`, agent).Scan(&complete); err != nil || complete != 1 {
+			wantComplete := 1
+			if agent == "codex" && agedCodex {
+				wantComplete = 2
+			}
+			if err := db.QueryRow(`SELECT count(*) FROM sources WHERE harness=? AND status='complete'`, agent).Scan(&complete); err != nil || complete != wantComplete {
 				t.Fatalf("%s complete sources=%d err=%v", agent, complete, err)
 			}
 		}

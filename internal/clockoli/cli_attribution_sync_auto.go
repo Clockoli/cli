@@ -275,9 +275,9 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	}
 	mapLimit := 32
 	if len(selected) == 1 && selected["codex"] {
-		// One source per bounded Codex-only publication keeps an unsupported
-		// native mapping from invalidating an independently valid peer.
-		// The existing aged rotation advances past deferred sources on retry.
+		// Keep the native mapping budget isolated to one physical source.
+		// Rotating recent-first selection below must not wait for every aged
+		// historical file before admitting current activity.
 		mapLimit = 1
 	}
 	inventory, extra, err := automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, mapLimit, allowed, shift, completed, mapRoot)

@@ -47,6 +47,77 @@ func mapCursorSelect(root string, allowed map[string]bool) (map[string]attributi
 	return automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, map[string]bool{"claude": true}, 1, allowed, 0, func(attributionsource.Entry) (bool, error) { return false, nil }, root)
 }
 
+func TestAutomaticSingleCodexRotationDoesNotPinOnDeferredSource(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "matching-progress")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sources := []ai.LocalActivitySource{
+		{Harness: "codex", Path: filepath.Join(root, "recent")},
+		{Harness: "codex", Path: filepath.Join(root, "unsupported")},
+		{Harness: "codex", Path: filepath.Join(root, "aged")},
+	}
+	for i, source := range sources {
+		at := time.Now().Add(-time.Duration(i+1) * 24 * time.Hour)
+		if err := os.WriteFile(source.Path, []byte("synthetic"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(source.Path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int{0, 1, 2, 0} {
+		chosen, err := automaticMapSingleCodexRotation(root, sources)
+		if err != nil || len(chosen) != len(sources) || chosen[0].Path != sources[want].Path {
+			t.Fatalf("rotation selected index=%d expected=%d err=%v", indexSourcePath(sources, chosen), want, err)
+		}
+	}
+}
+
+func TestAutomaticSingleCodexRotationAgedSurvivesNewArrivals(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "matching-progress")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	aged := ai.LocalActivitySource{Harness: "codex", Path: filepath.Join(root, "aged")}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.WriteFile(aged.Path, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(aged.Path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		recent := ai.LocalActivitySource{Harness: "codex", Path: filepath.Join(root, fmt.Sprintf("new-%d", i))}
+		if err := os.WriteFile(recent.Path, []byte("synthetic"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ordered := []ai.LocalActivitySource{recent, aged}
+		got, err := automaticMapSingleCodexRotation(root, ordered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := recent.Path
+		if i%2 == 1 {
+			want = aged.Path
+		}
+		if got[0].Path != want {
+			t.Fatalf("aged source starved at arrival %d", i)
+		}
+	}
+}
+
+func indexSourcePath(sources, chosen []ai.LocalActivitySource) int {
+	if len(chosen) != 0 {
+		for i, source := range sources {
+			if source.Path == chosen[0].Path {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func TestAutomaticMapCursorDefersMultiSessionClaudeWithoutLosingCodex(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -691,6 +762,56 @@ func TestAutomaticMapCursorManualCancellationStillFailsClosed(t *testing.T) {
 	}, root)
 	if err == nil || got != nil {
 		t.Fatalf("manual cancellation retained map: count=%d err=%v", len(got), err)
+	}
+}
+
+func TestAutomaticSingleCodexPartialReadDoesNotShareMappingBudget(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "absent-claude"))
+	t.Setenv("OPENCODE_DATA_DIR", filepath.Join(root, "absent-opencode"))
+	base := filepath.Join(root, "codex", "sessions", "2026", "12", "01")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(base, "small.jsonl")
+	large := filepath.Join(base, "large.jsonl")
+	if err := os.WriteFile(small, []byte(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"small-native"}}`+"\n"+`{"type":"event_msg","timestamp":"2026-12-01T10:00:01Z","payload":{"type":"user_message","message":"synthetic"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(small, old, old); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"large-native"}}` + "\n")
+	for i := 0; i < 10001; i++ {
+		fmt.Fprintf(&b, `{"type":"event_msg","timestamp":"2026-12-01T10:00:00Z","payload":{"type":"user_message","text":"synthetic-%05d"}}`+"\n", i)
+	}
+	if b.Len() <= 1<<20 {
+		t.Fatal("partial-read fixture too small")
+	}
+	if err := os.WriteFile(large, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	progress := filepath.Join(root, "matching-progress")
+	allowed := map[string]bool{"codex\x00" + large: true, "codex\x00" + small: true}
+	selectMap := func() (map[string]attributionsource.Entry, int, error) {
+		return automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, map[string]bool{"codex": true}, 1, allowed, 0, func(attributionsource.Entry) (bool, error) { return false, nil }, progress)
+	}
+	first, deferred, err := selectMap()
+	if err != nil || len(first) != 0 || deferred != 2 {
+		t.Fatalf("partial source shared first mapping attempt: entries=%d deferred=%d err=%v", len(first), deferred, err)
+	}
+	if _, err := os.Stat(automaticMapStatePath(progress, "codex\x00"+small)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second source read on partial-first invocation: %v", err)
+	}
+	second, deferred, err := selectMap()
+	if err != nil || len(second) != 1 || deferred != 1 || second[automaticSourceAlias("codex", small)].NativeSessionID != "small-native" {
+		t.Fatalf("independent source did not advance: entries=%d deferred=%d err=%v", len(second), deferred, err)
 	}
 }
 
