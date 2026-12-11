@@ -116,6 +116,42 @@ func TestPortPrepareBuildsSourceCorpusActivityAndOneBatch(t *testing.T) {
 	if !bytes.HasPrefix(wire, []byte("You are a bounded task-attribution classifier")) {
 		t.Fatal("missing exact batch prompt")
 	}
+	// An explicit Z-form boundary must include a native activity stored in
+	// millisecond form, rather than incorrectly reporting an empty cohort.
+	explicit := append(append([]string(nil), args...), "--cohort-start-utc", "2026-11-20T00:00:02Z", "--cutoff-utc", "2026-11-20T00:00:04Z")
+	for i := range explicit {
+		if explicit[i] == "--output" {
+			explicit[i+1] = out + "-explicit"
+			break
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(explicit, &stdout, &stderr); code != 0 {
+		t.Fatalf("explicit boundary port-prepare code %d stderr %q", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(out+"-explicit", "batch", "provider-wire-stdin.txt")); err != nil {
+		t.Fatalf("explicit Z boundary lost millisecond native activity: %v", err)
+	}
+	empty := append([]string(nil), explicit...)
+	for i := range empty {
+		switch empty[i] {
+		case "--output":
+			empty[i+1] = out + "-empty"
+		case "--cohort-start-utc":
+			empty[i+1] = "2026-12-03T00:00:00Z"
+		case "--cutoff-utc":
+			empty[i+1] = "2026-12-04T00:00:00Z"
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(empty, &stdout, &stderr); code == 0 {
+		t.Fatal("explicit port-prepare claimed success without a provider wire")
+	}
+	if _, err := os.Stat(filepath.Join(out+"-empty", "batch", "provider-wire-stdin.txt")); !os.IsNotExist(err) {
+		t.Fatalf("empty cohort fabricated a provider wire: %v", err)
+	}
 	if code := Run(args, &stdout, &stderr); code == 0 {
 		t.Fatal("existing output overwritten")
 	}

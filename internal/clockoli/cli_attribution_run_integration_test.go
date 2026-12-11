@@ -201,6 +201,26 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	if err := read.QueryRow(`select count(*) from attribution_usage where model_id='synthetic-test'`).Scan(&usage); err != nil || usage != 1 {
 		t.Fatalf("batch usage count=%d err=%v", usage, err)
 	}
+	// The advanced command cannot claim a completed new cohort without its
+	// normal empty-set publication path; earlier decisions must stay intact.
+	noCohort := append([]string(nil), args...)
+	for i, arg := range noCohort {
+		if arg == "--cohort-start-utc" {
+			noCohort[i+1] = "2026-12-03T00:00:00.000Z"
+		}
+		if arg == "--cutoff-utc" {
+			noCohort[i+1] = "2026-12-04T00:00:00.000Z"
+		}
+	}
+	out.Reset()
+	diag.Reset()
+	if code := Run(noCohort, &out, &diag); code != 1 || !strings.Contains(out.String(), `"state":"partial"`) || !strings.Contains(out.String(), `"provider_calls":0`) {
+		t.Fatalf("advanced empty cohort falsely complete: code=%d out=%q diag=%q", code, out.String(), diag.String())
+	}
+	var preserved int
+	if err := read.QueryRow(`select count(*) from reconciliation_decisions where model_id='synthetic-test'`).Scan(&preserved); err != nil || preserved == 0 {
+		t.Fatalf("advanced empty cohort lost prior decisions: count=%d err=%v", preserved, err)
+	}
 	// A newly selected source with more cases than the durable store permits
 	// must be rejected before the Codex executable can be invoked.
 	appendTo, err := os.OpenFile(journal, os.O_APPEND|os.O_WRONLY, 0600)

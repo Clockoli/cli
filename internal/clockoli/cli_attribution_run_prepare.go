@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -37,6 +39,50 @@ type AttributionRunPrepared struct {
 	Workspace, DB, Manifest, Port, Wire      string
 	Records, Sources, Indexed, ProviderCases int
 	Reused                                   bool
+}
+
+var errNoEligibleActivity = errors.New("verified empty eligible native activity cohort")
+
+// Check the current collected evidence as well as the native projection.
+// A zero-row projection must not hide an eligible collected observation.
+func noEligibleCollectedActivity(ctx context.Context, store *activitystore.Store, dbPath string, inventory map[string]attributionsource.Entry, startUTC, cutoffUTC string) (bool, error) {
+	start, startErr := time.Parse(time.RFC3339Nano, startUTC)
+	end, endErr := time.Parse(time.RFC3339Nano, cutoffUTC)
+	if startErr != nil || endErr != nil || !start.Before(end) {
+		return false, errors.New("invalid empty cohort bounds")
+	}
+	rows, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro"}).String())
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for _, entry := range inventory {
+		if entry.Agent == "hermes" {
+			// The selected seal is not the live source identity under which
+			// collection persisted observations. Without that binding, an empty
+			// lookup could falsely complete an active source.
+			return false, errors.New("Hermes live-source identity unavailable for empty completion")
+		}
+		typ, path := "jsonl", entry.SourcePath
+		if entry.Agent == "opencode" {
+			typ = "sqlite"
+		} else if entry.Agent != "codex" && entry.Agent != "claude" {
+			return false, errors.New("unsupported empty completion source")
+		}
+		sid, err := store.SourceID(entry.Agent, typ, path)
+		if err != nil {
+			return false, err
+		}
+		var present int
+		err = rows.QueryRowContext(ctx, `SELECT 1 FROM observations WHERE source_id=? AND timestamp_ms>=? AND timestamp_ms<? LIMIT 1`, sid, start.UnixMilli(), end.UnixMilli()).Scan(&present)
+		if err == nil {
+			return false, nil
+		}
+		if err != sql.ErrNoRows {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 type runPreparationSeal struct {
@@ -589,7 +635,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		return fail("manifest write failed")
 	}
 	var output, diagnostic bytes.Buffer
-	if runAttributionPortPrepare([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic) != 0 {
+	if runAttributionPortPrepareScoped([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true) != 0 {
 		return fail("port preparation incomplete")
 	}
 	var summary struct {
@@ -597,7 +643,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		Cases int    `json:"provider_cases"`
 		Calls int    `json:"provider_calls"`
 	}
-	if json.Unmarshal(output.Bytes(), &summary) != nil || summary.State != "complete" || summary.Calls != 0 {
+	if json.Unmarshal(output.Bytes(), &summary) != nil || (summary.State != "complete" && summary.State != "no_eligible_activity") || summary.Calls != 0 || (summary.State == "no_eligible_activity" && summary.Cases != 0) {
 		return fail("port result invalid")
 	}
 	// The port's inventory lookup can omit an explicitly named native session
@@ -637,6 +683,20 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	againInput, err := runPreparationInputs(again, c, inventory)
 	if err != nil || againInput != input {
 		return fail("time snapshot changed during preparation")
+	}
+	if summary.State == "no_eligible_activity" {
+		// The native index alone is insufficient: a broken projection could
+		// suppress activity that the complete collector already retained.
+		collected, e := activitystore.OpenExisting(ctx, attributionOptions(c.DB))
+		if e != nil {
+			return fail("collected evidence unavailable")
+		}
+		empty, e := noEligibleCollectedActivity(ctx, collected, c.DB, inventory, c.CohortStartUTC, c.CutoffUTC)
+		closeErr := collected.Close()
+		if e != nil || closeErr != nil || !empty {
+			return fail("collected eligible activity not empty")
+		}
+		return result, errNoEligibleActivity
 	}
 	artifacts, err := runPreparationArtifacts(c.Output)
 	if err != nil {

@@ -47,6 +47,19 @@ func TestAutomaticEmptyNativeSourceCompletesAndAppendReopens(t *testing.T) {
 	}
 	defer p.close()
 	selected := map[string]bool{"codex": true}
+	inventory := map[string]attributionsource.Entry{"C1": {Agent: "codex", SourcePath: path, NativeSessionID: "synthetic-session"}}
+	emptyCollected, err := noEligibleCollectedActivity(ctx, store, filepath.Join(root, "activity.sqlite"), inventory, "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z")
+	if err != nil || !emptyCollected {
+		t.Fatalf("metadata-only collected cohort: %t %v", emptyCollected, err)
+	}
+	// A selected Hermes session names a sealed snapshot, not the live source
+	// path used by collection. A zero lookup under the seal is not evidence
+	// that the live collected source has no in-cohort observations.
+	hermes := map[string]attributionsource.Entry{"H1": {Agent: "hermes", NativeSessionID: "synthetic-hermes"}}
+	emptyCollected, err = noEligibleCollectedActivity(ctx, store, filepath.Join(root, "activity.sqlite"), hermes, "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z")
+	if err == nil || emptyCollected {
+		t.Fatalf("unbound Hermes live source claimed empty: %t %v", emptyCollected, err)
+	}
 	mapped, deferred, err := automaticSelectedSourceMapCursorProgress(ctx, "", 32<<20, selected, 32, allowed, 0, p.done, p.root)
 	if err != nil || len(mapped) != 0 || deferred != 1 {
 		t.Fatalf("metadata-only map: %d %d %v", len(mapped), deferred, err)
@@ -80,6 +93,10 @@ func TestAutomaticEmptyNativeSourceCompletesAndAppendReopens(t *testing.T) {
 	out, err = activitycollect.Collect(ctx, store, source)
 	if err != nil || out.Status != "complete" || out.Observations == 0 {
 		t.Fatalf("appended activity: %+v %v", out, err)
+	}
+	emptyCollected, err = noEligibleCollectedActivity(ctx, store, filepath.Join(root, "activity.sqlite"), inventory, "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z")
+	if err != nil || emptyCollected {
+		t.Fatalf("eligible collected activity must block empty completion: %t %v", emptyCollected, err)
 	}
 	changed, err := newAutomaticProgress(ctx, root, "synthetic time context", allowed, "")
 	if err != nil {

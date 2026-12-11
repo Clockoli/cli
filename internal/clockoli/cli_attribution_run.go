@@ -88,6 +88,10 @@ func attributionRunReport(out io.Writer, state string, cases int, fingerprint st
 }
 
 func runAttributionRun(args []string, out, diag io.Writer) int {
+	return runAttributionRunScoped(args, out, diag, false)
+}
+
+func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool) int {
 	c, ok := parseAttributionRun(args)
 	if !ok {
 		fmt.Fprintln(diag, "Run requires an explicit complete attested local snapshot, selected source map, UTC cohort and private store/cache paths; selected Hermes requires a sealed state; Codex requires private v2 consent or reviewed input with risk acceptance")
@@ -187,6 +191,16 @@ func runAttributionRun(args []string, out, diag io.Writer) int {
 		return 1
 	}
 	prepared, err := PrepareAttributionRun(context.Background(), c.prepare)
+	if errors.Is(err, errNoEligibleActivity) {
+		if !automatic {
+			fmt.Fprintln(diag, "Advanced empty cohort requires explicit reconciliation; no publication performed")
+			attributionRunReport(out, "partial", 0, "", 0, 0)
+			return 1
+		}
+		// The caller must still recheck source and time inputs before recording
+		// completion. This path never prepares a provider request or publishes.
+		return attributionRunReport(out, "no_eligible_activity", 0, "", 0, 0)
+	}
 	if err != nil {
 		fmt.Fprintln(diag, "Integrated preparation incomplete; private evidence retained for inspection")
 		attributionRunReport(out, "partial", 0, "", 0, 0)

@@ -395,13 +395,54 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		return partial("source_map_changed")
 	}
 	var result bytes.Buffer
-	code := runAttributionRun(args, &result, diag)
+	code := runAttributionRunScoped(args, &result, diag, true)
 	if code != 0 {
 		_, _ = out.Write(result.Bytes())
 		return code
 	}
 	var report map[string]any
-	if json.Unmarshal(result.Bytes(), &report) != nil || report["state"] != "complete" {
+	if json.Unmarshal(result.Bytes(), &report) != nil {
+		_, _ = out.Write(result.Bytes())
+		return code
+	}
+	if report["state"] == "no_eligible_activity" {
+		if progress == nil || !automaticFrozenSourceMap(context.Background(), progress, inventory) {
+			return partial("source_map_changed")
+		}
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		if e != nil || !reflect.DeepEqual(again, allowed) {
+			return partial("source_selection_changed")
+		}
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+		if e != nil || fresh == nil {
+			return partial("source_selection_changed")
+		}
+		unchanged := reflect.DeepEqual(fresh.sourceInputs, progress.sourceInputs)
+		if !unchanged {
+			fresh.close()
+			return partial("source_selection_changed")
+		}
+		sealed, e := clockolitime.LoadTransport(filepath.Dir(t.Directory), filepath.Base(t.Directory))
+		if e != nil || !reflect.DeepEqual(sealed, t) {
+			fresh.close()
+			return partial("time_snapshot_changed")
+		}
+		empty, e := noEligibleCollectedActivity(context.Background(), fresh.store, c.prepare.DB, inventory, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
+		if e != nil || !empty {
+			fresh.close()
+			return partial("source_map_changed")
+		}
+		e = fresh.commit(inventory)
+		fresh.close()
+		if e != nil {
+			return partial("matching_progress_unavailable")
+		}
+		if deferred != 0 {
+			return automaticIdleDeferredSyncReport(out, deferred, "sources_deferred_retryable")
+		}
+		return attributionRunReport(out, "complete", 0, "", 0, 0)
+	}
+	if report["state"] != "complete" {
 		_, _ = out.Write(result.Bytes())
 		return code
 	}

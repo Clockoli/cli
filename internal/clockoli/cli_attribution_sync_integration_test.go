@@ -23,6 +23,10 @@ func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
+func TestAutomaticSyncEmptyCohortCompletes32SourcesAndAppendReopens(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, true)
+}
+
 func TestAutomaticSyncBridgeLiveHermesDeferredWithoutSeal(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, false, false, false, false, false)
 }
@@ -58,7 +62,8 @@ func TestAutomaticSyncVerifiedGraphCandidateOnly(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, true)
 }
 
-func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missingConfig, withOpenCode, changeText, partialHermes, missingAfterReplay, sealFailure bool, graphEnabled ...bool) {
+func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missingConfig, withOpenCode, changeText, partialHermes, missingAfterReplay, sealFailure bool, options ...bool) {
+	emptyCohort := len(options) > 1 && options[1]
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS Codex adapter")
 	}
@@ -141,6 +146,25 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	}
 	journal := filepath.Join(codexHome, "sessions", "synthetic.jsonl")
 	body := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title in foo"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
+	if emptyCohort {
+		old := recent.Add(-20 * 24 * time.Hour).Format(time.RFC3339)
+		body = fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli"}}`, old) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic historical task"}]}}`, old) + "\n"
+		for i := 0; i < 30; i++ {
+			other := filepath.Join(codexHome, "sessions", fmt.Sprintf("historical-%02d.jsonl", i))
+			text := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"historical-%02d","source":"cli"}}`, old, i) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic historical task"}]}}`, old) + "\n"
+			if err := os.WriteFile(other, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		claudeRoot := filepath.Join(home, "claude")
+		t.Setenv("CLAUDE_CONFIG_DIR", claudeRoot)
+		if err := os.MkdirAll(filepath.Join(claudeRoot, "projects", "synthetic"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeRoot, "projects", "synthetic", "historical.jsonl"), []byte(fmt.Sprintf(`{"type":"user","sessionId":"historical-claude","timestamp":%q,"message":{"role":"user","content":"Synthetic historical task"}}`, old)+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if !withOpenCode || withHermes {
 		if err := os.WriteFile(journal, []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -179,7 +203,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 	}
-	if len(graphEnabled) != 0 && graphEnabled[0] {
+	if len(options) != 0 && options[0] {
 		month := filepath.Join(export, "times", "2026-08", "tester.jsonl")
 		first, err := os.ReadFile(month)
 		if err != nil {
@@ -218,7 +242,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	if err := os.MkdirAll(filepath.Join(gen, ".clockoli"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if len(graphEnabled) != 0 && graphEnabled[0] {
+	if len(options) != 0 && options[0] {
 		const pr = "https://github.com/acme/foo/pull/124"
 		metadata := `{"version":1,"nodes":[{"url":"` + syntheticTimeURL + `","body_excerpt":"Synthetic task body","metadata_retrieved_at_utc":"2026-08-27T00:00:00Z"}],"edges":[{"from":"` + pr + `","to":"` + syntheticTimeURL + `","kind":"closes","first_known_at":"2026-08-26T00:00:00Z","source":"github","verified":true}]}` + "\n"
 		if err := os.WriteFile(filepath.Join(export, ".clockoli", "attribution-relationships.json"), []byte(metadata), 0600); err != nil {
@@ -227,7 +251,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	}
 	files := map[string]string{}
 	rels := []string{"times/2026-08/tester.jsonl", ".clockoli/tasks.json"}
-	if len(graphEnabled) != 0 && graphEnabled[0] {
+	if len(options) != 0 && options[0] {
 		rels = append(rels, ".clockoli/attribution-relationships.json")
 	}
 	for _, rel := range rels {
@@ -281,6 +305,9 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 		var out, diag bytes.Buffer
 		code := Run([]string{"attribution", "sync"}, &out, &diag)
 		expectedCalls := 1 - pass
+		if emptyCohort {
+			expectedCalls = 0
+		}
 		if changeText {
 			expectedCalls = 1
 		}
@@ -295,7 +322,30 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			_ = json.Unmarshal(collected.Bytes(), &report)
 			t.Fatalf("pass=%d code=%d out=%q diag=%q harnesses=%+v", pass, code, out.String(), diag.String(), report.Harnesses)
 		}
-		if len(graphEnabled) != 0 && graphEnabled[0] {
+		if emptyCohort && pass == 0 {
+			markers, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "matching-progress", "*.done"))
+			if err != nil || len(markers) != 32 {
+				t.Fatalf("expected 32 context-bound completions, got %d: %v", len(markers), err)
+			}
+			f, err := os.OpenFile(journal, os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.WriteString(fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title in foo"}]}}`, recent.Add(3*time.Second).Format(time.RFC3339)) + "\n")
+			if closeErr := f.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if emptyCohort && pass == 1 {
+			markers, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "matching-progress", "*.done"))
+			if err != nil || len(markers) != 33 {
+				t.Fatalf("append did not invalidate old completion identity: %d %v", len(markers), err)
+			}
+		}
+		if len(options) != 0 && options[0] {
 			graphs, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "graph-*.json"))
 			if err != nil || len(graphs) != 1 {
 				t.Fatalf("automatic relationship graph not selected: %v %v", graphs, err)
@@ -435,6 +485,21 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 		if err != nil || len(sealed) != 0 {
 			t.Fatal("unsealable Hermes history was represented by a selected snapshot")
 		}
+	}
+	if emptyCohort {
+		if _, err := os.Stat(calls); !os.IsNotExist(err) {
+			t.Fatalf("empty cohort invoked provider: %v", err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(consent), "activity.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var complete int
+		if err := db.QueryRow(`SELECT count(*) FROM sources WHERE status='complete' AND harness IN ('codex','claude')`).Scan(&complete); err != nil || complete != 32 {
+			t.Fatalf("complete collected sources=%d: %v", complete, err)
+		}
+		return
 	}
 	wantCalls, wantUsage := "x", 1
 	if changeText {

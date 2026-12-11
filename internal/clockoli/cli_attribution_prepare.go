@@ -3,13 +3,16 @@ package clockoli
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Clockoli/cli/internal/attributioncorpus"
 	"github.com/Clockoli/cli/internal/attributionnative"
@@ -54,6 +57,10 @@ func sealedHermesDigest(path string) (string, error) {
 // key, alias key and task cohort. The port keeps those inputs explicit: it
 // neither invents another selection rule nor reads the production time store.
 func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
+	return runAttributionPortPrepareScoped(args, stdout, stderr, false)
+}
+
+func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, automatic bool) int {
 	flags := flag.NewFlagSet("attribution port-prepare", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	sourceMap := flags.String("source-map", "", "local selected source map")
@@ -161,6 +168,38 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 	if !checkSnapshot() {
 		fmt.Fprintln(stderr, "Sealed Hermes snapshot changed during native activity preparation; private output retained")
 		return 1
+	}
+	// An empty eligible cohort is a verified native result, not a retrieval
+	// failure. The caller still checks every selected index row and collected
+	// cursor before treating this as completion.
+	if *cohortStart != "" && *cutoff != "" {
+		start, startErr := time.Parse(time.RFC3339Nano, *cohortStart)
+		end, endErr := time.Parse(time.RFC3339Nano, *cutoff)
+		if startErr != nil || endErr != nil || !start.Before(end) {
+			fmt.Fprintln(stderr, "Invalid native activity cohort")
+			return 1
+		}
+		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: activity, RawQuery: "mode=ro"}).String())
+		if err != nil {
+			return 1
+		}
+		var eligible int
+		err = db.QueryRowContext(ctx, `SELECT count(*) FROM activities WHERE utc>=? AND utc<?`, start.UTC().Format("2006-01-02T15:04:05.000Z"), end.UTC().Format("2006-01-02T15:04:05.000Z")).Scan(&eligible)
+		if closeErr := db.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "Native activity verification incomplete")
+			return 1
+		}
+		if eligible == 0 {
+			if !automatic {
+				fmt.Fprintln(stderr, "No eligible native activity; no provider wire prepared")
+				return 1
+			}
+			fmt.Fprintln(stdout, `{"state":"no_eligible_activity","provider_cases":0,"provider_calls":0}`)
+			return 0
+		}
 	}
 	// This reuses the single tested request writer; it invokes no model.
 	return runAttributionPortOffline([]string{
