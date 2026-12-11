@@ -25,7 +25,7 @@ func TestBuildHermesLiveDateBoundedWALAndIdentity(t *testing.T) {
 		`CREATE TABLE sessions(id TEXT PRIMARY KEY,started_at REAL,ended_at REAL,title TEXT,cwd TEXT,git_repo_root TEXT,git_branch TEXT,parent_session_id TEXT)`,
 		`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,timestamp REAL,content TEXT,message_uid TEXT,role TEXT,display_kind TEXT,_compressed_summary INTEGER)`,
 		`CREATE INDEX messages_session_date ON messages(session_id,timestamp)`,
-		`INSERT INTO sessions VALUES('parent',1795000000,NULL,'Parent',NULL,NULL,NULL,NULL),('old',1795000100,NULL,'Old',NULL,NULL,NULL,'parent'),('unmapped',1796000000,NULL,'Unmapped',NULL,NULL,NULL,NULL)`,
+		`INSERT INTO sessions VALUES('parent',1795000000,NULL,'Parent',NULL,NULL,NULL,NULL),('old',1795000100,NULL,'OLD_COHORT_TITLE_CANARY',NULL,NULL,NULL,'parent'),('unmapped',1796000000,NULL,'Unmapped',NULL,NULL,NULL,NULL)`,
 		`INSERT INTO messages VALUES(1,'old',1796000000,'prior','x','user',NULL,0),(2,'old',1796100000,'selected request','x','user',NULL,0),(3,'old',1796100001,'excluded assistant','a','assistant',NULL,0),(4,'unmapped',1796100002,'unmapped request','u','user',NULL,0),(5,'old',1796200000,'future request','z','user',NULL,0)`,
 	} {
 		if _, err = db.Exec(q); err != nil {
@@ -68,6 +68,14 @@ func TestBuildHermesLiveDateBoundedWALAndIdentity(t *testing.T) {
 	}
 	if lineage != sourceID([]byte("test-key"), "hermes", "parent") {
 		t.Fatal("lost native parent lineage")
+	}
+	var title sql.NullString
+	if err := output.QueryRow(`SELECT title FROM sources WHERE source_id='native-alias'`).Scan(&title); err != nil || title.Valid {
+		t.Fatal("pre-window Hermes session title entered bounded source index")
+	}
+	var fulltextCount int
+	if err := output.QueryRow(`SELECT count(*) FROM fulltext WHERE fulltext MATCH 'OLD_COHORT_TITLE_CANARY'`).Scan(&fulltextCount); err != nil || fulltextCount != 0 {
+		t.Fatal("pre-window Hermes title entered FTS")
 	}
 	if _, err = os.Stat(state + "-wal"); err != nil {
 		t.Fatalf("WAL missing while writer open: %v", err)

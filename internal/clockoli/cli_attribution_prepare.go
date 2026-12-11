@@ -129,7 +129,7 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 	index := filepath.Join(*output, "index.sqlite")
 	if _, err := attributionsource.BuildSealed(ctx, attributionsource.Config{
 		SourceMap: *sourceMap, IdentityKey: *idKey, HermesState: *state,
-		Output: index, TitlesOutput: filepath.Join(*output, "titles.sqlite"), CutoffUTC: *cutoff,
+		Output: index, TitlesOutput: filepath.Join(*output, "titles.sqlite"), CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {
 		fmt.Fprintln(stderr, "Offline source index incomplete; private output retained")
 		return 1
@@ -141,7 +141,7 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 	corpus := filepath.Join(*output, "segments.sqlite")
 	if _, err := attributioncorpus.BuildSealed(ctx, attributioncorpus.Config{
 		SourceIndex: index, Inventory: *sourceMap, HermesState: *state,
-		IdentityKey: *idKey, AliasKey: *aliasKey, Output: corpus, CutoffUTC: *cutoff,
+		IdentityKey: *idKey, AliasKey: *aliasKey, Output: corpus, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {
 		fmt.Fprintln(stderr, "Offline corpus incomplete; private output retained")
 		return 1
@@ -153,7 +153,7 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 	activity := filepath.Join(*output, "activity.sqlite")
 	if _, err := attributionnative.BuildSealed(ctx, attributionnative.Config{
 		Corpus: corpus, SourceIndex: index, Inventory: *sourceMap,
-		HermesState: *state, IdentityKey: *idKey, AliasKey: *aliasKey, Output: activity, CutoffUTC: *cutoff,
+		HermesState: *state, IdentityKey: *idKey, AliasKey: *aliasKey, Output: activity, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {
 		fmt.Fprintln(stderr, "Offline native activity incomplete; private output retained")
 		return 1

@@ -3,11 +3,15 @@ package clockoli
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionsource"
@@ -25,7 +29,7 @@ type automaticProgress struct {
 	store         *activitystore.Store
 }
 
-func newAutomaticProgress(ctx context.Context, root string, scope any, allowed map[string]bool, hermesState string) (*automaticProgress, error) {
+func newAutomaticProgress(ctx context.Context, root string, scope any, allowed map[string]bool, hermesState string, cutoffUTC ...string) (*automaticProgress, error) {
 	raw, err := json.Marshal(scope)
 	if err != nil {
 		return nil, err
@@ -42,6 +46,21 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 			store.Close()
 		}
 	}()
+	var evidence *sql.DB
+	var cutoffMS int64
+	if len(cutoffUTC) != 0 {
+		cutoff, e := time.Parse(time.RFC3339Nano, cutoffUTC[0])
+		if e != nil || cutoff.Location() != time.UTC {
+			return nil, errors.New("invalid matching cutoff")
+		}
+		cutoffMS = cutoff.UnixMilli()
+		uri := (&url.URL{Scheme: "file", Path: filepath.Join(root, "activity.sqlite"), RawQuery: "mode=ro"}).String()
+		evidence, e = sql.Open("sqlite", uri)
+		if e != nil {
+			return nil, e
+		}
+		defer evidence.Close()
+	}
 	for key := range allowed {
 		sep := -1
 		for i := range key {
@@ -91,6 +110,15 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		inputHash := sha256.Sum256(input)
 		p.sourceInputs[key] = hex.EncodeToString(inputHash[:])
 		body := []byte(fingerprint + p.sourceInputs[key])
+		if evidence != nil {
+			// A rolling cutoff changes completion only when this source has
+			// newly eligible collected observations, not on every calendar day.
+			var eligible int64
+			if e := evidence.QueryRowContext(ctx, `SELECT count(*) FROM observations WHERE source_id=? AND timestamp_ms<?`, id, cutoffMS).Scan(&eligible); e != nil {
+				return nil, e
+			}
+			body = strconv.AppendInt(body, eligible, 10)
+		}
 		h := sha256.Sum256(body)
 		p.fingerprints[key] = hex.EncodeToString(h[:])
 	}

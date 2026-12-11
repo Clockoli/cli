@@ -69,6 +69,50 @@ func TestReconciliationSourceCompletionExpiresAfterTaskContextEdit(t *testing.T)
 	}
 }
 
+// A disjoint time entry still advances the single scope revision; existing
+// decisions are then hidden by the read join. A selective completion that
+// ignores that revision would report zero calls while losing the publication.
+func TestUnrelatedTimeEntryHidesPriorPublishedDecision(t *testing.T) {
+	s, _, source := fixture(t)
+	ctx := context.Background()
+	if err := s.Apply(ctx, batch(source)); err != nil {
+		t.Fatal(err)
+	}
+	first := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1MD", "https://github.com/acme/foo/issues/1", 100, 200)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, first)); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.ListTimeInvalidations(ctx, 10)
+	if err != nil || len(q) != 1 {
+		t.Fatalf("initial time scope: %v %v", q, err)
+	}
+	task := s.ScopedID("clockoli-time-task", q[0].ScopeID, first.TaskKind, first.TaskID)
+	if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: task, Text: "initial task"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	cursor, _, err := s.Cursor(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := ReconciliationDecision{ID: s.ScopedID("decision", "unrelated-time"), EvidenceID: batch(source).Observations[0].ID, ContextID: s.ScopedID("context", "unrelated-time"), TaskID: task, CandidateID: s.ScopedID("candidate", "unrelated-time"), CandidateSetID: s.ScopedID("set", "unrelated-time"), ModelID: "test", PromptVersion: "v1", AlgorithmVersion: "v1", TaskRevision: 1, ScopeID: q[0].ScopeID, ScopeRevision: 1, SourceID: source, SourceCursor: cursor, Category: "unknown", Outcome: "abstained"}
+	if err := s.PublishReconciliationCandidateSet(ctx, ReconciliationCandidateSet{ScopeID: d.ScopeID, EvidenceID: d.EvidenceID, AlgorithmVersion: d.AlgorithmVersion, ModelID: d.ModelID, PromptVersion: d.PromptVersion, CandidateSetID: d.CandidateSetID, ContextID: d.ContextID, SourceID: source, SourceCursor: cursor, ScopeRevision: 1, Decisions: []ReconciliationDecision{d}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.ReconciliationDecision(ctx, d); err != nil || !ok {
+		t.Fatalf("initial publication missing: %t %v", ok, err)
+	}
+	second := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1ME", "https://github.com/acme/foo/issues/2", 10000, 11000)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, first, second)); err != nil {
+		t.Fatal(err)
+	}
+	if revision, complete, err := s.TimeScopeRevision(ctx, d.ScopeID); err != nil || !complete || revision != 2 {
+		t.Fatalf("unrelated import revision: %d %t %v", revision, complete, err)
+	}
+	if _, ok, err := s.ReconciliationDecision(ctx, d); err != nil || ok {
+		t.Fatalf("stale decision visible after unrelated import: %t %v", ok, err)
+	}
+}
+
 func TestSourceMatchingFingerprintIncludesTaskAndLexicalIndex(t *testing.T) {
 	s, _, source := fixture(t)
 	ctx := context.Background()

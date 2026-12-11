@@ -150,7 +150,7 @@ func (b *builder) hermesLive(ctx context.Context, state *sql.DB, lookup map[stri
 		if s.end != nil {
 			ended = stampBefore(s.end, b.cutoff)
 		}
-		if err = b.source(sid, "hermes", stampBefore(s.start, b.cutoff), ended, s.title, first(repository(s.repo), repository(s.cwd)), branch, rid, pid, fingerprint); err != nil {
+		if err = b.source(sid, "hermes", stampBefore(s.start, b.cutoff), ended, b.hermesTitle(s.start, s.title), first(repository(s.repo), repository(s.cwd)), branch, rid, pid, fingerprint); err != nil {
 			return err
 		}
 	}

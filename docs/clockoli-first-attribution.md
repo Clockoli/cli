@@ -16,24 +16,34 @@ The frozen offline comparison used identical source snapshots (one append-only j
 
 ### Zero-configuration command status
 
-**Implementation gap for the seven-day policy (December 2026):** The initial
+**Seven-day policy and remaining gaps (December 2026):** The initial
 AI-activity lower bound is pinned to the preceding 168 hours and retained after
 downtime; task eligibility is independent of task dates. The `--backfill`
 option is not yet available and returns `partial/backfill_collector_unavailable`.
-Normal sync now reads Hermes directly using its existing session and message
-indexes in one read-only WAL transaction, including a bounded metadata fallback
-for stale sessions. It promotes only a complete bounded window; otherwise it
-reports Hermes partial and continues independently complete agents. It no
-longer seals, copies or vacuums the live Hermes database. The real history may
-exceed its per-invocation session, message or byte limits; there is not yet a
-durable continuation for that case, and Hermes matching is deferred even if a
-date-window collection completes. Codex, Claude and OpenCode collectors still
-scan their existing full-history sources before the matching window is applied.
-The implementation therefore does **not** yet satisfy a seven-day *initial
-collection* guarantee. A UTC-day cutoff expansion can also admit previously
-future-dated evidence without invalidating an unchanged matching completion.
-The older earliest-time-record cohort and Hermes-seal sentences in the
-baseline description below are superseded; they do not describe normal sync.
+Normal sync reads Hermes directly using existing session and message indexes
+in one read-only WAL transaction, including a bounded metadata fallback for
+stale sessions. It promotes only a complete bounded window; otherwise it reports
+Hermes partial and continues independently complete agents. It does not seal,
+copy or vacuum the live Hermes database. Real history may exceed its per-run
+session, message or byte limits; there is no durable continuation for that
+case, and Hermes matching remains deferred even if date-window collection
+completes. Windowed Codex and Claude JSONL collection persists only native
+observations in the selected activity interval while keeping authenticated
+physical cursors for subsequent appends and rewrites. A batch with a timestamp
+at or beyond the cutoff remains explicitly partial and retries without advancing
+its cursor; a far-future record can hold later valid rows in that source back.
+Legacy OpenCode JSON similarly keeps an out-of-window future record retryable
+without discarding previously published older evidence. OpenCode SQLite's
+windowed first import filters old observations, but its existing reader still
+loads a capped full native snapshot before filtering. An existing SQLite source
+whose windowed projection changes remains **partial** with its prior evidence
+intact: scoped atomic edits, deletions and catch-up are not yet implemented.
+No total-history-size or full four-agent reconciliation guarantee is established.
+An unchanged matching completion reopens only when newly collected evidence
+enters a later cutoff; changed time or graph context can separately reopen it.
+These source-only collector changes do not describe an older installed binary
+until a reviewed checkpoint is built and installed. The older earliest-time-record
+cohort and Hermes-seal sentences in the baseline description below are superseded.
 
 The intended interface is `clockoli attribution sync`, `clockoli attribution preview`, and `clockoli attribution usage`. **The automatic path is experimental and conditional, not a guarantee of complete attribution on every installation.** First `sync` without flags returns `consent_required` without reading history and identifies the four history types and the Codex inference provider. `sync --consent-history` grants one-time local collection of Codex, Claude Code, Hermes and OpenCode histories **and** analysis through the existing authenticated Codex CLI; it stores that exact scope in a private version-2 consent record, plus private identity/alias state. The earlier history-only version-1 record does not silently authorize inference: existing installations must grant the version-2 scope explicitly. The collector discovers and incrementally collects agent sources, including both SQLite and legacy per-message JSON OpenCode histories. The legacy JSON reader validates bounded whole-file snapshots, so an unchanged file is reread before its stored cursor is confirmed; it is not an append-only stream. After local collection, `sync` waits up to three minutes for the locally configured extension bridge to seal a complete time generation. Missing/invalid bridge output returns nonzero `partial`, with **no provider call**. A single validated actor and repository scope, nonempty completed task cohort, and verified native evidence for each selected source are prerequisites. The UTC cohort begins at the earliest completed time record and ends at the next UTC day boundary; this is not an assertion that future agent history is already available. `preview` and `usage` accept no arguments; `usage` reads the default local ledger. This path never reads the production time repository from the CLI.
 

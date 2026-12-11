@@ -96,7 +96,7 @@ func fileDigest(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }
-func readIndex(db *sql.DB, cutoff string) (map[string]sourceRow, map[string]indexRow, error) {
+func readIndex(db *sql.DB, start, cutoff string) (map[string]sourceRow, map[string]indexRow, error) {
 	sources := map[string]sourceRow{}
 	rows, e := db.Query("select source_id,agent,lineage_id,repository,branch,source_fingerprint from sources where agent in ('codex','claude','hermes','opencode')")
 	if e != nil {
@@ -118,7 +118,13 @@ func readIndex(db *sql.DB, cutoff string) (map[string]sourceRow, map[string]inde
 		return nil, nil, e
 	}
 	indexed := map[string]indexRow{}
-	rows, e = db.Query("select segment_id,source_id,utc,inherited_copy,request from segments where utc<?", cutoff)
+	query := "select segment_id,source_id,utc,inherited_copy,request from segments where utc<?"
+	args := []any{cutoff}
+	if start != "" {
+		query += " and utc>=?"
+		args = append(args, start)
+	}
+	rows, e = db.Query(query, args...)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -218,13 +224,13 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		return result, err
 	}
 	var cohort time.Time
-	if c.HermesLive {
-		if c.CohortStartUTC == "" {
-			return result, errors.New("live Hermes cohort start required")
-		}
+	if c.HermesLive && c.CohortStartUTC == "" {
+		return result, errors.New("live Hermes cohort start required")
+	}
+	if c.CohortStartUTC != "" {
 		cohort, _, err = effectiveCutoff(c.CohortStartUTC)
 		if err != nil || !cohort.Before(until) {
-			return result, errors.New("invalid live Hermes cohort start")
+			return result, errors.New("invalid cohort start")
 		}
 	}
 	if c.Output == "" || c.SourceIndex == "" || c.Inventory == "" || c.IdentityKey == "" || c.AliasKey == "" {
@@ -256,7 +262,11 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		return result, e
 	}
 	defer idx.Close()
-	sources, indexed, e := readIndex(idx, cutoff)
+	start := ""
+	if !cohort.IsZero() {
+		start = cohort.UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	sources, indexed, e := readIndex(idx, start, cutoff)
 	if e != nil {
 		return result, e
 	}

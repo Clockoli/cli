@@ -4,8 +4,11 @@ package activitycollect
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strconv"
+	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -141,7 +144,65 @@ func Collect(ctx context.Context, store *activitystore.Store, source ai.LocalAct
 	return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("unsupported local activity source")
 }
 
+// CollectDateRange restricts persisted observations by native activity time,
+// while retaining authenticated physical cursors for subsequent catch-up.
+func CollectDateRange(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, start, end time.Time) (Outcome, error) {
+	if !start.Before(end) || start.Location() != time.UTC || end.Location() != time.UTC {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid activity window")
+	}
+	var reader sourceReader
+	switch source.Harness {
+	case "codex":
+		reader = ai.ReadLocalCodexSource
+	case "claude":
+		reader = ai.ReadLocalClaudeSource
+	default:
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("unsupported activity source")
+	}
+	filtered := func(ctx context.Context, source ai.LocalActivitySource, cursor ai.ClockoliJSONLCursor) (ai.LocalActivityRead, error) {
+		read, err := reader(ctx, source, cursor)
+		if read.Cursor.PrefixSHA256 != "" {
+			for _, record := range read.Records {
+				if !record.Timestamp.Before(end) {
+					// A timestamp beyond this cutoff is still native evidence. Do not
+					// publish a physical cursor past it: the next window must replay
+					// this bounded batch. Defer the whole batch rather than publish
+					// a misleading complete prefix with missing observations.
+					read.Records = nil
+					read.Partial = true
+					if read.Reset || cursor == (ai.ClockoliJSONLCursor{}) {
+						empty := sha256.Sum256(nil)
+						read.Cursor.Offset = 0
+						read.Cursor.PrefixSHA256 = hex.EncodeToString(empty[:])
+					} else {
+						read.Cursor = cursor
+					}
+					break
+				}
+			}
+		}
+		read.Records = FilterActivityRange(read.Records, start, end)
+		return read, err
+	}
+	return collectWithReaderPolicy(ctx, store, source, filtered, true)
+}
+
+// FilterActivityRange keeps the reader's native offsets and ordinals intact.
+func FilterActivityRange(records []ai.LocalActivityRecord, start, end time.Time) []ai.LocalActivityRecord {
+	selected := make([]ai.LocalActivityRecord, 0, len(records))
+	for _, record := range records {
+		if !record.Timestamp.Before(start) && record.Timestamp.Before(end) {
+			selected = append(selected, record)
+		}
+	}
+	return selected
+}
+
 func collectWithReader(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader) (Outcome, error) {
+	return collectWithReaderPolicy(ctx, store, source, reader, false)
+}
+
+func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader, windowed bool) (Outcome, error) {
 	if store == nil || source.Path == "" || reader == nil || source.Type != "jsonl" || (source.Harness != "codex" && source.Harness != "claude") {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid local activity source")
 	}
@@ -168,6 +229,12 @@ func collectWithReader(ctx context.Context, store *activitystore.Store, source a
 				return Outcome{Status: "unavailable", ErrorCode: "io"}, e
 			}
 			staged = false
+		}
+		// A stage may contain only the selected window, or have been created by
+		// an earlier unwindowed run. Neither can safely replace the published
+		// generation in a windowed collection.
+		if windowed && staged {
+			return Outcome{Status: "partial", ErrorCode: "unknown"}, errors.New("JSONL window cannot reconcile staged replacement")
 		}
 		prior := ai.ClockoliJSONLCursor{}
 		if exists {
@@ -208,6 +275,16 @@ func collectWithReader(ctx context.Context, store *activitystore.Store, source a
 		}
 		if read.Cursor.PrefixSHA256 == "" || read.Cursor.Offset < 0 || read.Cursor.SourceSize < read.Cursor.Offset {
 			return Outcome{Status: "unavailable", ErrorCode: "io"}, errors.New("unstable local activity cursor")
+		}
+		if windowed && exists && read.Reset {
+			out, applyErr := markPartial(ctx, store, sourceID, source, previous, "unknown")
+			if errors.Is(applyErr, activitystore.ErrConflict) {
+				continue
+			}
+			if applyErr != nil {
+				return Outcome{Status: "unavailable", ErrorCode: "io"}, applyErr
+			}
+			return out, errors.New("JSONL window cannot reconcile previously published evidence")
 		}
 		status := "complete"
 		code := ""

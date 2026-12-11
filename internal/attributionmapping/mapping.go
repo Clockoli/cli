@@ -37,11 +37,12 @@ type Source struct {
 	SHA256          string // Digest of the sealed file, checked before and after mapping.
 }
 type Config struct {
-	ActivityDB            string            // Immutable, sidecar-free native activity SQLite.
-	ActivitySHA256        string            // Digest of the immutable activity snapshot.
-	Sources               map[string]Source // Native source_id -> explicit source-map entry.
-	IdentityKey, AliasKey []byte
-	Store                 *activitystore.Store // Existing read-only store handle.
+	ActivityDB                string            // Immutable, sidecar-free native activity SQLite.
+	ActivitySHA256            string            // Digest of the immutable activity snapshot.
+	Sources                   map[string]Source // Native source_id -> explicit source-map entry.
+	IdentityKey, AliasKey     []byte
+	Store                     *activitystore.Store // Existing read-only store handle.
+	CohortStartUTC, CutoffUTC string               // Optional normal-sync native activity interval.
 }
 type Mapping struct {
 	ActivityAlias   string                    `json:"-"`
@@ -197,7 +198,16 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			return nil, fmt.Errorf("%w: source_cursor", ErrUnsupported)
 		}
 		if s.Agent == "opencode" {
-			fingerprint, fingerprintErr := activitycollect.OpenCodeMetadataFingerprint(c.Store, sourceID, openCodeSnapshot.Records)
+			records := openCodeSnapshot.Records
+			if c.CohortStartUTC != "" || c.CutoffUTC != "" {
+				start, startErr := time.Parse(time.RFC3339Nano, c.CohortStartUTC)
+				end, endErr := time.Parse(time.RFC3339Nano, c.CutoffUTC)
+				if startErr != nil || endErr != nil || start.Location() != time.UTC || end.Location() != time.UTC || !start.Before(end) {
+					return nil, ErrUnsupported
+				}
+				records = activitycollect.FilterActivityRange(records, start, end)
+			}
+			fingerprint, fingerprintErr := activitycollect.OpenCodeMetadataFingerprint(c.Store, sourceID, records)
 			if fingerprintErr != nil || fingerprint != cursor.Fingerprint || cursor.Offset != 0 || cursor.SourceSize != openCodeSnapshot.Cursor.SourceSize || cursor.SourceIdentity != c.Store.ScopedID("opencode-physical-main-file", openCodeSnapshot.Cursor.SourceID) {
 				return nil, ErrMismatch
 			}

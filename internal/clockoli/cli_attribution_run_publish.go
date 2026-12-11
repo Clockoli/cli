@@ -122,7 +122,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	if err != nil {
 		return fail(errors.New("native activity snapshot unavailable"))
 	}
-	mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store})
+	mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store, CohortStartUTC: c.prepare.CohortStartUTC, CutoffUTC: c.prepare.CutoffUTC})
 	if err != nil {
 		return fail(err)
 	}

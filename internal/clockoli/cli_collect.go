@@ -184,9 +184,17 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 			switch item.Harness {
 			case "opencode":
 				if source.Type == "json" {
-					out, readErr = activitycollect.CollectOpenCodeFile(ctx, store, source)
+					if startUTC.IsZero() {
+						out, readErr = activitycollect.CollectOpenCodeFile(ctx, store, source)
+					} else {
+						out, readErr = activitycollect.CollectOpenCodeFileDateRange(ctx, store, source, startUTC, endUTC)
+					}
 				} else {
-					out, readErr = activitycollect.CollectOpenCode(ctx, store, source)
+					if startUTC.IsZero() {
+						out, readErr = activitycollect.CollectOpenCode(ctx, store, source)
+					} else {
+						out, readErr = activitycollect.CollectOpenCodeDateRange(ctx, store, source, startUTC, endUTC)
+					}
 				}
 			case "hermes":
 				if startUTC.IsZero() {
@@ -195,7 +203,11 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 					out, readErr = activitycollect.CollectHermesDateRange(ctx, store, source, startUTC, endUTC)
 				}
 			default:
-				out, readErr = activitycollect.Collect(ctx, store, source)
+				if startUTC.IsZero() {
+					out, readErr = activitycollect.Collect(ctx, store, source)
+				} else {
+					out, readErr = activitycollect.CollectDateRange(ctx, store, source, startUTC, endUTC)
+				}
 			}
 			item.Observations += out.Observations
 			item.UsageEvents += out.UsageEvents

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -20,7 +21,25 @@ func CollectOpenCode(ctx context.Context, store *activitystore.Store, source ai.
 	return collectOpenCodeWithHooks(ctx, store, source, ai.ReadLocalOpenCodeSQLite, nil)
 }
 
+func CollectOpenCodeDateRange(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, start, end time.Time) (Outcome, error) {
+	if !start.Before(end) || start.Location() != time.UTC || end.Location() != time.UTC {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid activity window")
+	}
+	reader := func(ctx context.Context, source ai.LocalActivitySource) (ai.LocalActivityRead, error) {
+		read, err := ai.ReadLocalOpenCodeSQLite(ctx, source)
+		if err == nil && !read.Partial {
+			read.Records = FilterActivityRange(read.Records, start, end)
+		}
+		return read, err
+	}
+	return collectOpenCodeWithPolicy(ctx, store, source, reader, nil, true)
+}
+
 func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader openCodeReader, beforeApply func()) (Outcome, error) {
+	return collectOpenCodeWithPolicy(ctx, store, source, reader, beforeApply, false)
+}
+
+func collectOpenCodeWithPolicy(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader openCodeReader, beforeApply func(), windowed bool) (Outcome, error) {
 	unavailable := Outcome{Status: "unavailable", ErrorCode: "invalid_data"}
 	if store == nil || reader == nil || source.Harness != "opencode" || source.Type != "sqlite" || source.Path == "" {
 		return unavailable, errors.New("invalid OpenCode activity source")
@@ -88,6 +107,23 @@ func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, s
 		fingerprint := hex.EncodeToString(digest[:])
 		next := activitystore.CursorState{Generation: 1, Offset: 0, Fingerprint: fingerprint, Status: "complete", SourceSize: read.Cursor.SourceSize, SourceIdentity: store.ScopedID("opencode-physical-main-file", read.Cursor.SourceID)}
 		unchanged := exists && old.Fingerprint == fingerprint && old.SourceIdentity == next.SourceIdentity
+		// A filtered snapshot is not a replacement boundary for previously
+		// published rows: it cannot distinguish old out-of-window evidence from
+		// deleted in-window evidence. Preserve the prior cursor and rows until a
+		// scoped atomic reconciliation exists (or an unbounded sweep is run).
+		if windowed && exists && !unchanged {
+			if beforeApply != nil {
+				beforeApply()
+			}
+			_, e = markPartial(ctx, store, id, source, old, "unknown")
+			if errors.Is(e, activitystore.ErrConflict) {
+				continue
+			}
+			if e != nil {
+				return Outcome{Status: "unavailable", ErrorCode: "io"}, e
+			}
+			return Outcome{Status: "partial", ErrorCode: "unknown"}, errors.New("OpenCode window cannot reconcile previously published evidence")
+		}
 		if exists {
 			previous := old
 			b.Expected = &previous

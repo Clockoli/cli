@@ -3,13 +3,101 @@ package clockoli
 import (
 	"context"
 	"fmt"
-	"github.com/Clockoli/cli/internal/activitystore"
-	"github.com/Clockoli/cli/internal/attributionsource"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Clockoli/cli/internal/activitycollect"
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionsource"
+	"github.com/Clockoli/cli/internal/clockolitime"
+	"github.com/Clockoli/cli/pkg/ai"
 )
+
+func TestAutomaticProgressNewlyEligibleFutureEvidenceOnlyReopensItsSource(t *testing.T) {
+	ctx := context.Background()
+	root := automaticProgressRoot(t)
+	store, err := activitystore.Open(ctx, activitystore.Options{ConfigDir: root, DBPath: filepath.Join(root, "activity.sqlite")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	allowed := map[string]bool{}
+	entries := map[string]attributionsource.Entry{}
+	for _, name := range []string{"future", "unchanged"} {
+		path := filepath.Join(root, name+".jsonl")
+		stamp := "2026-12-10T10:00:00Z"
+		if name == "future" {
+			stamp = "2026-12-11T10:00:00Z"
+		}
+		body := fmt.Sprintf("{\"type\":\"user\",\"timestamp\":%q,\"sessionId\":%q,\"message\":{\"role\":\"user\",\"content\":\"synthetic task\"}}\n", stamp, name)
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := activitycollect.Collect(ctx, store, ai.LocalActivitySource{Harness: "claude", Type: "jsonl", Path: path}); err != nil || result.Status != "complete" || result.Observations == 0 {
+			t.Fatalf("collect %s: %+v %v", name, result, err)
+		}
+		allowed["claude\x00"+path] = true
+		entries[name] = attributionsource.Entry{Agent: "claude", SourcePath: path, NativeSessionID: name}
+	}
+	makeProgress := func(cutoff string) *automaticProgress {
+		t.Helper()
+		p, err := newAutomaticProgress(ctx, root, "fixed scope", allowed, "", cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.close)
+		return p
+	}
+	first := makeProgress("2026-12-11T00:00:00Z")
+	if err := first.commit(entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, cutoff := range []string{"2026-12-11T00:00:00Z", "2026-12-12T00:00:00Z"} {
+		p := makeProgress(cutoff)
+		for name, entry := range entries {
+			done, err := p.done(entry)
+			want := name == "unchanged" || cutoff == "2026-12-11T00:00:00Z"
+			if err != nil || done != want {
+				t.Fatalf("%s at %s: done=%t want=%t err=%v", name, cutoff, done, want, err)
+			}
+		}
+		if cutoff == "2026-12-12T00:00:00Z" {
+			if err := p.commit(map[string]attributionsource.Entry{"future": entries["future"]}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if done, err := makeProgress("2026-12-13T00:00:00Z").done(entries["future"]); err != nil || !done {
+		t.Fatalf("later boundary without new evidence churned completion: %t %v", done, err)
+	}
+}
+
+func TestAutomaticProgressHeadOnlyReplayKeepsDBBackedCompletion(t *testing.T) {
+	root := automaticProgressRoot(t)
+	automaticProgressFixture(t, root)
+	snapshot := clockolitime.TransportSnapshot{Repository: clockolitime.RepositoryScope{ID: 42, Branch: "clockoli/users/7", StorageLogin: "tester", HeadSHA: strings.Repeat("a", 40)}}
+	entry := attributionsource.Entry{Agent: "claude", SourcePath: "/synthetic", NativeSessionID: "synthetic"}
+	open := func() *automaticProgress {
+		t.Helper()
+		p, err := newAutomaticProgress(context.Background(), root, automaticMatchingProgressScope(snapshot, attributionRunFlags{}, "codex", "model"), nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.fingerprints["claude\x00/synthetic"] = "synthetic-source-fingerprint"
+		t.Cleanup(p.close)
+		return p
+	}
+	if err := open().commit(map[string]attributionsource.Entry{"synthetic": entry}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Repository.HeadSHA = strings.Repeat("b", 40)
+	if done, err := open().done(entry); err != nil || !done {
+		t.Fatalf("head-only transport replay discarded DB-backed completion: done=%t err=%v", done, err)
+	}
+}
 
 func automaticProgressRoot(t *testing.T) string {
 	t.Helper()

@@ -147,7 +147,26 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 }
 
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
-	records, e := readActivities(db, false)
+	// Retrieval is cohort-bounded, but predecessor lookup must use the same
+	// bounds even when a reused activity index contains older session rows.
+	bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string)
+	_, start, e := cohortBound(bounds[0], frozenCohortStart)
+	if e != nil {
+		return nil, nil, e
+	}
+	_, cutoff, e := cohortBound(bounds[1], frozenCutoff)
+	if e != nil {
+		return nil, nil, e
+	}
+	queryStart, queryCutoff := start.UTC().Format("2006-01-02T15:04:05.000Z"), cutoff.UTC().Format("2006-01-02T15:04:05.000Z")
+	// Retrieval keeps the frozen defaults literal for parity.
+	if bounds[0] == frozenCohortStart {
+		queryStart = frozenCohortStart
+	}
+	if bounds[1] == frozenCutoff {
+		queryCutoff = frozenCutoff
+	}
+	records, e := readActivities(db, true, queryStart, queryCutoff)
 	if e != nil {
 		return nil, nil, e
 	}

@@ -47,6 +47,21 @@ func TestAutomaticMatchingProgressScopeDoesNotChurnOnDayBoundary(t *testing.T) {
 	}
 }
 
+func TestAutomaticMatchingProgressScopeIgnoresHeadOnlyTransportReplay(t *testing.T) {
+	snapshot := clockolitime.TransportSnapshot{
+		Repository: clockolitime.RepositoryScope{ID: 42, Branch: "clockoli/users/7", StorageLogin: "tester", HeadSHA: strings.Repeat("a", 40)},
+	}
+	before := automaticMatchingProgressScope(snapshot, attributionRunFlags{}, "codex", "model")
+	snapshot.Repository.HeadSHA = strings.Repeat("b", 40)
+	if !reflect.DeepEqual(before, automaticMatchingProgressScope(snapshot, attributionRunFlags{}, "codex", "model")) {
+		t.Fatal("repository commit alone invalidated matching completion")
+	}
+	snapshot.Repository.StorageLogin = "other"
+	if reflect.DeepEqual(before, automaticMatchingProgressScope(snapshot, attributionRunFlags{}, "codex", "model")) {
+		t.Fatal("storage identity change retained old completion")
+	}
+}
+
 func TestAutomaticSyncSelectsIndependentCompleteHarnesses(t *testing.T) {
 	report := collectionReport{State: "partial", Harnesses: []collectionHarness{
 		{Harness: "codex", State: "complete", Sources: 2},

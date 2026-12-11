@@ -288,14 +288,16 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	if err != nil {
 		return result, err
 	}
-	if c.HermesLive {
-		if c.CohortStartUTC == "" {
-			return result, errors.New("live Hermes cohort start required")
-		}
+	if c.HermesLive && c.CohortStartUTC == "" {
+		return result, errors.New("live Hermes cohort start required")
+	}
+	cohortStart := ""
+	if c.CohortStartUTC != "" {
 		start, e := effectiveCutoff(c.CohortStartUTC)
 		if e != nil || !start.Before(cutoff) {
-			return result, errors.New("invalid live Hermes cohort start")
+			return result, errors.New("invalid cohort start")
 		}
+		cohortStart = start.Format("2006-01-02T15:04:05.000Z")
 	}
 	idKey, err := os.ReadFile(c.IdentityKey)
 	if err != nil {
@@ -357,7 +359,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				return result, fmt.Errorf("OpenCode native source changed")
 			}
 			for _, user := range snapshot.Users {
-				if user.SessionID != entry.NativeSessionID || user.Timestamp >= cutoff.Format("2006-01-02T15:04:05.000Z") {
+				if user.SessionID != entry.NativeSessionID || user.Timestamp >= cutoff.Format("2006-01-02T15:04:05.000Z") || cohortStart != "" && user.Timestamp < cohortStart {
 					continue
 				}
 				eid := "O" + keyed(idKey, "event", "opencode", sid, fmt.Sprintf("message:%s:%d", user.MessageID, user.Ordinal))
@@ -519,7 +521,14 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		return result, err
 	}
 	defer tx.Rollback()
-	segments, err := corpus.QueryContext(ctx, "select event_alias,source_id,logical_alias,utc,agent,repository,branch,chunks_json,typed_refs_json,partial from segments where utc<? order by utc,event_alias", cutoff.UTC().Format("2006-01-02T15:04:05.000Z"))
+	query := "select event_alias,source_id,logical_alias,utc,agent,repository,branch,chunks_json,typed_refs_json,partial from segments where utc<?"
+	args := []any{cutoff.UTC().Format("2006-01-02T15:04:05.000Z")}
+	if cohortStart != "" {
+		query += " and utc>=?"
+		args = append(args, cohortStart)
+	}
+	query += " order by utc,event_alias"
+	segments, err := corpus.QueryContext(ctx, query, args...)
 	if err != nil {
 		return result, err
 	}

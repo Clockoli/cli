@@ -256,10 +256,11 @@ func null(s string) any {
 }
 
 type builder struct {
-	tx     *sql.Tx
-	key    []byte
-	result Result
-	cutoff time.Time
+	tx          *sql.Tx
+	key         []byte
+	result      Result
+	cutoff      time.Time
+	cohortStart time.Time
 }
 
 func (b *builder) source(sid, agent, started, ended string, title, repository, branch, lineage, parent any, fingerprint string) error {
@@ -288,6 +289,9 @@ func (b *builder) source(sid, agent, started, ended string, title, repository, b
 	return nil
 }
 func (b *builder) request(sid, agent, locator, stamp, origin string, text any, uid string, seen map[string]bool) error {
+	if !b.cohortStart.IsZero() && stamp != "" && stamp < b.cohortStart.Format("2006-01-02T15:04:05.000Z") {
+		return nil
+	}
 	raw, ok := text.(string)
 	if !ok {
 		return nil
@@ -447,6 +451,19 @@ func readOnly(path string, immutable bool) (*sql.DB, error) {
 	}
 	return db, nil
 }
+// A session title has no independent timestamp. If its session predates the
+// cohort, it may contain pre-window user text and cannot be sent to inference.
+func (b *builder) hermesTitle(start, title any) any {
+	if b.cohortStart.IsZero() {
+		return title
+	}
+	when := stampBefore(start, b.cutoff)
+	if when == "" || when < b.cohortStart.UTC().Format("2006-01-02T15:04:05.000Z") {
+		return nil
+	}
+	return title
+}
+
 func (b *builder) hermes(ctx context.Context, state *sql.DB, lookup map[string]string) error {
 	parents := map[string]string{}
 	rows, e := state.QueryContext(ctx, `select id,parent_session_id from sessions where started_at<?`, float64(b.cutoff.UnixMilli())/1000)
@@ -516,7 +533,7 @@ func (b *builder) hermes(ctx context.Context, state *sql.DB, lookup map[string]s
 		if end != nil {
 			ended = stampBefore(end, b.cutoff)
 		}
-		e = b.source(sid, "hermes", stampBefore(start, b.cutoff), ended, title, repositoryValue, gitbranch, rid, pid, fingerprint)
+		e = b.source(sid, "hermes", stampBefore(start, b.cutoff), ended, b.hermesTitle(start, title), repositoryValue, gitbranch, rid, pid, fingerprint)
 		if e != nil {
 			break
 		}
@@ -592,7 +609,7 @@ func (b *builder) opencode(ctx context.Context, sid string, entry Entry) error {
 		return err
 	}
 	for _, user := range snapshot.Users {
-		if user.SessionID != entry.NativeSessionID || user.Timestamp >= cutoff {
+		if user.SessionID != entry.NativeSessionID || user.Timestamp >= cutoff || !b.cohortStart.IsZero() && user.Timestamp < b.cohortStart.Format("2006-01-02T15:04:05.000Z") {
 			continue
 		}
 		locator := fmt.Sprintf("message:%s:%d", user.MessageID, user.Ordinal)
@@ -625,13 +642,13 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		return result, err
 	}
 	var cohortStart time.Time
-	if c.HermesLive {
-		if c.CohortStartUTC == "" {
-			return result, errors.New("HermesLive requires CohortStartUTC")
-		}
+	if c.HermesLive && c.CohortStartUTC == "" {
+		return result, errors.New("HermesLive requires CohortStartUTC")
+	}
+	if c.CohortStartUTC != "" {
 		cohortStart, err = effectiveCutoff(c.CohortStartUTC)
 		if err != nil || !cohortStart.Before(cutoff) {
-			return result, errors.New("invalid HermesLive CohortStartUTC window")
+			return result, errors.New("invalid CohortStartUTC window")
 		}
 	}
 	if c.SourceMap == "" || c.IdentityKey == "" || c.Output == "" || c.TitlesOutput == "" || c.Output == c.TitlesOutput {
@@ -700,7 +717,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		return result, e
 	}
 	defer tx.Rollback()
-	b := builder{tx: tx, key: key, result: result, cutoff: cutoff}
+	b := builder{tx: tx, key: key, result: result, cutoff: cutoff, cohortStart: cohortStart}
 	ids := make([]string, 0, len(inventory))
 	lookup := map[string]string{}
 	for sid, entry := range inventory {

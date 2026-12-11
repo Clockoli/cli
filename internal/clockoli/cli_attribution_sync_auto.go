@@ -252,7 +252,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	progressScope := append(automaticMatchingProgressScope(t, c, executable, model), hex.EncodeToString(graphDigest[:]))
 	var progress *automaticProgress
 	if allowed != nil {
-		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
 		if err != nil {
 			return partial("source_selection_changed")
 		}
@@ -297,7 +297,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
@@ -382,7 +382,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		// OpenCode's SQLite main/WAL may change without moving its collector
 		// cursor. Recheck every selected source's physical and keyed inputs
 		// before starting a provider run, not only after it returns.
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
@@ -413,7 +413,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		if !automaticFrozenSourceMap(context.Background(), progress, inventory) {
 			return partial("source_map_changed")
 		}
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
@@ -447,7 +447,12 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attributionRunFlags, executable, model string) []any {
 	// A new calendar day alone is not new activity. Source cursor, keyed index
 	// and context revisions are checked separately before reusing completion.
-	return []any{automaticMatchingProgressVersion, t.Snapshot, t.Repository, t.Actors, c.prepare.CohortStartUTC, executable, model, portAlgorithmVersion, portPromptVersion}
+	// The transport head authenticates a particular sealed generation, but
+	// is not matching context. Keep repository identity and branch bound;
+	// LoadTransport still verifies the exact head before reporting complete.
+	repository := t.Repository
+	repository.HeadSHA = ""
+	return []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, portAlgorithmVersion, portPromptVersion}
 }
 
 func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string) int {
