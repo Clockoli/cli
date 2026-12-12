@@ -432,3 +432,18 @@ func TestOpenCodeWindowPagesAndIgnoresToolBodies(t *testing.T) {
 		t.Fatalf("next snapshot: %+v %v", out, e)
 	}
 }
+
+func TestOpenCodeParentAcrossSQLiteWindow(t *testing.T) {
+	s, db, src := openCodeFixture(t)
+	if _, e := db.Exec(`INSERT INTO session_message VALUES('request','private-session','user',0,1795600000000,'{"role":"user"}')`); e != nil {
+		t.Fatal(e)
+	}
+	openCodeInsert(t, db, "direct", 1, `{"parentID":"request","tokens":{"input":7}}`)
+	openCodeInsert(t, db, "other", 2, `{"parentID":"another","tokens":{"input":11}}`)
+	for i := 0; i < 2; i++ {
+		if _, e := CollectOpenCodeDateRange(context.Background(), s, src, time.UnixMilli(1795500000000).UTC(), time.UnixMilli(1795700000000).UTC()); e != nil {
+			t.Fatal(e)
+		}
+		assertMessageOwner(t, filepath.Join(filepath.Dir(src.Path), "activity.db"))
+	}
+}

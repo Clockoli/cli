@@ -410,7 +410,7 @@ func (s *Store) TimeReport(ctx context.Context, lowerMS, upperMS int64) (TimeRep
 	if e != nil {
 		return TimeReport{}, timeFailure()
 	}
-	out.AIWork, e = s.taskWork(ctx, tx, lowerMS, upperMS)
+	out.AIWork, e = s.taskWork(ctx, tx, lowerMS, upperMS, "")
 	if e != nil {
 		return TimeReport{}, e
 	}

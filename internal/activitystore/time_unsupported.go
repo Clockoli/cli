@@ -93,3 +93,16 @@ func (*Store) TimeSourceEvidenceNeeded(context.Context, string, int64, int64) (b
 func (*Store) UpsertTimeSourceEvidence(context.Context, string, string, *CursorState, int64, string, string) error {
 	return errUnsupported
 }
+
+type WorkSample struct {
+	Scope, Agent                                                   string
+	Request, TokenEvents, TokenTotals                              int
+	Tasks                                                          []string
+	At, End                                                        int64
+	Duration, Input, Cached, CacheWrite, Output, Reasoning, Tokens *int64
+	Operation                                                      bool
+}
+
+func (*Store) WorkSamples(context.Context, string, int64, int64) ([]*WorkSample, error) {
+	return nil, errUnsupported
+}

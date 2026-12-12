@@ -332,11 +332,13 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 			}
 			query += `CASE WHEN ` + guard + ` THEN CASE WHEN json_type(data,'` + p + `')='integer' THEN json_extract(data,'` + p + `') WHEN json_type(data,'` + p + `') IS NULL OR json_type(data,'` + p + `')='null' THEN NULL ELSE -1 END END`
 		}
-		query += `, CASE WHEN ` + guard + ` THEN 1 ELSE 0 END FROM "` + table + `"`
+		query += `, CASE WHEN ` + guard + ` THEN 1 ELSE 0 END,
+   CASE WHEN ` + guard + ` THEN CASE WHEN json_type(data,'$.parentID')='text' AND octet_length(json_extract(data,'$.parentID')) BETWEEN 1 AND 256
+   THEN json_extract(data,'$.parentID') END END FROM "` + table + `"`
 		args := make([]any, 0, 8)
-		n := 6
+		n := 7
 		if table == "message" {
-			n = 7
+			n = 8
 		}
 		for i := 0; i < n; i++ {
 			args = append(args, openCodeMetadataRowBudget)
@@ -364,12 +366,12 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 			return fail()
 		}
 		for rows.Next() {
-			var id, sid, role sql.NullString
+			var id, sid, role, parent sql.NullString
 			var created, seq sql.NullInt64
 			var size sql.NullInt64
 			var valid sql.NullInt64
 			var counters [5]any
-			if rows.Scan(&id, &sid, &created, &size, &role, &seq, &counters[0], &counters[1], &counters[2], &counters[3], &counters[4], &valid) != nil || !id.Valid || !sid.Valid || !openCodeMetadataID(id.String) || !openCodeMetadataID(sid.String) || !created.Valid || created.Int64 <= 0 || time.UnixMilli(created.Int64).Year() > 9999 || !size.Valid || size.Int64 < 0 || size.Int64 > openCodeMetadataRowBudget || !valid.Valid || valid.Int64 != 1 || !role.Valid || !seq.Valid {
+			if rows.Scan(&id, &sid, &created, &size, &role, &seq, &counters[0], &counters[1], &counters[2], &counters[3], &counters[4], &valid, &parent) != nil || !id.Valid || !sid.Valid || !openCodeMetadataID(id.String) || !openCodeMetadataID(sid.String) || !created.Valid || created.Int64 <= 0 || time.UnixMilli(created.Int64).Year() > 9999 || !size.Valid || size.Int64 < 0 || size.Int64 > openCodeMetadataRowBudget || !valid.Valid || valid.Int64 != 1 || !role.Valid || !seq.Valid {
 				_ = rows.Close()
 				return fail()
 			}
@@ -415,6 +417,9 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 				continue
 			}
 			record := LocalActivityRecord{SessionID: sid.String, NativeKey: id.String, Kind: "message", Role: role.String, Timestamp: time.UnixMilli(created.Int64)}
+			if role.String == "assistant" {
+				record.TurnID = parent.String
+			}
 			if role.String == "assistant" && hasUsage {
 				record.Usage = usage
 			}

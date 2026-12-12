@@ -140,11 +140,15 @@ func localClaudeSourcesFromDirs(ctx context.Context, dirs []string, entryInfo fu
 // localClaudeLine deliberately has no content, tool-result, prompt, cwd, or
 // path fields. Only native event metadata enters the returned observations.
 type localClaudeLine struct {
-	Type      string               `json:"type"`
-	Timestamp time.Time            `json:"timestamp"`
-	SessionID *string              `json:"sessionId"`
-	Usage     *localClaudeCounters `json:"usage"`
-	Message   *struct {
+	UUID       string               `json:"uuid"`
+	ParentUUID string               `json:"parentUuid"`
+	IsMeta     bool                 `json:"isMeta"`
+	Sidechain  bool                 `json:"isSidechain"`
+	Type       string               `json:"type"`
+	Timestamp  time.Time            `json:"timestamp"`
+	SessionID  *string              `json:"sessionId"`
+	Usage      *localClaudeCounters `json:"usage"`
+	Message    *struct {
 		ID      string                  `json:"id"`
 		Role    string                  `json:"role"`
 		Content localClaudeContentTypes `json:"content"`
@@ -504,6 +508,16 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 		record := LocalActivityRecord{
 			Offset: start, SessionID: sessionID, Timestamp: event.Timestamp,
 			Kind: "message", Role: role,
+		}
+		// The native parent edge is useful even without a duration. Only
+		// direct replies to the same user UUID can match in the ledger.
+		if !event.IsMeta && !event.Sidechain && !mixedUserTool {
+			if role == "user" && len(event.UUID) <= 256 {
+				record.TurnID = event.UUID
+			}
+			if role == "assistant" && len(event.ParentUUID) <= 256 {
+				record.TurnID = event.ParentUUID
+			}
 		}
 		if role == "assistant" && event.Message != nil {
 			if event.Message.ID != "" {

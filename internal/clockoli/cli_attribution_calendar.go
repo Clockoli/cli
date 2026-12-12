@@ -1,0 +1,161 @@
+package clockoli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/clockolitime"
+)
+
+type calendarTask struct {
+	URL   string     `json:"url"`
+	Title string     `json:"title"`
+	Human [][2]int64 `json:"human"`
+}
+type calendarWork struct {
+	Request   int    `json:"request"`
+	Agent     string `json:"agent"`
+	Tasks     []int  `json:"tasks"`
+	At        int64  `json:"at"`
+	End       int64  `json:"end"`
+	Duration  *int64 `json:"duration"`
+	Input     *int64 `json:"input"`
+	Cached    *int64 `json:"cached"`
+	Write     *int64 `json:"write"`
+	Output    *int64 `json:"output"`
+	Reasoning *int64 `json:"reasoning"`
+	Tokens    *int64 `json:"tokens"`
+}
+type taskCalendar struct {
+	Version   int            `json:"version"`
+	Repo      int64          `json:"repo"`
+	Branch    string         `json:"branch"`
+	Login     string         `json:"login"`
+	Generated int64          `json:"generated"`
+	From      int64          `json:"from"`
+	Tasks     []calendarTask `json:"tasks"`
+	Work      []calendarWork `json:"work"`
+}
+
+// Project only live links in the authenticated bridge scope. Local ordinals
+// group parent/worker measurements without exporting native identifiers.
+func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot, now time.Time) (taskCalendar, error) {
+	var out taskCalendar
+	from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, -6)
+	flags, e := automaticSyncScopeForWindow(t, activityWindow{from.UTC(), now.UTC()})
+	if e != nil {
+		return out, e
+	}
+	p := flags.prepare
+	scope := s.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
+	samples, e := s.WorkSamples(context.Background(), scope, from.UnixMilli(), now.UnixMilli())
+	if e != nil {
+		return out, e
+	}
+	out = taskCalendar{1, t.Repository.ID, t.Repository.Branch, p.StorageLogin, now.UnixMilli(), from.UnixMilli(), []calendarTask{}, []calendarWork{}}
+	ids := map[string]int{}
+	measured := map[int]bool{}
+	for _, sample := range samples {
+		if sample.Operation {
+			measured[sample.Request] = true
+		}
+		for _, task := range sample.Tasks {
+			ids[task] = -1
+		}
+	}
+	latest := map[string]int64{}
+	for _, record := range t.Snapshot.Records {
+		key := s.ScopedID("clockoli-time-task", scope, record.TaskKind, record.TaskID)
+		i, ok := ids[key]
+		if !ok {
+			continue
+		}
+		if i < 0 {
+			i = len(out.Tasks)
+			ids[key] = i
+			out.Tasks = append(out.Tasks, calendarTask{URL: record.URL, Human: [][2]int64{}})
+		}
+		task := &out.Tasks[i]
+		if task.URL != record.URL {
+			return taskCalendar{}, errors.New("ambiguous task URL")
+		}
+		lo, hi := record.StartUTC.UnixMilli(), record.EndUTC.UnixMilli()
+		if hi > latest[key] {
+			task.Title = record.Title
+			latest[key] = hi
+		}
+		if hi > out.From && lo < out.Generated {
+			task.Human = append(task.Human, [2]int64{max(lo, out.From), min(hi, out.Generated)})
+		}
+	}
+	for _, m := range samples {
+		if !m.Operation && measured[m.Request] {
+			continue
+		}
+		w := calendarWork{m.Request, m.Agent, nil, m.At, m.End, m.Duration, m.Input, m.Cached, m.CacheWrite, m.Output, m.Reasoning, m.Tokens}
+		if m.TokenTotals != m.TokenEvents {
+			w.Tokens = nil
+		}
+		for _, id := range m.Tasks {
+			i := ids[id]
+			if i < 0 {
+				return taskCalendar{}, errors.New("task missing in bridge")
+			}
+			w.Tasks = append(w.Tasks, i)
+		}
+		out.Work = append(out.Work, w)
+	}
+	return out, nil
+}
+
+func publishTaskCalendar(t clockolitime.TransportSnapshot) (int, error) {
+	path, e := attributionConsentPath()
+	if e != nil || !attributionRunHasConsent() {
+		return 0, errors.New("history consent unavailable")
+	}
+	root := filepath.Dir(path)
+	s, e := activitystore.OpenExisting(context.Background(), activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if e != nil {
+		return 0, e
+	}
+	defer s.Close()
+	calendar, e := calendarProjection(s, t, time.Now())
+	if e != nil {
+		return 0, e
+	}
+	b, e := json.Marshal(calendar)
+	if e != nil {
+		return 0, e
+	}
+	return len(calendar.Tasks), clockolitime.WriteCalendar(t, b)
+}
+
+func runAttributionCalendar(args []string, out, diag io.Writer) int {
+	if len(args) != 0 {
+		fmt.Fprintln(diag, "Usage: clockoli attribution calendar")
+		return 2
+	}
+	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
+	if path == "" {
+		base, e := os.UserConfigDir()
+		if e == nil {
+			path = filepath.Join(base, "clockoli", "bridge")
+		}
+	}
+	t, e := clockolitime.LatestLocalTransport(path)
+	if e == nil {
+		if n, e := publishTaskCalendar(t); e == nil {
+			fmt.Fprintf(out, "{\"state\":\"published\",\"tasks\":%d,\"coverage\":\"partial\"}\n", n)
+			return 0
+		}
+	}
+	fmt.Fprintln(diag, "Local calendar unavailable. Check the private bridge snapshot and saved consent.")
+	return 1
+}

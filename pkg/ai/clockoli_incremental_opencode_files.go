@@ -295,6 +295,7 @@ func localOpenCodeID(id, prefix string) bool {
 }
 
 type localOpenCodeMessage struct {
+	Parent    string `json:"parentID"`
 	ID        string `json:"id"`
 	SessionID string `json:"sessionID"`
 	Role      string `json:"role"`
@@ -376,6 +377,9 @@ func readLocalOpenCodeFile(ctx context.Context, source LocalActivitySource, prev
 			return fail(errors.New("invalid OpenCode message metadata"))
 		}
 		record = LocalActivityRecord{Offset: 0, SessionID: msg.SessionID, NativeKey: msg.ID, Kind: "message", Role: msg.Role, Timestamp: time.UnixMilli(msg.Time.Created)}
+		if msg.Role == "assistant" && len(msg.Parent) <= 256 {
+			record.TurnID = msg.Parent
+		}
 		if msg.Tokens != nil {
 			c := msg.Tokens
 			for _, n := range []*int64{c.Input, c.Output, c.Reasoning, c.Cache.Read, c.Cache.Write} {

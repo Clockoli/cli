@@ -257,7 +257,13 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	if _, err := automaticSyncScope(transport); err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_scope_ambiguous"), 1)
 	}
-	return runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag)
+	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag)
+	// A partial pass can still contain verified tasks. Export only the current
+	// publications, independently of discovery coverage and inference success.
+	if _, err := publishTaskCalendar(transport); err != nil {
+		fmt.Fprintln(diag, "Local task calendar unavailable")
+	}
+	return code
 }
 
 func automaticPersistentMissingSources(ctx context.Context, root string) (int, error) {

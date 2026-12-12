@@ -150,6 +150,7 @@ func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, s
 		if unchanged {
 			b.Sessions = nil
 			b.Observations = nil
+			b.Turns = nil
 			b.Usage = nil
 		}
 		if beforeApply != nil {
@@ -217,6 +218,7 @@ func sqliteIdentity(s string) bool {
 func projectOpenCode(store *activitystore.Store, sourceID string, records []ai.LocalActivityRecord, b *activitystore.Batch) error {
 	sessions := map[string]bool{}
 	messages := map[string]bool{}
+	turns := map[string]bool{}
 	for _, r := range records {
 		if r.Kind != "message" || (r.Role != "user" && r.Role != "assistant") || r.SessionID == "" || r.NativeKey == "" || r.Timestamp.IsZero() || r.Offset < 0 || r.Usage != nil && (r.Role != "assistant" || r.Usage.Semantics != "delta") {
 			return errors.New("invalid OpenCode metadata")
@@ -227,15 +229,29 @@ func projectOpenCode(store *activitystore.Store, sourceID string, records []ai.L
 			return errors.New("duplicate OpenCode message")
 		}
 		messages[key] = true
+		// The assistant parentID references the user message, not the preceding
+		// wall-clock interval. The source/session join rejects missing parents.
+		parent := r.TurnID
+		if r.Role == "user" {
+			parent = r.NativeKey
+		}
+		tid := ""
+		if parent != "" {
+			tid = store.ScopedID("turn", "opencode", r.SessionID, parent)
+			if !turns[tid] {
+				turns[tid] = true
+				b.Turns = append(b.Turns, activitystore.Turn{ID: tid, SessionID: sid, Status: "unknown"})
+			}
+		}
 		sessions[sid] = true
-		b.Observations = append(b.Observations, activitystore.Observation{ID: store.ScopedID("observation", sourceID, key), SessionID: sid, Kind: "message", Role: r.Role, TimestampMS: r.Timestamp.UnixMilli()})
+		b.Observations = append(b.Observations, activitystore.Observation{ID: store.ScopedID("observation", sourceID, key), SessionID: sid, TurnID: tid, Kind: "message", Role: r.Role, TimestampMS: r.Timestamp.UnixMilli()})
 		if u := r.Usage; u != nil {
 			for _, counter := range []*int64{u.Input, u.CachedInput, u.CacheWrite, u.Output, u.Reasoning} {
 				if counter != nil && *counter < 0 {
 					return errors.New("invalid OpenCode counter")
 				}
 			}
-			b.Usage = append(b.Usage, activitystore.UsageEvent{ID: store.ScopedID("usage-message", sourceID, key), SessionID: sid, TimestampMS: r.Timestamp.UnixMilli(), Semantics: u.Semantics, ScopeID: store.ScopedID("usage-scope", "opencode", "message", r.SessionID, r.NativeKey), ScopeKind: "message", Ordinal: r.Offset, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning})
+			b.Usage = append(b.Usage, activitystore.UsageEvent{ID: store.ScopedID("usage-message", sourceID, key), SessionID: sid, TurnID: tid, TimestampMS: r.Timestamp.UnixMilli(), Semantics: u.Semantics, ScopeID: store.ScopedID("usage-scope", "opencode", "message", r.SessionID, r.NativeKey), ScopeKind: "message", Ordinal: r.Offset, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning})
 		}
 	}
 	for sid := range sessions {

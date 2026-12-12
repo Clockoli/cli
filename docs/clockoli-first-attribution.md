@@ -302,11 +302,43 @@ are separate and may overlap. Matching invocation costs and counters remain
 in their own ledger.
 
 Codex requires a completed native turn with one owning user observation.
-Only turn-bound delta counters are summed. For Hermes, the first supported
-operation is a completed background delegation. The dispatch must follow
-a linked request in the same parent before the next direct request. An
-exact goal in a unique one-request native child identifies the counter
-owner. A verified local completion marker supplies worker duration. Missing
-markers leave duration unknown. Parent totals, mixed requests, and wall
-clock session spans have no allocation. Claude Code and OpenCode native
-resource assignments remain unsupported. No cost is estimated.
+The collector attaches enclosed events only within an unambiguous completed
+native segment. Deltas and differences between consecutive cumulative
+snapshots are eligible. Missing baselines, resets, mixed semantics and
+shared cumulative owners are excluded. Unchanged old JSONL prefixes do
+not acquire new ownership metadata until reprocessed. A cut across pages,
+duplicate user rows or ambiguous turn can leave work unmeasured.
+
+For Hermes a background dispatch must follow a linked request in the same
+parent before the next direct request. A unique one-request child with the
+exact goal owns its cumulative counters. The calendar anchors the measured
+duration from the final runner marker at the native child close timestamp.
+Placement is approximate to seconds. A missing marker leaves duration
+unknown. No session lifespan or parent total is allocated.
+
+Claude Code and OpenCode SQLite message usage requires a direct native
+parent identifier for the unique user message in the same source and session.
+This does not establish a duration. The OpenCode total stays unknown while
+input, cache and output category semantics are unverified. No cost is estimated.
+Codex input excludes cached reads after parsing. Claude input includes cache
+creation. Hermes input excludes both reads and writes. Add read counts once
+and include separate writes only for Hermes. Reasoning is a subset of output
+for these verified counters. Check totalled_events against usage_events.
+Per-task human_ms covers completed records clipped to the report window.
+execution_ms sums measured operations and elapsed_ms merges their intervals.
+Shared operations appear in each linked task but count once in unique.
+
+### Local calendar
+
+An authorized sync refreshes a private task-work.v1.json in the configured
+bridge after the matching pass. Run `clockoli attribution calendar` to
+refresh only that file from the latest complete local generation (at most
+24 hours old) and the saved ledger. It does not request new history,
+inference or remote access. The JSON contains the destination, login,
+generation time, seven local calendar dates through now, linked task URLs,
+titles, completed human intervals and measured work. Request numbers and
+task indexes are local to the file. There are no raw identifiers, prompts,
+diagnostic payloads, unrelated activities or matching usage in the work rows.
+The UI clips time per local day and counts tokens on completion. Only the
+owner-readable local projection is replaced. Files with no current links
+contain no work. The extension requires the same destination and actor.

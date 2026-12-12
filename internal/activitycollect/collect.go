@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Clockoli/cli/internal/activitysegment"
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/pkg/ai"
 )
@@ -461,7 +462,22 @@ func project(store *activitystore.Store, sourceID, harness string, records []ai.
 	turns := map[string]*activitystore.Turn{}
 	obs := map[string]bool{}
 	usage := map[string]int{}
-	for _, r := range records {
+	// Codex user messages and counters normally omit turn_id. Use the same
+	// source-order lifecycle reducer as direct-user matching. Never guess a
+	// boundary from a timestamp, continuation suffix or aborted segment.
+	var segments []activitysegment.Event
+	if harness == "codex" {
+		for _, r := range records {
+			segments = append(segments, activitysegment.Event{SourceID: sourceID, SessionID: r.SessionID, Kind: r.Kind, Role: r.Role, TurnID: r.TurnID})
+		}
+		segments = activitysegment.Codex(segments)
+	}
+	for i, r := range records {
+		if harness == "codex" && r.TurnID == "" && segments[i].Status == "complete" && (r.Role == "user" || r.Kind == "token_count") {
+			if r.Usage == nil || r.OwnerID == "" || r.OwnerID == r.SessionID {
+				r.TurnID = segments[i].TurnID
+			}
+		}
 		if r.Offset < 0 || r.Timestamp.IsZero() {
 			continue
 		}

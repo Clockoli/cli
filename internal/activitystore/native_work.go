@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"sort"
 )
 
 // A link must still belong to the active publication, source revision and
@@ -124,6 +125,12 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 }
 
 type NativeWork struct {
+	Human       *int64 `json:"human_ms,omitempty"`
+	Elapsed     *int64 `json:"elapsed_ms"`
+	Tokens      *int64 `json:"total_tokens"`
+	TokenTotals int    `json:"totalled_events"`
+	Unknown     int    `json:"requests_without_time"`
+	Shared      int    `json:"shared_operations"`
 	Requests    int    `json:"matched_requests"`
 	Operations  int    `json:"completed_operations"`
 	Timed       int    `json:"timed_operations"`
@@ -136,6 +143,8 @@ type NativeWork struct {
 	Reasoning   *int64 `json:"reasoning_tokens"`
 }
 type TaskWorkReport struct {
+	Samples      []*WorkSample          `json:"-"`
+	Agents       map[string]*NativeWork `json:"by_agent"`
 	Total        NativeWork             `json:"unique"`
 	Tasks        map[string]*NativeWork `json:"by_task"`
 	MeasuredOnly bool                   `json:"measured_only"`
@@ -143,11 +152,13 @@ type TaskWorkReport struct {
 
 type workAccumulator struct {
 	metrics                     *NativeWork
+	intervals                   [][2]int64
+	timed                       map[string]bool
 	requests, operations, usage map[string]bool
 }
 
 func accumulator(n *NativeWork) *workAccumulator {
-	return &workAccumulator{n, map[string]bool{}, map[string]bool{}, map[string]bool{}}
+	return &workAccumulator{metrics: n, requests: map[string]bool{}, operations: map[string]bool{}, usage: map[string]bool{}, timed: map[string]bool{}}
 }
 func addMeasured(dest **int64, n sql.NullInt64) error {
 	if !n.Valid {
@@ -166,36 +177,59 @@ func addMeasured(dest **int64, n sql.NullInt64) error {
 // Account whole completed operations in the UTC window of their native
 // completion. Sum parallel worker effort, never parent wall time. Delta
 // events and single-child cumulative counters are intentionally disjoint.
-const taskWorkQuery = `WITH linked AS (` + currentWorkLinks + `),
+const taskWorkQuery = `WITH linked AS (` + currentWorkLinks + ` AND (?3='' OR d.scope_id=?3)),
  work AS (
- SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id
+ SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished
  FROM linked a JOIN native_executions x ON x.evidence_id=a.evidence_id AND x.source_id=a.source_id AND x.source_generation=a.source_generation
- WHERE a.harness='hermes' AND x.completed_ms>=?1 AND x.completed_ms<?2
+ WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
+ AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
+ SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
  WHERE a.harness='codex' AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
- UNION ALL SELECT a.*,NULL,NULL,NULL,NULL FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
- SELECT w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,u.id,u.input_tokens,u.cached_tokens,u.cache_write_tokens,u.output_tokens,u.reasoning_tokens
+ UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
+ SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,
+ u.id,u.semantics,u.input_tokens,u.cached_tokens,u.cache_write_tokens,u.output_tokens,u.reasoning_tokens
  FROM work w LEFT JOIN usage_events u ON u.source_id=w.source_id AND u.session_id=w.child_session_id
  AND ((w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
- OR (w.harness='codex' AND u.turn_id=w.operation_id AND u.semantics='delta'))`
+ OR (w.harness='codex' AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished
+     AND (u.semantics='delta' OR (u.semantics='cumulative' AND u.scope_kind='owner')))
+ OR (w.harness IN ('claude','opencode') AND u.turn_id=w.turn_id AND u.scope_kind='message'
+     AND u.semantics=CASE w.harness WHEN 'claude' THEN 'cumulative' ELSE 'delta' END
+     AND u.timestamp_ms>=w.timestamp_ms AND u.timestamp_ms<?2
+     AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=w.turn_id AND o.role='user' AND o.id<>w.evidence_id)
+     AND NOT EXISTS (SELECT 1 FROM usage_events other WHERE other.scope_kind='message' AND other.scope_id=u.scope_id AND other.id<>u.id)))
+ ORDER BY w.timestamp_ms,w.evidence_id,w.finished,w.operation_id,w.task_id,u.id`
 
-func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64) (*TaskWorkReport, error) {
-	rows, e := tx.QueryContext(ctx, taskWorkQuery, lo, hi)
+func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string) (*TaskWorkReport, error) {
+	rows, e := tx.QueryContext(ctx, taskWorkQuery, lo, hi, scope)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
-	out := &TaskWorkReport{Tasks: map[string]*NativeWork{}, MeasuredOnly: true}
+	out := &TaskWorkReport{Tasks: map[string]*NativeWork{}, MeasuredOnly: true, Agents: map[string]*NativeWork{}}
 	total := accumulator(&out.Total)
 	byTask := map[string]*workAccumulator{}
+	byAgent := map[string]*workAccumulator{}
+	samples := map[string]*WorkSample{}
+	owners := map[string]*workAccumulator{}
+	requests := map[string]int{}
 	for rows.Next() {
-		var scope, ev, task string
-		var op, usage sql.NullString
+		var scope, ev, task, agent string
+		var finished, at int64
+		var op, usage, semantics sql.NullString
 		var dur, in, cached, write, output, reason sql.NullInt64
-		if e = rows.Scan(&scope, &ev, &task, &op, &dur, &usage, &in, &cached, &write, &output, &reason); e != nil {
+		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &usage, &semantics, &in, &cached, &write, &output, &reason); e != nil {
 			return nil, e
+		}
+		if agent == "codex" && semantics.String == "cumulative" {
+			ok, err := codexIncrement(ctx, tx, usage.String, &in, &cached, &write, &output, &reason)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				usage.Valid = false
+			}
 		}
 		override := s.ScopedID("port-override-v4", scope, ev)
 		var choice string
@@ -210,7 +244,30 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64) (*TaskWo
 			out.Tasks[task] = &NativeWork{}
 			byTask[task] = accumulator(out.Tasks[task])
 		}
-		for _, a := range []*workAccumulator{total, byTask[task]} {
+		if byAgent[agent] == nil {
+			out.Agents[agent] = &NativeWork{}
+			byAgent[agent] = accumulator(out.Agents[agent])
+		}
+		if requests[ev] == 0 {
+			requests[ev] = len(requests) + 1
+		}
+		// Keep a request with no operation as an explicit unknown. Every operation
+		// has one local identity, even if the user requested several tasks.
+		key := op.String
+		if !op.Valid {
+			key = "request:" + ev
+		}
+		sample := samples[key]
+		if sample == nil {
+			sample = &WorkSample{Request: requests[ev], Agent: agent, At: at, End: finished, Scope: scope, Operation: op.Valid}
+			samples[key] = sample
+			owners[key] = accumulator(&sample.NativeWork)
+			out.Samples = append(out.Samples, sample)
+		}
+		if len(sample.Tasks) == 0 || sample.Tasks[len(sample.Tasks)-1] != task {
+			sample.Tasks = append(sample.Tasks, task)
+		}
+		for _, a := range []*workAccumulator{total, byTask[task], byAgent[agent], owners[key]} {
 			m := a.metrics
 			if !a.requests[ev] {
 				a.requests[ev] = true
@@ -220,7 +277,12 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64) (*TaskWo
 				a.operations[op.String] = true
 				m.Operations++
 				if dur.Valid {
+					if dur.Int64 > finished {
+						return nil, errors.New("invalid native interval")
+					}
 					m.Timed++
+					a.timed[ev] = true
+					a.intervals = append(a.intervals, [2]int64{finished - dur.Int64, finished})
 					if e = addMeasured(&m.Duration, dur); e != nil {
 						return nil, e
 					}
@@ -229,6 +291,16 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64) (*TaskWo
 			if usage.Valid && !a.usage[usage.String] {
 				a.usage[usage.String] = true
 				m.TokenEvents++
+				n, err := tokenTotal(agent, in, cached, write, output)
+				if err != nil {
+					return nil, err
+				}
+				if n.Valid {
+					m.TokenTotals++
+					if err = addMeasured(&m.Tokens, n); err != nil {
+						return nil, err
+					}
+				}
 				for dest, v := range map[**int64]sql.NullInt64{&m.Input: in, &m.Cached: cached, &m.CacheWrite: write, &m.Output: output, &m.Reasoning: reason} {
 					if e = addMeasured(dest, v); e != nil {
 						return nil, e
@@ -243,5 +315,123 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64) (*TaskWo
 	if len(out.Tasks) == 0 {
 		return nil, nil
 	}
+	total.finish()
+	for _, a := range byAgent {
+		a.finish()
+	}
+	for id, a := range byTask {
+		a.finish()
+		var sum int64
+		if e = tx.QueryRowContext(ctx, `SELECT coalesce(sum(min(end_ms,?2)-max(start_ms,?1)),0) FROM time_entries WHERE task_id=?3 AND start_ms<?2 AND end_ms>?1`, lo, hi, id).Scan(&sum); e != nil {
+			return nil, e
+		}
+		a.metrics.Human = &sum
+	}
+	for _, s := range out.Samples {
+		if s.Operation && len(s.Tasks) > 1 {
+			out.Total.Shared++
+			out.Agents[s.Agent].Shared++
+			for _, task := range s.Tasks {
+				out.Tasks[task].Shared++
+			}
+		}
+	}
 	return out, nil
+}
+
+// Codex input has already had cached reads removed in localCodexUsage.
+// Claude input includes cache creation. Hermes records reads and writes
+// separately. Reasoning is contained in output. Never add it a second time.
+func tokenTotal(agent string, in, cached, write, output sql.NullInt64) (sql.NullInt64, error) {
+	var empty sql.NullInt64
+	if agent != "hermes" && agent != "codex" && agent != "claude" {
+		return empty, nil
+	}
+	fields := []sql.NullInt64{in, cached, output}
+	if agent == "hermes" {
+		fields = append(fields, write)
+	}
+	var total *int64
+	for _, n := range fields {
+		if !n.Valid {
+			return empty, nil
+		}
+		if err := addMeasured(&total, n); err != nil {
+			return empty, err
+		}
+	}
+	return sql.NullInt64{Valid: true, Int64: *total}, nil
+}
+
+func (a *workAccumulator) finish() {
+	a.metrics.Unknown = len(a.requests) - len(a.timed)
+	spans := a.intervals
+	if len(spans) == 0 {
+		return
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	var end, elapsed int64
+	for _, s := range spans {
+		elapsed += max(int64(0), s[1]-max(end, s[0]))
+		end = max(end, s[1])
+	}
+	a.metrics.Elapsed = &elapsed
+}
+
+// Internal projection only. No persistent evidence, session or worker IDs
+// cross the extension boundary.
+type WorkSample struct {
+	NativeWork
+	Scope, Agent string
+	Request      int
+	Tasks        []string
+	At, End      int64
+	Operation    bool
+}
+
+func (s *Store) WorkSamples(ctx context.Context, scope string, lo, hi int64) ([]*WorkSample, error) {
+	tx, e := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if e != nil {
+		return nil, e
+	}
+	defer tx.Rollback()
+	if !digest(scope) || !validTimeWindow(lo, hi) {
+		return nil, ErrConflict
+	}
+	report, e := s.taskWork(ctx, tx, lo, hi, scope)
+	if e != nil || report == nil {
+		return nil, e
+	}
+	return report.Samples, nil
+}
+
+// Never charge an owner's lifetime total to its first observed turn. A
+// missing baseline, owner shared with a fork, mixed counter sequence or
+// reset leaves this measurement unknown.
+func codexIncrement(ctx context.Context, tx *sql.Tx, id string, in, cached, write, output, reason *sql.NullInt64) (bool, error) {
+	var prev [5]sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT p.input_tokens,p.cached_tokens,p.cache_write_tokens,p.output_tokens,p.reasoning_tokens
+ FROM usage_events u JOIN usage_events p ON p.scope_kind='owner' AND p.scope_id=u.scope_id
+ AND p.source_id=u.source_id AND p.session_id=u.session_id AND p.ordinal<u.ordinal AND p.timestamp_ms<=u.timestamp_ms
+ WHERE u.id=? AND NOT EXISTS(SELECT 1 FROM usage_events f WHERE f.scope_kind='owner' AND f.scope_id=u.scope_id
+ AND (f.source_id<>u.source_id OR f.session_id<>u.session_id OR f.semantics<>'cumulative'
+ OR (f.ordinal<u.ordinal AND f.timestamp_ms>u.timestamp_ms)))
+ ORDER BY p.ordinal DESC LIMIT 1`, id).Scan(&prev[0], &prev[1], &prev[2], &prev[3], &prev[4])
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for i, v := range []*sql.NullInt64{in, cached, write, output, reason} {
+		if !v.Valid || !prev[i].Valid {
+			v.Valid = false
+			continue
+		}
+		if v.Int64 < prev[i].Int64 {
+			return false, nil
+		}
+		v.Int64 -= prev[i].Int64
+	}
+	return in.Valid && output.Valid && (!reason.Valid || reason.Int64 <= output.Int64), nil
 }

@@ -113,6 +113,9 @@ func runAttribution(args []string, stdout, stderr io.Writer) int {
 	if args[1] == "run" {
 		return runAttributionRun(args[2:], stdout, stderr)
 	}
+	if args[1] == "calendar" {
+		return runAttributionCalendar(args[2:], stdout, stderr)
+	}
 	if args[1] == "sync" {
 		return runAttributionSync(args[2:], stdout, stderr)
 	}

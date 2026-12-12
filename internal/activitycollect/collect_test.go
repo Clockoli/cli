@@ -904,3 +904,45 @@ func TestMultiFileEndReplacementSurvivesRestart(t *testing.T) {
 	}
 	check("active", false)
 }
+
+func TestCompleteCodexProjectionOwnsOnlyEnclosedEvents(t *testing.T) {
+	s, db, src := fixture(t)
+	const instruction = `{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"test"}}`
+	appendLines(t, src.Path, meta, started, instruction, strings.Replace(usage, "00:00:04", "00:00:02", 1), complete, usage)
+	if _, e := Collect(context.Background(), s, src); e != nil {
+		t.Fatal(e)
+	}
+	d, e := sql.Open("sqlite", db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer d.Close()
+	var users, owned int
+	if e = d.QueryRow("SELECT (SELECT count(*) FROM observations WHERE role='user' AND turn_id IS NOT NULL),count(*) FROM usage_events WHERE turn_id IS NOT NULL").Scan(&users, &owned); e != nil || users != 1 || owned != 1 {
+		t.Fatal("native turn lost or late counter assigned", e, users, owned)
+	}
+}
+
+func TestClaudeMessageUsesExactNativeParent(t *testing.T) {
+	s, path, src := fixture(t)
+	src.Harness = "claude"
+	appendLines(t, src.Path,
+		`{"type":"user","uuid":"user-1","timestamp":"2026-01-01T00:00:01Z","sessionId":"s","message":{"role":"user","content":"test"}}`,
+		`{"type":"assistant","parentUuid":"user-1","timestamp":"2026-01-01T00:00:02Z","sessionId":"s","message":{"id":"reply-1","role":"assistant","usage":{"input_tokens":7}}}`,
+		`{"type":"assistant","parentUuid":"other","timestamp":"2026-01-01T00:00:03Z","sessionId":"s","message":{"id":"reply-2","role":"assistant","usage":{"input_tokens":11}}}`)
+	if _, e := Collect(context.Background(), s, src); e != nil {
+		t.Fatal(e)
+	}
+	assertMessageOwner(t, path)
+}
+func assertMessageOwner(t *testing.T, path string) {
+	d, e := sql.Open("sqlite", path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer d.Close()
+	var n, input int
+	if e = d.QueryRow("SELECT count(*),sum(input_tokens) FROM observations o JOIN usage_events u USING(source_id,session_id,turn_id) WHERE o.role='user'").Scan(&n, &input); e != nil || n != 1 || input != 7 {
+		t.Fatalf("message owner %d %d %v", n, input, e)
+	}
+}

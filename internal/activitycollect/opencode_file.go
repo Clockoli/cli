@@ -141,7 +141,7 @@ func collectOpenCodeFileWithReaderWindow(ctx context.Context, store *activitysto
 		}
 		b.Source.CursorState = next
 		if unchanged {
-			b.Sessions, b.Observations, b.Usage = nil, nil, nil
+			b.Sessions, b.Turns, b.Observations, b.Usage = nil, nil, nil, nil
 		}
 		if err = store.Apply(ctx, b); errors.Is(err, activitystore.ErrConflict) {
 			continue

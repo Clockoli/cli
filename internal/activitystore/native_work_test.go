@@ -12,7 +12,7 @@ func TestNativeWorkRequiresLiveTaskAndIgnoresMatcherUsage(t *testing.T) {
 	s, _, source, p, _ := reviewCandidateSetFixture(t)
 	d := p.Decisions[0]
 	b := batch(source)
-	if _, e := s.db.Exec("UPDATE observations SET role='user'; UPDATE usage_events SET semantics='cumulative',input_tokens=50,cached_tokens=20"); e != nil {
+	if _, e := s.db.Exec("UPDATE observations SET role='user'; UPDATE usage_events SET semantics='cumulative',input_tokens=50,cached_tokens=20,cache_write_tokens=0"); e != nil {
 		t.Fatal(e)
 	}
 	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
@@ -44,6 +44,12 @@ func TestNativeWorkRequiresLiveTaskAndIgnoresMatcherUsage(t *testing.T) {
 	r := report()
 	if r == nil || r.Tasks[d.TaskID] == nil || r.Total.Operations != 1 || r.Total.TokenEvents != 1 || r.Total.Timed != 1 || *r.Total.Duration != 350 || *r.Total.Input != 50 || *r.Total.Cached != 20 || *r.Total.Output != 5 || r.Total.Reasoning != nil {
 		t.Fatalf("incorrect native work: %+v", r)
+	}
+	if r.Total.Elapsed == nil || *r.Total.Elapsed != 350 || *r.Total.Tokens != 75 || len(r.Samples) < 1 || r.Samples[len(r.Samples)-1].End != 1100 || *r.Samples[len(r.Samples)-1].Duration != 350 {
+		t.Fatal("wrong interval or exclusive cache semantics")
+	}
+	if samples, e := s.WorkSamples(ctx, s.ScopedID("other", "scope"), 900, 1200); e != nil || len(samples) != 0 {
+		t.Fatal("cross-scope sample")
 	}
 	owner := map[string]string{d.EvidenceID: b.Sessions[0].ID}
 	if e := s.SaveExecutions(ctx, source, 1, owner, nil); e != nil || report() != nil {
@@ -105,4 +111,125 @@ func TestNativeCodexWorkOnlyCompletedTurnWithDelta(t *testing.T) {
 		t.Fatal(e)
 	}
 	check(1)
+}
+
+func TestNativeOwnedMessageTokensHaveNoInventedDuration(t *testing.T) {
+	for _, agent := range []string{"claude", "opencode"} {
+		t.Run(agent, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, _, p, _ := reviewCandidateSetFixture(t)
+			d := p.Decisions[0]
+			d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+			p.Decisions = []ReconciliationDecision{d}
+			if _, err := s.db.Exec("UPDATE sources SET harness=?", agent); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec("UPDATE observations SET role='user'"); err != nil {
+				t.Fatal(err)
+			}
+			sem := "delta"
+			if agent == "claude" {
+				sem = "cumulative"
+			}
+			if _, err := s.db.Exec("UPDATE usage_events SET scope_kind='message',semantics=?,input_tokens=4,cached_tokens=8,output_tokens=3", sem); err != nil {
+				t.Fatal(err)
+			}
+			if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+				t.Fatal(e)
+			}
+			r, e := s.TimeReport(ctx, 0, 2000)
+			if e != nil || r.AIWork == nil || r.AIWork.Total.Duration != nil || r.AIWork.Total.TokenEvents != 1 || r.AIWork.Total.Operations != 0 {
+				t.Fatalf("message attribution %v %+v", e, r.AIWork)
+			}
+			if agent == "claude" && *r.AIWork.Total.Tokens != 15 {
+				t.Fatal("wrong total")
+			}
+			if agent == "opencode" && r.AIWork.Total.Tokens != nil {
+				t.Fatal("unverified total")
+			}
+			if _, err := s.db.Exec("UPDATE usage_events SET turn_id=NULL"); err != nil {
+				t.Fatal(err)
+			}
+			r, e = s.TimeReport(ctx, 0, 2000)
+			if e != nil || r.AIWork.Total.TokenEvents != 0 {
+				t.Fatal("unowned usage")
+			}
+		})
+	}
+}
+func TestNativeCodexCumulativeNeedsUniqueOwnerAndPriorSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s, _, _, p, _ := reviewCandidateSetFixture(t)
+	d := p.Decisions[0]
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	if _, err := s.db.Exec(`UPDATE sources SET harness='codex';UPDATE observations SET role='user';UPDATE turns SET status='completed',ended_ms=1500;
+ UPDATE usage_events SET scope_kind='owner',semantics='cumulative',ordinal=45,input_tokens=40,cached_tokens=30,output_tokens=12,reasoning_tokens=5`); err != nil {
+		t.Fatal(err)
+	}
+	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+		t.Fatal(e)
+	}
+	check := func(n int) {
+		r, err := s.TimeReport(ctx, 0, 2000)
+		if err != nil || r.AIWork == nil || r.AIWork.Total.TokenEvents != n {
+			t.Fatalf("unexpected counter coverage %v n=%d %+v", err, n, r.AIWork)
+		}
+		if n == 1 && (*r.AIWork.Total.Tokens != 44 || *r.AIWork.Total.Reasoning != 3) {
+			t.Fatal("bad delta")
+		}
+	}
+	check(0)
+	if _, err := s.db.Exec(`INSERT INTO usage_events SELECT ?,source_id,session_id,NULL,99,semantics,10,20,8,2,scope_id,scope_kind,12,NULL FROM usage_events`, s.ScopedID("previous", "sample")); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if _, err := s.db.Exec("UPDATE usage_events SET input_tokens=1 WHERE ordinal=45"); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
+func TestParallelTimeUnion(t *testing.T) {
+	a := accumulator(&NativeWork{})
+	a.intervals = [][2]int64{{12, 16}, {1, 6}, {3, 8}, {4, 5}, {7, 9}}
+	a.finish()
+	if *a.metrics.Elapsed != 12 {
+		t.Fatal("counted parallel effort twice")
+	}
+}
+
+func TestSharedNativeWorkHasOneOwnerAndTwoTaskViews(t *testing.T) {
+	s, _, _, p, _ := reviewCandidateSetFixture(t)
+	ctx := context.Background()
+	other := s.ScopedID("task", "second")
+	if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: other, Text: "second task"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO time_entries(id,scope_id,task_id,task_kind_id,url_id,repo_id,issue_id,issue_kind,start_ms,end_ms,source_revision,seen_revision)
+ SELECT ?,scope_id,?,task_kind_id,url_id,repo_id,issue_id,issue_kind,200,350,source_revision,seen_revision FROM time_entries`, s.ScopedID("entry", "second"), other); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := s.db.Exec("UPDATE sources SET harness='codex'; UPDATE observations SET role='user'; UPDATE turns SET status='completed',ended_ms=1500"); e != nil {
+		t.Fatal(e)
+	}
+	d := p.Decisions[0]
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID, other}
+	p.Decisions = []ReconciliationDecision{d}
+	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+		t.Fatal(e)
+	}
+	r, e := s.TimeReport(ctx, 0, 2000)
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := r.AIWork
+	if a == nil || len(a.Tasks) != 2 || a.Total.Shared != 1 || *a.Total.Duration != 1400 || *a.Total.Output != 5 || *a.Tasks[other].Human != 150 || *a.Tasks[d.TaskID].Human != 100 {
+		t.Fatal("shared task report")
+	}
+	for _, m := range a.Tasks {
+		if m.Shared != 1 || *m.Duration != 1400 || *m.Output != 5 {
+			t.Fatal("lost shared reference")
+		}
+	}
 }
