@@ -95,11 +95,77 @@ func TestInstructionHermesBoundaries(t *testing.T) {
 	if e != nil || len(parts) != 1 || parts[0].End != 121000 || !parts[0].Partial {
 		t.Fatal("missing cutoff prefix", parts, e)
 	}
+	if _, err := tx.Exec("UPDATE messages SET display_kind='hidden',finish_reason=NULL WHERE id=4"); err != nil {
+		t.Fatal(err)
+	}
+	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), nil)
+	if e != nil || len(parts) != 1 || !parts[0].Partial || parts[0].End != 121000 {
+		t.Fatal("interruption inflated duration", parts, e)
+	}
+	if _, err := tx.Exec("UPDATE messages SET display_kind=NULL,finish_reason='stop' WHERE id=4"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.Exec("UPDATE messages SET tool_name='clarify' WHERE id=3"); err != nil {
 		t.Fatal(err)
 	}
 	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), nil)
 	if e != nil || len(parts) != 2 || parts[0].End != 110000 || parts[1].Start != 121000 {
 		t.Fatal("included clarification wait", parts, e)
+	}
+}
+
+func TestInstructionHermesCompressedReceipt(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	_, e = db.Exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY,created_source TEXT,source TEXT,started_at REAL,ended_at REAL,parent_session_id TEXT,end_reason TEXT);
+ CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,timestamp REAL,role TEXT,content TEXT,tool_name TEXT,tool_call_id TEXT,display_kind TEXT,_compressed_summary INTEGER,finish_reason TEXT);
+ INSERT INTO sessions VALUES ('s','tui','local',100,120,NULL,'compression'), ('c','tui','local',120,NULL,'s',NULL), ('worker','subagent','subagent',132,137,'c','agent_close');
+ INSERT INTO messages VALUES
+ (1,'s',101,'user','request',null,null,null,0,null),
+ (2,'c',112,'user','[ASYNC DELEGATION BATCH COMPLETE — batch]',null,null,'async_delegation_complete',0,null),
+ (3,'c',121,'user','earlier context',null,null,null,1,null),
+ (4,'c',130,'user','[ASYNC DELEGATION BATCH COMPLETE — batch]',null,null,'async_delegation_complete',0,null),
+ (5,'c',131,'assistant','',null,null,null,0,'tool_calls'),
+ (6,'c',132,'tool','{"status":"dispatched","mode":"background","delegation_id":"next","goals":["job"],"live_transcripts":["ignored"]}','delegate_task','call',null,0,null),
+ (7,'worker',132,'user','job',null,null,null,0,null),
+ (8,'c',133,'assistant','',null,null,null,0,'stop'),
+ (9,'c',138,'user','[ASYNC DELEGATION BATCH COMPLETE — next]',null,null,'async_delegation_complete',0,null),
+ (10,'c',141,'assistant','',null,null,null,0,'stop'),
+ (11,'c',144,'user','new subject',null,null,null,0,null),
+ (12,'c',148,'assistant','',null,null,null,0,'stop');`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tx, _ := db.Begin()
+	defer tx.Rollback()
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1, SessionID: "s", Timestamp: time.Unix(101, 0)}}
+	check := func(n int) {
+		t.Helper()
+		ops, spans, err := compressedHermesWork(context.Background(), tx, "", m, "ev", time.Unix(200, 0), []HermesExecution{{Delegation: "batch", CompletedMS: 128000}})
+		if err != nil || len(ops) != n || len(spans) != 2*n {
+			t.Fatal(err, ops, spans)
+		}
+		if n == 1 && (ops[0].Child != "worker" || ops[0].Evidence != "ev" || spans[0].Start != 130000 || spans[0].End != 133000 || spans[1].Start != 138000 || spans[1].End != 141000) {
+			t.Fatal(ops, spans)
+		}
+	}
+	check(1)
+	for _, stmt := range []string{
+		"UPDATE sessions SET end_reason='fork' WHERE id='s'",
+		"UPDATE messages SET content='[ASYNC DELEGATION BATCH COMPLETE — other]' WHERE id=4",
+		"INSERT INTO messages(id,session_id,timestamp,role) VALUES(13,'c',129,'user')",
+		"INSERT INTO messages(id,session_id,timestamp,role) VALUES(14,'s',110,'user')",
+		"INSERT INTO sessions VALUES ('fork','tui','local',120,NULL,'s',NULL)",
+	} {
+		if _, err := tx.Exec("SAVEPOINT mismatch;" + stmt); err != nil {
+			t.Fatal(err)
+		}
+		check(0)
+		if _, err := tx.Exec("ROLLBACK TO mismatch; RELEASE mismatch"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

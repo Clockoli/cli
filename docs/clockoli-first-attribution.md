@@ -320,8 +320,12 @@ Separate Desktop environment and question-reply envelopes remain observations.
 Counter deltas are confined to the native offsets. Missing baselines, counter
 resets and shared cumulative owners still fail closed.
 
-For Hermes a background dispatch must follow a linked request in the same
-parent before the next direct request. A unique one-request child with the
+For Hermes a background dispatch must follow a linked request or verified
+completion receipt in its native parent. After compression, follow only a
+unique TUI successor with a new native receipt for a verified delegation
+that has completed. Ignore copied history before the new session starts.
+A new user request, unrelated delegation or ambiguous branch ends the
+association. Each resumed dispatch must independently prove its child. A unique one-request child with the
 exact goal owns its cumulative counters. The calendar anchors the measured
 duration from the final runner marker at the native child close timestamp.
 Placement is approximate to seconds. A missing marker leaves duration
@@ -329,7 +333,8 @@ unknown. Hermes parent time is derived from the request to the assistant
 stop in the same session. A linked native asynchronous receipt can reopen
 the parent. Synchronous human clarification waits are excluded. A compression
 or missing terminal boundary gives only a partial interval to the last observed
-operation. Never extend it to the next instruction. The parent contributes only
+operation. A hidden interruption cannot extend it. Never extend it to the
+next instruction. The parent contributes only
 time outside the union of measured workers and never contributes its session
 token totals. The `basis` field distinguishes native turns, event-derived turns,
 parent intervals and partial prefixes. The calendar details expose the export

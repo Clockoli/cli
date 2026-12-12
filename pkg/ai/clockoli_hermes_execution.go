@@ -125,7 +125,12 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			if e != nil {
 				return e
 			}
-			for _, span := range spans {
+			additional, resumed, err := compressedHermesWork(ctx, tx, path, m, ev, end, ops)
+			if err != nil {
+				return err
+			}
+			ops = append(ops, additional...)
+			for _, span := range append(spans, resumed...) {
 				span.Evidence = ev
 				*parents = append(*parents, span)
 			}
@@ -157,8 +162,8 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 	var lo, hi float64
 	e := tx.QueryRowContext(ctx, `SELECT p.timestamp,coalesce((SELECT min(timestamp) FROM messages
  WHERE session_id=p.session_id AND timestamp>=p.timestamp AND (timestamp>p.timestamp OR id>p.id)
- AND role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0),?1)
- FROM messages p WHERE p.id=?2 AND p.session_id=?3`, float64(end.UnixMilli())/1000, m.ID, m.SessionID).Scan(&lo, &hi)
+ AND role='user' AND (?4 OR (display_kind IS NULL AND coalesce(_compressed_summary,0)=0))),?1)
+ FROM messages p WHERE p.id=?2 AND p.session_id=?3`, float64(end.UnixMilli())/1000, m.ID, m.SessionID, m.DisplayKind.String == "async_delegation_complete").Scan(&lo, &hi)
 	if e != nil {
 		return nil, e
 	}
@@ -267,6 +272,11 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 		if start == 0 {
 			continue
 		}
+		// A hidden interruption without a finish marker is not an operation.
+		if role == "assistant" && display == "hidden" && finish == "" {
+			closePart(true)
+			continue
+		}
 		if role != "assistant" && role != "tool" {
 			break
 		}
@@ -287,4 +297,109 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 	// its last observed operation only. Do not bridge to the next message.
 	closePart(true)
 	return out, nil
+}
+
+// Compression creates a new native parent. Only a fresh completion receipt
+// for an already verified dispatch can resume its work. The session edge
+// alone, copied context and subsequent direct instructions confer no ownership.
+func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalHermesDateMessage, ev string, end time.Time, initial []HermesExecution) ([]HermesExecution, []HermesInterval, error) {
+	if len(initial) == 0 {
+		return nil, nil, nil
+	}
+	var ops []HermesExecution
+	var spans []HermesInterval
+	pending := make(map[string]int64)
+	register := func(work []HermesExecution) {
+		for _, op := range work {
+			pending[op.Delegation] = max(pending[op.Delegation], op.CompletedMS)
+		}
+	}
+	register(initial)
+	seen := map[string]bool{m.SessionID: true}
+	for len(pending) > 0 {
+		var count int
+		var next sql.NullString
+		var born sql.NullFloat64
+		err := tx.QueryRowContext(ctx, `SELECT count(*),min(c.id),min(c.started_at)
+ FROM sessions p JOIN sessions c ON c.parent_session_id=p.id AND c.created_source='tui'
+ WHERE p.id=?1 AND p.created_source='tui' AND p.end_reason='compression'
+ AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='user'
+ AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0
+ AND (timestamp,id)> (SELECT timestamp,id FROM messages WHERE id=?2))`, m.SessionID, m.ID).Scan(&count, &next, &born)
+		if err != nil {
+			return nil, nil, err
+		}
+		if count != 1 || !next.Valid || seen[next.String] || !born.Valid || born.Float64 < float64(m.Timestamp.UnixMilli())/1000 || born.Float64 >= float64(end.UnixMilli())/1000 {
+			break
+		}
+		seen[next.String] = true
+		rows, err := tx.QueryContext(ctx, `SELECT id,timestamp,coalesce(display_kind,''),
+ CASE WHEN display_kind='async_delegation_complete' THEN substr(content,1,180) ELSE '' END
+ FROM messages WHERE session_id=? AND role='user' AND timestamp>=? AND timestamp<?
+ AND coalesce(_compressed_summary,0)=0 ORDER BY timestamp,id`, next.String, born.Float64, float64(end.UnixMilli())/1000)
+		if err != nil {
+			return nil, nil, err
+		}
+		type receipt struct {
+			id        int64
+			timestamp float64
+			kind      string
+			note      sql.NullString
+		}
+		var receipts []receipt
+		for rows.Next() {
+			var r receipt
+			if err = rows.Scan(&r.id, &r.timestamp, &r.kind, &r.note); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			receipts = append(receipts, r)
+			if r.kind == "" {
+				break
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		continued := false
+		for _, r := range receipts {
+			if r.kind == "process_complete" {
+				continue
+			}
+			match := hermesResume.FindStringSubmatch(r.note.String)
+			if r.kind != "async_delegation_complete" || len(match) != 2 {
+				return ops, spans, nil
+			}
+			completed, ok := pending[match[1]]
+			when, err := localHermesPageTime(r.timestamp)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ok || when.UnixMilli() < completed {
+				return ops, spans, nil
+			}
+			delete(pending, match[1])
+			continued = true
+			m = LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: r.id, SessionID: next.String, Timestamp: when}, DisplayKind: sql.NullString{String: r.kind, Valid: true}}
+			// Stop both reads at the very next user-role event. Each following
+			// receipt must prove its own link, even in the same session.
+			work, err := hermesChildren(ctx, tx, path, m, ev, end)
+			if err != nil {
+				return nil, nil, err
+			}
+			parts, err := hermesParent(ctx, tx, m, end, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			register(work)
+			ops = append(ops, work...)
+			spans = append(spans, parts...)
+		}
+		if !continued {
+			break
+		}
+	}
+	return ops, spans, nil
 }
