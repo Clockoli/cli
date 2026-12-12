@@ -325,3 +325,25 @@ func TestLocalCodexSourcesDiscoveryAndTail(t *testing.T) {
 		t.Fatal("completed tail not resumed")
 	}
 }
+
+func TestDesktopScreenshotAndCommittedPrefix(t *testing.T) {
+	parts := []struct{ Type, Text string }{
+		{"input_text", "# Files mentioned by the user:\nImage attachment: true\n## My request:\n"},
+		{"input_text", "<image name=[Image #1]>"}, {"input_image", ""}, {"input_text", "</image>"}}
+	if !codexContextOnly(parts) {
+		t.Fatal("attachment counted as new instruction")
+	}
+	parts[0].Text += "Change the other project"
+	if codexContextOnly(parts) {
+		t.Fatal("suppressed new request")
+	}
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	line := `{"type":"session_meta","timestamp":"2026-12-10T13:00:00Z","payload":{"id":"single"}}` + "\n"
+	if e := os.WriteFile(path, []byte(line+"uncollected-append\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	page, e := ReadCodexCommittedPage(context.Background(), LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}, ClockoliJSONLCursor{}, int64(len(line)))
+	if !errors.Is(e, ErrClockoliJSONLBudget) || page.Cursor.Offset != int64(len(line)) || page.Reset {
+		t.Fatal("read beyond committed newline", page.Cursor.Offset, e)
+	}
+}

@@ -266,9 +266,8 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 				var msg struct {
 					Payload struct{ Content []struct{ Type, Text string } }
 				}
-				if json.Unmarshal(line, &msg) == nil && len(msg.Payload.Content) == 1 && msg.Payload.Content[0].Type == "input_text" {
-					text := strings.TrimSpace(msg.Payload.Content[0].Text)
-					record.ContextOnly = strings.HasPrefix(text, "<environment_context>") && strings.HasSuffix(text, "</environment_context>") || strings.HasPrefix(text, "<send_user_message_question_reply>") && strings.HasSuffix(text, "</send_user_message_question_reply>")
+				if json.Unmarshal(line, &msg) == nil {
+					record.ContextOnly = codexContextOnly(msg.Payload.Content)
 				}
 			}
 		case event.Type == "compacted":
@@ -344,4 +343,39 @@ func localCodexUsage(c *localCodexCounters, semantics string) (*LocalActivityUsa
 		usage.Input = &input
 	}
 	return usage, true
+}
+
+// An empty desktop image envelope can supplement an existing instruction
+// in the same turn. Additional user text or unknown parts remain boundaries.
+func codexContextOnly(parts []struct{ Type, Text string }) bool {
+	if len(parts) == 0 || parts[0].Type != "input_text" {
+		return false
+	}
+	text := strings.TrimSpace(parts[0].Text)
+	if len(parts) == 1 {
+		return strings.HasPrefix(text, "<environment_context>") && strings.HasSuffix(text, "</environment_context>") || strings.HasPrefix(text, "<send_user_message_question_reply>") && strings.HasSuffix(text, "</send_user_message_question_reply>")
+	}
+	if !strings.HasPrefix(text, "# Files mentioned by the user:") || !strings.Contains(text, "Image attachment: true") || !strings.HasSuffix(text, "## My request:") || strings.Count(text, "## My request:") != 1 || (len(parts)-1)%3 != 0 {
+		return false
+	}
+	for i := 1; i < len(parts); i += 3 {
+		first := strings.TrimSpace(parts[i].Text)
+		if parts[i].Type != "input_text" || !strings.HasPrefix(first, "<image name=") || strings.Count(first, ">") != 1 || !strings.HasSuffix(first, ">") || parts[i+1].Type != "input_image" || parts[i+2].Type != "input_text" || strings.TrimSpace(parts[i+2].Text) != "</image>" {
+			return false
+		}
+	}
+	return true
+}
+
+// Read only the committed range. The caller must authenticate the final
+// cursor digest before using any boundaries. Appended turns are outside it.
+func ReadCodexCommittedPage(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, through int64) (LocalActivityRead, error) {
+	if through <= cursor.Offset || cursor.Offset < 0 {
+		return LocalActivityRead{}, errors.New("invalid committed Codex range")
+	}
+	b := defaultClockoliJSONLBudget()
+	b.Bytes = min(b.Bytes, through-cursor.Offset)
+	return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, func(ctx context.Context, path string, prev ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+		return readClockoliJSONLSourceWithProofCodex(ctx, path, prev, onLine, b, maxTranscriptLineSize, ClockoliJSONLVerification{}, nil, true)
+	}, b)
 }

@@ -35,7 +35,7 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 	var prev ai.ClockoliJSONLCursor
 	var records []ai.LocalActivityRecord
 	for prev.Offset < cursor.Offset {
-		page, err := ai.ReadLocalCodexSource(ctx, source, prev)
+		page, err := ai.ReadCodexCommittedPage(ctx, source, prev, cursor.Offset)
 		if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
 			return err
 		}

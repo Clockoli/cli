@@ -223,3 +223,31 @@ func TestVerifiedToolHandoffWithoutPendingDelegation(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressedTerminalReceiptMustBelongToParent(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,timestamp REAL,role TEXT,content TEXT,tool_name TEXT,tool_call_id TEXT,display_kind TEXT,_compressed_summary INTEGER,message_uid TEXT);
+ INSERT INTO messages VALUES (1,'s',100,'user','job',null,null,null,0,'r'),
+ (2,'s',108,'user','[ASYNC DELEGATION BATCH COMPLETE — job]',null,null,'async_delegation_complete',0,'a'),
+ (3,'c',120,'user','summary',null,null,null,1,'b'),
+ (4,'c',108,'user','[ASYNC DELEGATION BATCH COMPLETE — job]',null,null,'async_delegation_complete',0,'c');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, _ := db.Begin()
+	defer tx.Rollback()
+	for _, tc := range []struct {
+		key      string
+		ms       int64
+		expected bool
+	}{{"job", 107000, true}, {"other", 107000, false}, {"job", 112000, false}} {
+		r, ok, e := hermesToolHandoff(context.Background(), tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{SessionID: "s", ID: 1}}, "c", 119, time.Unix(160, 0), map[string]int64{tc.key: tc.ms})
+		if e != nil || ok != tc.expected || ok && r.Timestamp.UnixMilli() != 120000 {
+			t.Fatal(e, ok, r.ID)
+		}
+	}
+}

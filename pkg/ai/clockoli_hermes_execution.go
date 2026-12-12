@@ -334,7 +334,7 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 		}
 		seen[next.String] = true
 		if hasUID {
-			resume, ok, e := hermesToolHandoff(ctx, tx, m, next.String, born.Float64, end)
+			resume, ok, e := hermesToolHandoff(ctx, tx, m, next.String, born.Float64, end, pending)
 			if e != nil {
 				return nil, nil, e
 			}
@@ -437,32 +437,52 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 const hermesInternalResume = `(coalesce(substr(content,1,64),'') LIKE '[Your active task list was preserved across context compression]%' AND EXISTS(
  SELECT 1 FROM messages marker WHERE marker.session_id=messages.session_id AND marker._compressed_summary=1 AND marker.timestamp<=messages.timestamp AND messages.timestamp-marker.timestamp<1))
  OR (coalesce(content,'')='[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]' AND EXISTS(
- SELECT 1 FROM messages marker WHERE marker.session_id=messages.session_id AND marker.display_kind='process_complete' AND marker.timestamp<=messages.timestamp AND messages.timestamp-marker.timestamp<30))`
+ SELECT 1 FROM messages marker WHERE marker.session_id=messages.session_id AND marker.display_kind IN ('process_complete','internal_notification') AND marker.timestamp<=messages.timestamp AND messages.timestamp-marker.timestamp<30))`
 
 // The last operation of the interrupted request must be a tool result,
 // copied with the same native UID, time and call ID into a fresh summary.
 // Never read tool bodies or charge the gap across the compression boundary.
-func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, next string, born float64, end time.Time) (LocalHermesDateMessage, bool, error) {
+func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, next string, born float64, end time.Time, pending map[string]int64) (LocalHermesDateMessage, bool, error) {
 	var out LocalHermesDateMessage
 	var id int64
-	var stamp float64
+	var stamp, ts float64
+	var role, note string
 	err := tx.QueryRowContext(ctx, `WITH tail AS (
- SELECT role,message_uid,tool_call_id,tool_name,timestamp FROM messages
+ SELECT id,role,message_uid,tool_call_id,tool_name,timestamp,display_kind FROM messages
  WHERE session_id=?1 AND id>?2 AND timestamp>=(SELECT timestamp FROM messages WHERE id=?2)
  ORDER BY timestamp DESC,id DESC LIMIT 1)
- SELECT marker.id,marker.timestamp FROM messages marker
+ SELECT marker.id,marker.timestamp,tail.role,tail.timestamp,
+ CASE WHEN tail.role='user' THEN (SELECT substr(content,1,180) FROM messages WHERE id=tail.id) ELSE '' END
+ FROM messages marker CROSS JOIN tail
  WHERE marker.session_id=?3 AND marker.role='user' AND marker._compressed_summary=1
  AND marker.timestamp>=?4 AND marker.timestamp<?5
  AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4)=1
  AND NOT EXISTS(SELECT 1 FROM messages direct WHERE direct.session_id=?3 AND direct.timestamp>=?4 AND direct.timestamp<marker.timestamp AND direct.role='user' AND coalesce(direct._compressed_summary,0)=0)
- AND (SELECT count(*) FROM tail t JOIN messages copy ON copy.session_id=?3 AND copy.message_uid=t.message_uid
+ AND ((SELECT count(*) FROM tail t JOIN messages copy ON copy.session_id=?3 AND copy.message_uid=t.message_uid
  AND copy.role='tool' AND copy.tool_call_id=t.tool_call_id AND copy.tool_name=t.tool_name AND copy.timestamp=t.timestamp
- WHERE t.role='tool' AND t.message_uid<>'' AND t.tool_call_id<>'' AND t.timestamp<?4 AND t.tool_name NOT IN ('ask_user','clarify'))=1`, m.SessionID, m.ID, next, born, float64(end.UnixMilli())/1000).Scan(&id, &stamp)
+ WHERE t.role='tool' AND t.message_uid<>'' AND t.tool_call_id<>'' AND t.timestamp<?4 AND t.tool_name NOT IN ('ask_user','clarify'))=1
+ OR (tail.role='user' AND tail.display_kind='async_delegation_complete' AND tail.timestamp<?4 AND
+ (SELECT count(*) FROM messages copy JOIN messages orig ON orig.id=tail.id
+ WHERE copy.session_id=?3 AND copy.timestamp=tail.timestamp AND copy.role='user' AND copy.display_kind=tail.display_kind
+ AND octet_length(orig.content)<=65536 AND copy.content=orig.content)=1))`, m.SessionID, m.ID, next, born, float64(end.UnixMilli())/1000).Scan(&id, &stamp, &role, &ts, &note)
 	if err == sql.ErrNoRows {
 		return out, false, nil
 	}
 	if err != nil {
 		return out, false, err
+	}
+	// Hermes can reissue the last completion with a new message UID.
+	// Require the exact receipt, original timestamp and owned delegation.
+	if role == "user" {
+		match := hermesResume.FindStringSubmatch(note)
+		if len(match) != 2 {
+			return out, false, nil
+		}
+		completed, ok := pending[match[1]]
+		if !ok || completed > int64(ts*1000) {
+			return out, false, nil
+		}
+		delete(pending, match[1])
 	}
 	t, e := localHermesPageTime(stamp)
 	out.LocalHermesRow = LocalHermesRow{ID: id, SessionID: next, Timestamp: t}
