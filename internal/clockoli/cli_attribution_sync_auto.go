@@ -228,9 +228,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		// with an empty synthetic state or mark it complete.
 		state, err = selectedHermesState(context.Background(), root, hermesSources, ai.LocalHermesSQLiteSources)
 		if err != nil {
-			// A complete collector cursor does not prove that a bounded, sealed
-			// matching snapshot can be made. Defer only Hermes, never publish it
-			// as an empty or complete selected source.
+			// Discovery can change after collection. Defer only the affected source.
 			deferred += deferSelectedHermes(allowed, hermesSources)
 			delete(selected, "hermes")
 			state = ""

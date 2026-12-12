@@ -55,6 +55,7 @@ type TimeHarnessReport struct {
 	Assigned     int64  `json:"assigned"`
 }
 type TimeReport struct {
+	AIWork                      *TaskWorkReport     `json:"ai_work,omitempty"`
 	HumanTimeMS                 int64               `json:"human_time_ms"`
 	Harnesses                   []TimeHarnessReport `json:"harnesses"`
 	SourceOutcomes              []OutcomeSummary    `json:"source_outcomes"`
@@ -409,8 +410,11 @@ func (s *Store) TimeReport(ctx context.Context, lowerMS, upperMS int64) (TimeRep
 	if e != nil {
 		return TimeReport{}, timeFailure()
 	}
-	// Native counters in usage_events belong to local evidence. Without
-	// task-level attribution they cannot be presented as work or cost.
+	out.AIWork, e = s.taskWork(ctx, tx, lowerMS, upperMS)
+	if e != nil {
+		return TimeReport{}, e
+	}
+	out.PerIssueTokenUsageAvailable = out.AIWork != nil && out.AIWork.Total.TokenEvents > 0
 	var queued int64
 	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM time_ranges`).Scan(&queued); e != nil {
 		return TimeReport{}, timeFailure()

@@ -20,24 +20,32 @@ The frozen offline comparison used identical source snapshots (one append-only j
 AI-activity lower bound is pinned to the preceding 168 hours and retained after
 downtime; task eligibility is independent of task dates. The `--backfill`
 option is not yet available and returns `partial/backfill_collector_unavailable`.
-Normal sync reads Hermes directly using existing session and message indexes
-in one read-only WAL transaction, including a bounded metadata fallback for
-stale sessions. It promotes only a complete bounded window; otherwise it reports
-Hermes partial and continues independently complete agents. It does not seal,
-copy or vacuum the live Hermes database. Real history may exceed its per-run
-session, message or byte limits; there is no durable continuation for that
-case, and Hermes matching remains deferred even if date-window collection
-completes. Windowed Codex and Claude JSONL collection persists only native
+Normal sync considers Codex, Claude Code, Hermes and OpenCode by default.
+Use `--hermes-only` or `--codex-only` to restrict one matching pass. Other
+histories still collect and count as deferred. Hermes matching follows
+recent interactive lineages, resolves inherited request IDs, and skips
+groups with no cases before the first nonempty inference batch.
+
+Hermes and OpenCode SQLite project the selected dates in a consistent
+read-only transaction. Clockoli persists keyed pages of up to 200 records.
+An interrupted scan revalidates the saved prefix before continuing. A changed
+prefix restarts staging. Only a complete pass replaces in-range evidence,
+including eligible edits and deletions. Other dates survive. Hermes queries
+the session and session-message indexes and checks stale metadata using
+a covering probe. The live matching path checks selected direct requests,
+lineage and source provenance before inference and publication. It never
+copies, seals or vacuums the original. Session spans and unrelated tool
+payloads are unnecessary for the direct-user index.
+
+Windowed Codex and Claude JSONL collection persists only native
 observations in the selected activity interval while keeping authenticated
 physical cursors for subsequent appends and rewrites. A batch with a timestamp
 at or beyond the cutoff remains explicitly partial and retries without advancing
 its cursor; a far-future record can hold later valid rows in that source back.
 Legacy OpenCode JSON similarly keeps an out-of-window future record retryable
-without discarding previously published older evidence. OpenCode SQLite's
-windowed first import filters old observations, but its existing reader still
-loads a capped full native snapshot before filtering. An existing SQLite source
-whose windowed projection changes remains **partial** with its prior evidence
-intact: scoped atomic edits, deletions and catch-up are not yet implemented.
+without discarding previously published older evidence. OpenCode SQLite filters messages in SQL
+and projects text only from the selected native user parts. Earlier session
+origins are read as scalar timestamps.
 No total-history-size or full four-agent reconciliation guarantee is established.
 An unchanged matching completion reopens only when newly collected evidence
 enters a later cutoff; changed time or graph context can separately reopen it.
@@ -53,7 +61,7 @@ The extension may include a manifest-hashed `.clockoli/provisional-active-contex
 
 Source discovery and local collection do **not** establish a complete account/time snapshot. OpenCode installations exposing both SQLite and legacy JSON currently return `partial` / `mixed_formats` without collecting or marking either format missing: the same native message may appear in both, and cross-format ownership is not yet resolved. The CLI cannot safely infer deletion from a partial export or silently publish predictions without that boundary. The authenticated Codex CLI and its read-only mode do not guarantee host-read isolation; recognizable-credential filtering and bounded retrieval do not guarantee privacy of all technical context. These are accepted residual limitations of the local experiment, not a production-isolation prerequisite. Supplying an explicit complete export and source map to the advanced `run` command is a diagnostic workaround, **not** fulfillment of zero-configuration setup.
 
-The current automatic matching pass selects at most 32 verified sources. The private Codex/Claude source map reads one bounded native-parser batch per source and retains its cursor across invocations; it no longer permanently rejects a JSONL file at 1 MiB. It prioritizes recent source modification times and rotates one reserved aged slot across unfinished sources, even as new work arrives. A native-reader EOF with no eligible activity is recorded as an explicit no-evidence completion, not guessed as a session or sent to inference. If selected sources with a verified live collection identity do map to native sessions but the complete native activity index and collected store both contain zero activity within the UTC cohort, normal sync records their no-evidence progress after rechecking source and time snapshots, with zero provider calls; it remains partial if other sources are deferred. A sealed Hermes selection without a verified binding to its live collected source cannot use this shortcut. The advanced explicit `run` command instead stays partial on an empty activity cohort; direct `port-prepare` fails rather than reporting success without a provider wire. Incomplete collection, missing index entries, or changed inputs remain retryable rather than completed. Completion markers bind the source cursor, keyed lexical/task revisions, time catalog, model, prompt and algorithm to both a private file and a row in the current activity database; a file retained after restoring an older database does not prove completion. Publication advances a source even within the same UTC day. The map has a 1 GiB charged work allowance **per invocation**, not a total JSONL file-size limit. Where a dependable file change counter is available, it verifies committed prefixes in authenticated, persistent SHA-256 chunks before reading new records within the remaining budget; only block-aligned hash state is saved, never buffered source text. An append invalidates the old physical-version proof: the committed prefix is verified again in bounded chunks before only new records are parsed. A mismatching prefix or replacement resets and replays the source instead of merging stale native evidence. On platforms without a dependable counter the strict reader still rehashes its accepted prefix each time, so very large sources may remain deferred there. The former 8 MiB SQLite mapping-size gate has been removed, but changed large SQLite histories still require bounded resumable processing; Hermes seals with more than 256 MiB of active pages remain deferred. Complete large-history coverage is not established. Sources not fully verified are deferred, never reported as matched; a physical-version shortcut skips repeated JSONL parsing and Hermes staging only for an already complete, unchanged store-bound cursor, while changed sources take the strict reader path. The local validation catalog remains complete, while provider-visible task metadata is restricted to proposed tasks and directly related graph endpoints. This is an experimental partial-coverage path, not a claim that all discovered histories were matched.
+The JSONL matching pass selects at most 32 verified sources. Hermes groups native sessions by lineage before matching. The private Codex/Claude source map reads one bounded native-parser batch per source and retains its cursor across invocations; it no longer permanently rejects a JSONL file at 1 MiB. It prioritizes recent source modification times and rotates one reserved aged slot across unfinished sources, even as new work arrives. A native-reader EOF with no eligible activity is recorded as an explicit no-evidence completion, not guessed as a session or sent to inference. If selected sources with a verified live collection identity do map to native sessions but the complete native activity index and collected store both contain zero activity within the UTC cohort, normal sync records their no-evidence progress after rechecking source and time snapshots, with zero provider calls; it remains partial if other sources are deferred. A sealed Hermes selection without a verified binding to its live collected source cannot use this shortcut. The advanced explicit `run` command instead stays partial on an empty activity cohort; direct `port-prepare` fails rather than reporting success without a provider wire. Incomplete collection, missing index entries, or changed inputs remain retryable rather than completed. Completion markers bind the source cursor, keyed lexical/task revisions, time catalog, model, prompt and algorithm to both a private file and a row in the current activity database; a file retained after restoring an older database does not prove completion. Publication advances a source even within the same UTC day. The map has a 1 GiB charged work allowance **per invocation**, not a total JSONL file-size limit. Where a dependable file change counter is available, it verifies committed prefixes in authenticated, persistent SHA-256 chunks before reading new records within the remaining budget; only block-aligned hash state is saved, never buffered source text. An append invalidates the old physical-version proof: the committed prefix is verified again in bounded chunks before only new records are parsed. A mismatching prefix or replacement resets and replays the source instead of merging stale native evidence. On platforms without a dependable counter the strict reader still rehashes its accepted prefix each time, so very large sources may remain deferred there. The former 8 MiB SQLite mapping-size gate has been removed, but changed large SQLite histories still require bounded resumable processing; Hermes seals with more than 256 MiB of active pages remain deferred. Complete large-history coverage is not established. Sources not fully verified are deferred, never reported as matched; a physical-version shortcut skips repeated JSONL parsing and Hermes staging only for an already complete, unchanged store-bound cursor, while changed sources take the strict reader path. The local validation catalog remains complete, while provider-visible task metadata is restricted to proposed tasks and directly related graph endpoints. This is an experimental partial-coverage path, not a claim that all discovered histories were matched.
 
 The normal cursor-backed source map cannot assign one native session identity to
 a Claude JSONL file containing multiple distinct nonempty native session IDs.
@@ -283,7 +291,22 @@ reconciliation after a deletion. Its human interval totals remain separate.
 Source health and queue status are diagnostics. Per-harness observation
 totals exclude unlinked evidence. The old unmatched, pending and ambiguous
 observation counts and undated or unattributed usage counters are omitted.
-`per_issue_token_usage_available` remains false. This command does not
-allocate native resources or summarize semantic batch links. The provider
-invocation ledger measures matching overhead only. It must never be used
-as a substitute for native task usage.
+
+`clockoli report --days 7` also returns `ai_work` when current semantic links
+exist. `by_task` is keyed by local task handle. `unique` counts each request,
+operation and usage event once even when work is shared. Full operations
+are assigned to the window of completion. Parallel durations add up as
+agent effort, separate from human tracked time. The report measures only
+available operations. A null field indicates missing evidence. Token classes
+are separate and may overlap. Matching invocation costs and counters remain
+in their own ledger.
+
+Codex requires a completed native turn with one owning user observation.
+Only turn-bound delta counters are summed. For Hermes, the first supported
+operation is a completed background delegation. The dispatch must follow
+a linked request in the same parent before the next direct request. An
+exact goal in a unique one-request native child identifies the counter
+owner. A verified local completion marker supplies worker duration. Missing
+markers leave duration unknown. Parent totals, mixed requests, and wall
+clock session spans have no allocation. Claude Code and OpenCode native
+resource assignments remain unsupported. No cost is estimated.

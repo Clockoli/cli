@@ -402,6 +402,13 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 		if err != nil {
 			return n, err
 		}
+		if p.live != nil && n > 0 {
+			start, e1 := time.Parse(time.RFC3339Nano, c.prepare.CohortStartUTC)
+			end, e2 := time.Parse(time.RFC3339Nano, c.prepare.CutoffUTC)
+			if e1 != nil || e2 != nil || activitycollect.CollectLinkedHermes(ctx, p.store, c.prepare.HermesState, start, end) != nil {
+				return n, errors.New("native resource collection incomplete")
+			}
+		}
 		if len(p.fullCases) != 0 {
 			full := record.Results
 			if len(p.reused) != 0 {

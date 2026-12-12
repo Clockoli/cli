@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 17
+const schemaVersion = 18
 
 type Options struct {
 	ConfigDir string
@@ -1095,6 +1095,21 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=17`); e != nil {
 			return errors.New("activitystore: publication ownership migration failed")
+		}
+	}
+	if v < 18 {
+		// Only keyed native operation identities and measured durations.
+		// Counters stay in their existing, single-owner usage_events rows.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS native_executions (
+            source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+            source_generation INTEGER NOT NULL, evidence_id TEXT NOT NULL,
+            operation_id TEXT NOT NULL, child_session_id TEXT NOT NULL,
+            usage_id TEXT NOT NULL, completed_ms INTEGER NOT NULL,
+            duration_ms INTEGER CHECK(duration_ms>=0),
+            PRIMARY KEY(source_id, operation_id), UNIQUE(source_id, child_session_id));
+            CREATE INDEX IF NOT EXISTS idx_execution_evidence ON native_executions(evidence_id);
+            PRAGMA user_version=18`); e != nil {
+			return errors.New("activitystore: operation migration failed")
 		}
 	}
 	var verifier string

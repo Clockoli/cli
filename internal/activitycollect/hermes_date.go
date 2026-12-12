@@ -2,10 +2,9 @@ package activitycollect
 
 import (
 	"context"
-	"hash"
-
 	"errors"
 	"fmt"
+	"hash"
 	"strconv"
 	"time"
 
@@ -25,7 +24,7 @@ func CollectHermesDateRange(ctx context.Context, store *activitystore.Store, sou
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid Hermes date source")
 	}
 
-	return collectSQLiteWindow(ctx, store, source, id, start, end, func(fingerprint hash.Hash, emit func(activitystore.Batch, int) error) error {
+	out, err := collectSQLiteWindow(ctx, store, source, id, start, end, func(fingerprint hash.Hash, emit func(activitystore.Batch, int) error) error {
 		return ai.StreamHermesWindow(ctx, source.Path, start, end, false, func(rows []ai.LocalHermesDateMessage, owners []ai.LocalHermesSessionRow) error {
 
 			batch := activitystore.Batch{}
@@ -131,4 +130,11 @@ func CollectHermesDateRange(ctx context.Context, store *activitystore.Store, sou
 			return emit(batch, len(rows)+len(owners))
 		})
 	})
+
+	if err == nil && out.Status == "complete" {
+		if err = CollectLinkedHermes(ctx, store, source.Path, start, end); err != nil {
+			return Outcome{Status: "partial", ErrorCode: "io"}, err
+		}
+	}
+	return out, err
 }
