@@ -26,7 +26,7 @@ func TestDeferOnlySelectedCompleteHermesSources(t *testing.T) {
 
 func TestAutomaticMatchingProgressScopeBindsPolicy(t *testing.T) {
 	scope := automaticMatchingProgressScope(clockolitime.TransportSnapshot{}, attributionRunFlags{}, "codex", "model")
-	if len(scope) < 2 || scope[len(scope)-2] != portAlgorithmVersion || scope[len(scope)-1] != portPromptVersion {
+	if len(scope) < 2 || scope[len(scope)-2] != generalLexicalAlgorithmVersion || scope[len(scope)-1] != portPromptVersion {
 		t.Fatal("matching completion ignores the publication algorithm or prompt version")
 	}
 }

@@ -23,6 +23,10 @@ func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
+func TestAutomaticSyncGeneralLexicalDifferentRepositoryAndReplay(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, false, false, false, false, true)
+}
+
 func TestAutomaticSyncCodexOnlyWithPartialPeerSources(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, true, false, true, false, false, false, false, false, true)
 }
@@ -79,6 +83,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	mutateDuringInference := len(options) > 2 && options[2]
 	codexOnly := len(options) > 3 && options[3]
 	agedCodex := len(options) > 4 && options[4]
+	lexicalOnly := len(options) > 5 && options[5]
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS Codex adapter")
 	}
@@ -161,6 +166,9 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	}
 	journal := filepath.Join(codexHome, "sessions", "synthetic.jsonl")
 	body := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title in foo"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
+	if lexicalOnly {
+		body = fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/other/repo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private title feature"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
+	}
 	if emptyCohort {
 		old := recent.Add(-20 * 24 * time.Hour).Format(time.RFC3339)
 		body = fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli"}}`, old) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic historical task"}]}}`, old) + "\n"
@@ -213,6 +221,25 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	export := timeExport(t)
+	if lexicalOnly {
+		month := filepath.Join(export, "times", "2026-08", "tester.jsonl")
+		data, err := os.ReadFile(month)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(data), &record); err != nil {
+			t.Fatal(err)
+		}
+		record["work_item"].(map[string]any)["title"] = "Private title feature"
+		data, err = json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(month, append(data, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if withOpenCode {
 		recordPath := filepath.Join(export, "times", "2026-08", "tester.jsonl")
 		recordBytes, err := os.ReadFile(recordPath)
@@ -374,6 +401,24 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			_ = json.Unmarshal(collected.Bytes(), &report)
 			t.Fatalf("pass=%d code=%d out=%q diag=%q harnesses=%+v", pass, code, out.String(), diag.String(), report.Harnesses)
 		}
+		if lexicalOnly && pass == 0 {
+			wires, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "cache", "*", "port", "batch", "provider-wire-stdin.txt"))
+			if err != nil || len(wires) != 1 {
+				t.Fatalf("normal provider wire count=%d err=%v", len(wires), err)
+			}
+			wire, err := os.ReadFile(wires[0])
+			if err != nil || !bytes.Contains(wire, []byte("Private title feature")) || bytes.Contains(wire, []byte("https://github.com/acme/foo")) || bytes.Contains(wire, []byte(`"description_excerpt"`)) || bytes.Contains(wire, []byte(`"url"`)) {
+				t.Fatalf("normal provider wire did not minimize task metadata: %v", err)
+			}
+			drafts, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "cache", "*", "port", "batch", "provider-input-draft-v4.json"))
+			if err != nil || len(drafts) != 1 {
+				t.Fatalf("private decision draft count=%d err=%v", len(drafts), err)
+			}
+			local, err := os.ReadFile(drafts[0])
+			if err != nil || !bytes.Contains(local, []byte("https://github.com/acme/foo")) {
+				t.Fatalf("local decision draft lost canonical task URL: %v", err)
+			}
+		}
 		if codexOnly && pass == 0 {
 			maps, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "source-map-*.json"))
 			if err != nil || len(maps) != 1 {
@@ -384,7 +429,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 				t.Fatal(err)
 			}
 			var inventory map[string]struct {
-				Agent string `json:"agent"`
+				Agent      string `json:"agent"`
 				SourcePath string `json:"source_path"`
 			}
 			if err := json.Unmarshal(selected, &inventory); err != nil || len(inventory) != 1 {

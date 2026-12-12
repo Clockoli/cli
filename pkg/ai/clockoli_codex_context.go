@@ -21,6 +21,7 @@ type CodexContext struct {
 	StartedMS   int64
 	Repository  string
 	BranchIssue string
+	Delegated   bool
 }
 
 const (
@@ -163,7 +164,13 @@ func readLocalCodexContextWithPeekHook(ctx context.Context, source LocalActivity
 		!codexContextSession.MatchString(meta.Payload.ID) || meta.Timestamp.IsZero() || meta.Timestamp.UnixMilli() <= 0 {
 		return empty, errors.New("invalid Codex context metadata")
 	}
-	out := CodexContext{SessionID: meta.Payload.ID, StartedMS: meta.Timestamp.UnixMilli()}
+	var origin codexSessionMeta
+	if json.Unmarshal(first, &origin) != nil {
+		return empty, errors.New("invalid Codex context origin")
+	}
+	var session codexSessionState
+	(Codex{}).updateSessionInfo(&session, &origin)
+	out := CodexContext{SessionID: meta.Payload.ID, StartedMS: meta.Timestamp.UnixMilli(), Delegated: session.internal || session.parentID != ""}
 	if meta.Payload.Git != nil {
 		out.Repository = codexContextRepository(meta.Payload.Git.RepositoryURL)
 		if out.Repository != "" {

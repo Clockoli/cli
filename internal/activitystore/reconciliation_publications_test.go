@@ -191,7 +191,7 @@ func TestListCurrentReconciliationPublicationsBound(t *testing.T) {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO observations(id,source_id,session_id,kind,timestamp_ms,role) VALUES(?,?,?,'message',101,'user')`, id, source, batch(source).Sessions[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count) VALUES(?,?,'v1','test','v1',1,?,?,0)`, q[0].ScopeID, id, s.ScopedID("bound-set", id), s.ScopedID("bound-context", id)); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count,source_id) VALUES(?,?,'v1','test','v1',1,?,?,0,?)`, q[0].ScopeID, id, s.ScopedID("bound-set", id), s.ScopedID("bound-context", id), source); err != nil {
 			t.Fatal(err)
 		}
 	}

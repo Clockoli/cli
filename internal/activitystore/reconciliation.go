@@ -110,7 +110,7 @@ func (s *Store) ListCurrentReconciliationPublications(ctx context.Context, sourc
 	result := make([]ReconciliationPublication, 0)
 	after := ""
 	for {
-		rows, e := tx.QueryContext(ctx, `SELECT p.evidence_id,p.version FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id AND o.source_id=? WHERE p.scope_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=? AND p.evidence_id>? ORDER BY p.evidence_id LIMIT ?`, sourceID, scopeID, algorithmVersion, modelID, promptVersion, after, pageSize)
+		rows, e := tx.QueryContext(ctx, `SELECT p.evidence_id,p.version FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id AND o.source_id=p.source_id WHERE p.source_id=? AND p.retired=0 AND p.scope_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=? AND p.evidence_id>? ORDER BY p.evidence_id LIMIT ?`, sourceID, scopeID, algorithmVersion, modelID, promptVersion, after, pageSize)
 		if e != nil {
 			return nil, errors.New("activitystore: reconciliation publication read failed")
 		}
@@ -322,11 +322,16 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 		var version int64
 		var oldSet, oldContext string
 		var count int
-		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count)
+		var owner sql.NullString
+		var retired bool
+		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count,source_id,retired FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count, &owner, &retired)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return errors.New("activitystore: candidate set read failed")
 		}
-		sameSetVersion = version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions)
+		if owner.Valid && owner.String != publication.SourceID || retired && version != publication.ExpectedVersion {
+			return ErrConflict
+		}
+		sameSetVersion = !retired && version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions)
 		if version != publication.ExpectedVersion {
 			if version != publication.ExpectedVersion+1 || oldSet != publication.CandidateSetID || oldContext != publication.ContextID || count != len(decisions) {
 				return ErrConflict
@@ -478,7 +483,7 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 		if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion); err != nil {
 			return errors.New("activitystore: candidate set removal failed")
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions)); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count,source_id) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count,source_id=excluded.source_id,retired=0`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions), publication.SourceID); err != nil {
 			return errors.New("activitystore: candidate set version write failed")
 		}
 	}

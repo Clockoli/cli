@@ -15,14 +15,16 @@ import (
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionmapping"
 	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionparity"
 	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
 const (
-	portPromptVersion    = "python-port-batch-v4"
-	portAlgorithmVersion = "python-port-v4"
+	portPromptVersion              = "python-port-batch-v4"
+	portAlgorithmVersion           = "python-port-v4"
+	generalLexicalAlgorithmVersion = attributionparity.GeneralLexicalPolicy
 )
 
 type attributionRunPublication struct {
@@ -194,7 +196,11 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	if err != nil {
 		return fail(err)
 	}
-	input := PortDecisionTranslation{Draft: draft, Trace: trace, Tasks: tasks, Evidence: evidence, ScopeID: scope, ScopeRevision: revision, ModelID: model, PromptVersion: portPromptVersion, AlgorithmVersion: portAlgorithmVersion, BatchContextID: batchContext}
+	algorithm := portAlgorithmVersion
+	if c.prepare.MatchingPolicy != "" {
+		algorithm = c.prepare.MatchingPolicy
+	}
+	input := PortDecisionTranslation{Draft: draft, Trace: trace, Tasks: tasks, Evidence: evidence, ScopeID: scope, ScopeRevision: revision, ModelID: model, PromptVersion: portPromptVersion, AlgorithmVersion: algorithm, BatchContextID: batchContext}
 	if len(cases) != 0 {
 		input.InvocationID = id
 		for _, candidate := range cases {

@@ -24,7 +24,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-type Inputs struct{ ActivityDB, Manifest, Graph, CohortStartUTC, CutoffUTC string }
+type Inputs struct{ ActivityDB, Manifest, Graph, CohortStartUTC, CutoffUTC, Policy string }
 type activity struct {
 	Alias, Event, Logical, Agent, UTC, Status string
 	Turn, Title, Repository, Branch           sql.NullString
@@ -564,7 +564,7 @@ func Run(in Inputs, out string) error {
 	if e = writeJSON(out+"/retrieval-frozen-v2.json", retr); e != nil {
 		return e
 	}
-	payload, trace, e := preflight(db, retr, in.Graph)
+	payload, trace, e := preflightWithPolicy(db, retr, in.Graph, in.Policy)
 	if e != nil {
 		return e
 	}

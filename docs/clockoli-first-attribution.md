@@ -110,7 +110,45 @@ its strict all-selected-sources contract. Task eligibility is not restricted by
 the seven-day AI-activity window; no timer or production time repository is
 written by this CLI command.
 
+Normal automatic sync uses the versioned `general-lexical-v3` admission policy;
+the explicit offline Python-port commands retain their frozen strict preflight.
+Recognized synthetic/machine instructions and wholly redacted content remain
+withheld. An exact reference still permits deterministic resolution only for
+an unambiguous direct instruction. Otherwise a ranked lexical seed with at
+least three overlapping non-stopword task-title terms and at least three
+retrieval terms may be sent to the inference provider even without an issue
+number, project name, matching repository, or overlapping tracked time.
+Temporal proximity alone never qualifies. Repository and time inform ranking.
+At most four non-deterministic task options per activity are retained. The model
+may select one, several, or none.
+This broader gate can transmit a bounded, sanitized excerpt from a genuine but
+ultimately unrelated conversation. The general-policy provider wire omits
+unrelated first/last chunks, preceding conversation context, native typed
+references, and repository/branch/title metadata after those signals have
+been used for local ranking. The provider receives only offered task aliases and display titles,
+relevant relationship edges and up to two relevant clauses (420 characters in
+total) per case. The local decision draft preserves canonical task identities
+and deterministic offers. Recognizable credentials and incidental links are
+redacted. The existing consent and local Codex adapter limitations still
+apply. Neither perfect redaction nor host isolation is guaranteed.
+
+Policy changes reopen automatic matching without resetting collector cursors,
+usage or manual decisions. Codex-only sync defers files without in-window user
+observations, known delegated sessions and oversized files. It tries up to 32
+independent sources on one validated snapshot, starting no further attempts
+after two minutes or the first nonempty result. Each attempt has its own
+64 MiB native mapping budget. Partial reports retain coverage gaps for retry.
+
+Schema 17 stores source ownership on versioned publications. When a complete
+replacement removes evidence, its publication is retired in the same transaction.
+The version advances once. Temporary unavailability leaves ownership intact.
+Legacy publications without any remaining owner proof stay inactive.
+
 ### Advanced batch workflow
+
+To reproduce automatic admission with a fixed snapshot and source inventory,
+use `attribution run --matching-policy general-lexical-v3` with the existing
+advanced run arguments. Omitting this option keeps the frozen policy.
 
 Prepare an owner-only `$CACHE_ROOT` and a separate private `$DB` directory; keep both, the export, native logs, source map, graph and keys outside Git. `$SOURCE_MAP` explicitly names each selected source (`{"C1":{"agent":"codex","source_path":"..."},"H1":{"agent":"hermes","native_session_id":"..."}}`). The sealed Hermes SQLite file is required only when the selected map contains a Hermes session. For Codex/Claude/OpenCode-only maps, omit `--hermes-state` entirely; the native stages do not open a synthetic empty database. A discovered but incomplete live Hermes state is not an absent source: automatic sync reports partial and retains it for retry rather than substituting an empty seal. Automatic selection reports incomplete sources separately; a selected source must prove completeness before its evidence reaches inference. The task URL comes from the validated complete export, not a title guess. Choose UTC millisecond bounds for the intended cohort. The graph is a private, explicitly reviewed `{"nodes":[],"edges":[]}` when no relationships are known.
 

@@ -104,7 +104,7 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	out.Reset()
 	diag.Reset()
 	gateCalled := false
-	if code := runAttributionRunScopedChecked(args[2:], &out, &diag, true, func() error {
+	if code := runAttributionRunScopedChecked(args[2:], &out, &diag, false, func() error {
 		gateCalled = true
 		return errors.New("synthetic source changed before publication")
 	}); code != 1 || !gateCalled || !strings.Contains(out.String(), `"state":"partial"`) {
@@ -131,7 +131,7 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	out.Reset()
 	diag.Reset()
 	gateChecks := 0
-	if code := runAttributionRunScopedChecked(args[2:], &out, &diag, true, func() error {
+	if code := runAttributionRunScopedChecked(args[2:], &out, &diag, false, func() error {
 		gateChecks++
 		if gateChecks == 1 {
 			return nil // source changes while the prepared result is translated
@@ -162,7 +162,7 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 		out.Reset()
 		diag.Reset()
 		checks := 0
-		code := runAttributionRunScopedChecked(args[2:], &out, &diag, true, func() error {
+		code := runAttributionRunScopedChecked(args[2:], &out, &diag, false, func() error {
 			checks++
 			if checks == 1 {
 				_, err := mutate.Exec(`UPDATE attribution_tasks SET revision=revision+1`)

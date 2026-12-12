@@ -20,7 +20,7 @@ import (
 // Completion files are immutable and create-once. Their names bind the time
 // snapshot, provider configuration, source cursor, and native session; a failed
 // run cannot claim completion, even when it offered no model cases.
-const automaticMatchingProgressVersion = "matching-progress-v1"
+const automaticMatchingProgressVersion = "matching-progress-v2-general-lexical"
 
 type automaticProgress struct {
 	root, context string

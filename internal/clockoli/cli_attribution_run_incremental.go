@@ -9,17 +9,16 @@ import (
 	"github.com/Clockoli/cli/internal/attributionprovider"
 )
 
-// The subset wire keeps the complete catalog and relationship graph. Every
-// case key therefore binds those provider-visible inputs, even when a task is
-// not offered or an edge does not touch an offered task. Only other cases may
-// change without invalidating this case.
+// Bind each compact case to its offered titles and relationship edges.
+// The frozen format retains its original whole-catalog cache contract.
 func incrementalCaseKeys(wire []byte) (map[string]string, error) {
 	cases, err := attributionprovider.ValidateBatchWire(wire)
 	if err != nil {
 		return nil, err
 	}
 	var payload struct {
-		Version           int             `json:"version"`
+		Version int `json:"version"`
+
 		Instruction       string          `json:"instruction"`
 		TaskCatalog       json.RawMessage `json:"task_catalog"`
 		TaskRelationships json.RawMessage `json:"task_relationships"`
@@ -36,7 +35,38 @@ func incrementalCaseKeys(wire []byte) (map[string]string, error) {
 		return nil, errors.New("invalid case count")
 	}
 	result := make(map[string]string, len(cases))
-	for _, c := range payload.Cases {
+	var projected map[string]any
+	var rawCases []any
+	if generalProjectedCatalog(payload.TaskCatalog) {
+		if json.Unmarshal(wire[len(attributionprovider.BatchPreamble):], &projected) != nil {
+			return nil, errors.New("invalid projected incremental wire")
+		}
+		rawCases, _ = projected["cases"].([]any)
+		if len(rawCases) != len(payload.Cases) {
+			return nil, errors.New("invalid projected cases")
+		}
+	}
+	for i, c := range payload.Cases {
+		catalog, relationships := payload.TaskCatalog, payload.TaskRelationships
+		if projected != nil {
+			one := make(map[string]any, len(projected))
+			for key, value := range projected {
+				one[key] = value
+			}
+			one["cases"] = []any{rawCases[i]}
+			minimal, err := generalProviderProjection(one)
+			if err != nil {
+				return nil, err
+			}
+			catalog, err = json.Marshal(minimal["task_catalog"])
+			if err != nil {
+				return nil, err
+			}
+			relationships, err = json.Marshal(minimal["task_relationships"])
+			if err != nil {
+				return nil, err
+			}
+		}
 		canonical, err := json.Marshal(struct {
 			Version           int
 			Instruction       string
@@ -44,7 +74,7 @@ func incrementalCaseKeys(wire []byte) (map[string]string, error) {
 			TaskOptions       []string
 			TaskCatalog       json.RawMessage
 			TaskRelationships json.RawMessage
-		}{payload.Version, payload.Instruction, c.Activity, c.TaskOptions, payload.TaskCatalog, payload.TaskRelationships})
+		}{payload.Version, payload.Instruction, c.Activity, c.TaskOptions, catalog, relationships})
 		if err != nil {
 			return nil, err
 		}

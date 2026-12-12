@@ -17,6 +17,7 @@ import (
 	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionparity"
 	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/internal/clockolitime"
@@ -45,6 +46,7 @@ func parseAttributionRun(args []string) (attributionRunFlags, bool) {
 	f.StringVar(&c.prepare.Destination, "destination", "", "time repository scope")
 	f.StringVar(&c.prepare.ActorKind, "actor-kind", "", "actor kind")
 	f.StringVar(&c.prepare.ActorID, "actor-id", "", "actor identity")
+	f.StringVar(&c.prepare.MatchingPolicy, "matching-policy", "", "optional automatic matching policy for a fixed-input replay")
 	f.StringVar(&c.prepare.CohortStartUTC, "cohort-start-utc", "", "explicit cohort start")
 	f.StringVar(&c.prepare.CutoffUTC, "cutoff-utc", "", "explicit exclusive UTC cutoff")
 	f.StringVar(&c.provider, "provider", "codex", "codex or test")
@@ -55,7 +57,7 @@ func parseAttributionRun(args []string) (attributionRunFlags, bool) {
 	f.BoolVar(&c.complete, "complete", false, "complete snapshot")
 	f.BoolVar(&c.prepare.AttestUnfiltered, "attest-unfiltered", false, "unfiltered complete export")
 	f.BoolVar(&c.acknowledge, "ack-codex-read-only-risk", false, "accept local Codex risk")
-	if f.Parse(args) != nil || f.NArg() != 0 || !c.complete || !c.prepare.AttestUnfiltered {
+	if f.Parse(args) != nil || f.NArg() != 0 || (c.prepare.MatchingPolicy != "" && c.prepare.MatchingPolicy != attributionparity.GeneralLexicalPolicy) || !c.complete || !c.prepare.AttestUnfiltered {
 		return c, false
 	}
 	for _, path := range []string{c.prepare.DB, c.prepare.Directory, c.prepare.SourceMap, c.prepare.IdentityKey, c.prepare.AliasKey, c.prepare.Graph, c.cacheRoot} {
@@ -197,6 +199,9 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 
 func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automatic bool, beforePublish func() error) int {
 	c, ok := parseAttributionRun(args)
+	if automatic {
+		c.prepare.MatchingPolicy = attributionparity.GeneralLexicalPolicy
+	}
 	if !ok {
 		fmt.Fprintln(diag, "Run requires an explicit complete attested local snapshot, selected source map, UTC cohort and private store/cache paths; selected Hermes requires a sealed state; Codex requires private v2 consent or reviewed input with risk acceptance")
 		return 2

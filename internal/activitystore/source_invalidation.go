@@ -38,6 +38,16 @@ func reconcileSourceObservations(ctx context.Context, tx *sql.Tx, sourceID strin
 		return errors.New("activitystore: source evidence comparison failed")
 	}
 	if difference != 0 {
+		// Both complete replacements and staged promotions arrive here after
+		// reinserting surviving observations. Never retire on a transient
+		// DELETE during replacement, or when only discovery status changed.
+		// Keep a monotonic version so old retries cannot undo the deletion.
+		if _, err := tx.ExecContext(ctx, `UPDATE reconciliation_publications AS p
+			SET retired=1,version=version+1,row_count=0
+			WHERE source_id=? AND retired=0 AND NOT EXISTS
+			 (SELECT 1 FROM observations o WHERE o.id=p.evidence_id AND o.source_id=p.source_id)`, sourceID); err != nil {
+			return errors.New("activitystore: publication retirement failed")
+		}
 		for _, table := range []string{"attribution_segments", "attribution_activities"} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE source_id=?`, sourceID); err != nil {
 				return errors.New("activitystore: source evidence invalidation failed")

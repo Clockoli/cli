@@ -32,7 +32,7 @@ type AttributionRunPreparation struct {
 	DB, Directory, StorageLogin, Destination, ActorKind, ActorID string
 	AttestUnfiltered                                             bool
 	SourceMap, IdentityKey, AliasKey, HermesState, Graph, Output string
-	CohortStartUTC, CutoffUTC                                    string
+	CohortStartUTC, CutoffUTC, MatchingPolicy                    string
 }
 
 type AttributionRunPrepared struct {
@@ -206,7 +206,7 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 		h.Write([]byte{0})
 		h.Write([]byte(r.Description))
 	}
-	for _, field := range []string{c.DB, c.Directory, c.StorageLogin, c.Destination, c.ActorKind, c.ActorID, c.CohortStartUTC, c.CutoffUTC} {
+	for _, field := range []string{c.DB, c.Directory, c.StorageLogin, c.Destination, c.ActorKind, c.ActorID, c.CohortStartUTC, c.CutoffUTC, c.MatchingPolicy} {
 		h.Write([]byte{0})
 		h.Write([]byte(field))
 	}
@@ -698,7 +698,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		return fail("manifest write failed")
 	}
 	var output, diagnostic bytes.Buffer
-	if runAttributionPortPrepareScoped([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true) != 0 {
+	if runAttributionPortPrepareScoped([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--matching-policy", c.MatchingPolicy, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true) != 0 {
 		return fail("port preparation incomplete")
 	}
 	var summary struct {

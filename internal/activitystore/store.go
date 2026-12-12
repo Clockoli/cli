@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 16
+const schemaVersion = 17
 
 type Options struct {
 	ConfigDir string
@@ -1065,6 +1065,36 @@ func (s *Store) migrate(ctx context.Context) error {
 			if _, e = tx.ExecContext(ctx, q); e != nil {
 				return errors.New("activitystore: reconciliation source migration failed")
 			}
+		}
+	}
+	if v < 17 {
+		// Publication ownership must survive both observation replacement and
+		// the source-change trigger that removes derived decisions. An orphan
+		// without either proof stays unowned and inactive, never guessed.
+		var columns int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('reconciliation_publications') WHERE name IN ('source_id','retired')`).Scan(&columns); e != nil || columns == 1 {
+			return errors.New("activitystore: incomplete publication ownership schema")
+		}
+		if columns == 0 {
+			for _, q := range []string{
+				`ALTER TABLE reconciliation_publications ADD COLUMN source_id TEXT`,
+				`ALTER TABLE reconciliation_publications ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))`,
+				`UPDATE reconciliation_publications AS p SET source_id=coalesce(
+					(SELECT min(d.source_id) FROM reconciliation_decisions d WHERE d.scope_id=p.scope_id AND d.evidence_id=p.evidence_id AND d.algorithm_version=p.algorithm_version AND d.model_id=p.model_id AND d.prompt_version=p.prompt_version HAVING count(DISTINCT d.source_id)=1),
+					(SELECT o.source_id FROM observations o WHERE o.id=p.evidence_id))`,
+				`UPDATE reconciliation_publications AS p SET retired=1, version=version+1,row_count=0 WHERE NOT EXISTS (SELECT 1 FROM observations o WHERE o.id=p.evidence_id AND o.source_id=p.source_id)`,
+				`DELETE FROM reconciliation_decisions AS d WHERE NOT EXISTS (SELECT 1 FROM observations o WHERE o.id=d.evidence_id AND o.source_id=d.source_id)`,
+			} {
+				if _, e = tx.ExecContext(ctx, q); e != nil {
+					return errors.New("activitystore: publication ownership migration failed")
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_reconciliation_publication_source ON reconciliation_publications(source_id,retired,scope_id,algorithm_version,model_id,prompt_version,evidence_id)`); e != nil {
+			return errors.New("activitystore: publication owner index failed")
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=17`); e != nil {
+			return errors.New("activitystore: publication ownership migration failed")
 		}
 	}
 	var verifier string

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Clockoli/cli/internal/attributioncorpus"
 	"github.com/Clockoli/cli/internal/attributionnative"
+	"github.com/Clockoli/cli/internal/attributionparity"
 	"github.com/Clockoli/cli/internal/attributionsource"
 )
 
@@ -70,9 +71,10 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 	manifest := flags.String("manifest", "", "task cohort")
 	graph := flags.String("graph", "", "retrospective relationships")
 	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound for retrieval")
+	policy := flags.String("matching-policy", "", "versioned matching policy (internal)")
 	cutoff := flags.String("cutoff-utc", "", "UTC exclusive upper bound for source and retrieval")
 	output := flags.String("output", "", "new private output directory")
-	if flags.Parse(args) != nil || flags.NArg() != 0 {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *policy != "" && (!automatic || *policy != attributionparity.GeneralLexicalPolicy) {
 		fmt.Fprintln(stderr, "Invalid port-prepare arguments")
 		return 2
 	}
@@ -202,9 +204,10 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		}
 	}
 	// This reuses the single tested request writer; it invokes no model.
-	return runAttributionPortOffline([]string{
+	return runAttributionPortOfflineScoped([]string{
+		"--matching-policy", *policy,
 		"--activity-db", activity, "--manifest", *manifest,
 		"--graph", *graph, "--output", filepath.Join(*output, "batch"),
 		"--cohort-start-utc", *cohortStart, "--cutoff-utc", *cutoff,
-	}, stdout, stderr)
+	}, stdout, stderr, automatic)
 }

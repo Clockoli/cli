@@ -258,6 +258,57 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		}
 		defer progress.close()
 	}
+	batch := automaticAttributionBatch{
+		transport: t, root: root, collected: collected, selected: selected, diag: diag, flags: c,
+		graph: graph, state: state, model: model, executable: executable, progressScope: progressScope,
+		checkHermesAbsence: selected["hermes"] && len(hermesSources) == 0,
+	}
+	if progress != nil && len(selected) == 1 && selected["codex"] {
+		// Collector completion is not matching completion. Sources without
+		// observations in this activity window stay explicitly deferred; do
+		// not spend a native-mapper slot or write a permanent done marker.
+		matchingAllowed, noWindow, err := automaticWindowSourceSchedule(context.Background(), progress, allowed, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
+		if err != nil {
+			return partial("source_selection_changed")
+		}
+		deferred += noWindow
+		if len(matchingAllowed) == 0 {
+			return automaticIdleDeferredSyncReport(out, deferred, "sources_deferred_retryable")
+		}
+
+		return automaticCodexPasses(out, matchingAllowed, progress, deferred, func(key string, pending int, output io.Writer) int {
+			scope := map[string]bool{key: true}
+			one := &automaticProgress{root: progress.root, context: progress.context, store: progress.store, sourceInputs: map[string]string{key: progress.sourceInputs[key]}, fingerprints: map[string]string{key: progress.fingerprints[key]}}
+			return batch.run(pending, output, one, scope, key)
+		})
+	}
+	return batch.run(deferred, out, progress, allowed, "")
+}
+
+type automaticAttributionBatch struct {
+	transport                             clockolitime.TransportSnapshot
+	collected                             collectionReport
+	selected                              map[string]bool
+	diag                                  io.Writer
+	flags                                 attributionRunFlags
+	root, graph, state, model, executable string
+	progressScope                         []any
+	checkHermesAbsence                    bool
+}
+
+func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress *automaticProgress, allowed map[string]bool, only string) int {
+	t, root, collected, selected, diag, c := batch.transport, batch.root, batch.collected, batch.selected, batch.diag, batch.flags
+	graph, state, model, executable, progressScope := batch.graph, batch.state, batch.model, batch.executable, batch.progressScope
+
+	// Only a known pre-provider, single-source failure is safe to skip.
+	// Never infer that a provider was idle from a missing call count.
+	beforeRun := true
+	partial := func(reason string) int {
+		if beforeRun && only != "" && (reason == "source_map_changed" || reason == "source_map_incomplete" || reason == "source_selection_changed") {
+			return automaticIdleDeferredSyncReport(out, -1, "sources_deferred_retryable")
+		}
+		return attributionResult(out, diag, attributionSyncReport("partial", reason), 1)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), automaticSourceMapDeadline)
 	defer cancel()
 	// Completion markers, not a UTC-day shift, advance the backlog after a
@@ -328,7 +379,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			}
 		}
 		if len(empty) != 0 {
-			again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+			again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 			if e != nil || !reflect.DeepEqual(again, allowed) || !automaticClaudeOwnershipCurrent(progress, allowed, nil, selected["claude"] && !claudeOwnershipBlocked) || progress.commit(empty) != nil {
 				return partial("source_selection_changed")
 			}
@@ -338,7 +389,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		}
 	}
 	if err == nil && len(inventory) == 0 && deferred == 0 && progress != nil && len(allowed) != 0 {
-		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
@@ -371,7 +422,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		state = ""
 	}
 	if len(collected.Harnesses) != 0 {
-		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
@@ -402,7 +453,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	c.codexExecutable = executable
 	c.codexModel = model
 	args := []string{"--db", c.prepare.DB, "--directory", c.prepare.Directory, "--source-map", c.prepare.SourceMap, "--identity-key", c.prepare.IdentityKey, "--alias-key", c.prepare.AliasKey, "--graph", c.prepare.Graph, "--cache-root", c.cacheRoot, "--storage-login", c.prepare.StorageLogin, "--destination", c.prepare.Destination, "--actor-kind", c.prepare.ActorKind, "--actor-id", c.prepare.ActorID, "--cohort-start-utc", c.prepare.CohortStartUTC, "--cutoff-utc", c.prepare.CutoffUTC, "--complete", "--attest-unfiltered", "--provider", "codex", "--codex-executable", c.codexExecutable, "--codex-model", c.codexModel}
-	if state == "" && selected["hermes"] && len(hermesSources) == 0 {
+	if state == "" && batch.checkHermesAbsence {
 		again, e := ai.LocalHermesSQLiteSources(context.Background())
 		if e != nil || len(again) != 0 {
 			return partial("hermes_discovery_changed")
@@ -412,7 +463,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		args = append(args, "--hermes-state", state)
 	}
 	if len(collected.Harnesses) != 0 {
-		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
@@ -444,12 +495,13 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		claudeInInventory = claudeInInventory || entry.Agent == "claude"
 	}
 	var result bytes.Buffer
+	beforeRun = false
 	code := runAttributionRunScopedChecked(args, &result, diag, true, func() error {
 		// Advanced run publishes before returning. The collector cursor may
 		// still name old bytes if a selected Codex/Claude file changed during
 		// inference, so recheck physical sources at this boundary as well.
 		if len(collected.Harnesses) != 0 {
-			again, _, err := automaticSelectedCursors(context.Background(), root, collected, selected)
+			again, _, err := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 			if err != nil || !reflect.DeepEqual(again, allowed) {
 				return errAutomaticSourceMap
 			}
@@ -488,7 +540,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		if progress == nil || !automaticFrozenSourceMap(context.Background(), progress, inventory) {
 			return partial("source_map_changed")
 		}
-		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
@@ -511,6 +563,16 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			fresh.close()
 			return partial("source_map_changed")
 		}
+		if len(selected) == 1 && selected["codex"] {
+			// An empty cohort proves nothing about historical publications or
+			// deleted evidence. Never complete this source through the fallback.
+			fresh.close()
+			pending := deferred
+			if pending >= 0 {
+				pending += len(inventory)
+			}
+			return automaticIdleDeferredSyncReport(out, pending, "sources_deferred_retryable")
+		}
 		if !automaticClaudeOwnershipCurrent(progress, allowed, inventory, claudeInInventory) {
 			fresh.close()
 			return partial("source_selection_changed")
@@ -530,7 +592,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		return code
 	}
 	if progress != nil {
-		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected)
+		again, _, e := automaticSelectedCursors(context.Background(), root, collected, selected, only)
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
@@ -607,7 +669,7 @@ func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attribut
 	// LoadTransport still verifies the exact head before reporting complete.
 	repository := t.Repository
 	repository.HeadSHA = ""
-	return []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, portAlgorithmVersion, portPromptVersion}
+	return []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, generalLexicalAlgorithmVersion, portPromptVersion}
 }
 
 func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string) int {
@@ -660,7 +722,7 @@ func automaticExactDeferredCount(deferred int) *int {
 }
 
 // A readable source map is not proof that each source was collected completely.
-func automaticSelectedCursors(ctx context.Context, root string, report collectionReport, selected map[string]bool) (map[string]bool, int, error) {
+func automaticSelectedCursors(ctx context.Context, root string, report collectionReport, selected map[string]bool, only ...string) (map[string]bool, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	allowed := map[string]bool{}
@@ -701,6 +763,9 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 			deferred += item.Sources - len(sources)
 		}
 		for _, source := range sources {
+			if len(only) > 0 && only[0] != "" && source.Harness+"\x00"+source.Path != only[0] {
+				continue
+			}
 			id, e := store.SourceID(source.Harness, source.Type, source.Path)
 			if e != nil {
 				return nil, 0, e

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionparity"
 	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -30,6 +31,7 @@ type incrementalEntry struct {
 }
 type incrementalIndex struct {
 	Workspace, WireSHA, ScopeID, Model, Prompt, DB, ProviderSource string
+	Policy                                                         string `json:",omitempty"`
 	Entries                                                        map[string]incrementalEntry
 	// The exact original invocation, including its measured usage and every
 	// offered choice, is required before any entry may be reused.
@@ -214,7 +216,7 @@ func incrementalSave(root string, p *attributionRunPublication, prepared Attribu
 	if err != nil {
 		return err
 	}
-	index := incrementalIndex{Workspace: prepared.Workspace, ScopeID: p.input.ScopeID, Model: p.model, Prompt: portPromptVersion, DB: prepared.DB, ProviderSource: p.providerSource, Entries: map[string]incrementalEntry{}}
+	index := incrementalIndex{Workspace: prepared.Workspace, ScopeID: p.input.ScopeID, Model: p.model, Prompt: portPromptVersion, Policy: p.input.AlgorithmVersion, DB: prepared.DB, ProviderSource: p.providerSource, Entries: map[string]incrementalEntry{}}
 	stored, ok, err := p.store.ReadAttributionBatch(context.Background(), p.query)
 	if err != nil || !ok {
 		return errors.New("original incremental invocation unavailable")
@@ -385,7 +387,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 				continue
 			}
 			var old incrementalIndex
-			if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
+			if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || old.Policy != p.input.AlgorithmVersion && !(old.Policy == "" && p.input.AlgorithmVersion == portAlgorithmVersion) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
 				continue
 			}
 			signature := old.Seal
@@ -515,7 +517,8 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 // remove the cases already validated against the same decision inputs.
 func incrementalWire(wire []byte, fresh map[string]bool) ([]byte, error) {
 	var body struct {
-		Version           int               `json:"version"`
+		Version int `json:"version"`
+
 		Instruction       string            `json:"instruction"`
 		TaskCatalog       json.RawMessage   `json:"task_catalog"`
 		TaskRelationships json.RawMessage   `json:"task_relationships"`
@@ -535,6 +538,33 @@ func incrementalWire(wire []byte, fresh map[string]bool) ([]byte, error) {
 		if fresh[item.ID] {
 			chosen = append(chosen, raw)
 		}
+	}
+	if generalProjectedCatalog(body.TaskCatalog) {
+		var full map[string]any
+		if err := json.Unmarshal(wire[len(attributionprovider.BatchPreamble):], &full); err != nil {
+			return nil, err
+		}
+		selected := []any{}
+		for _, item := range chosen {
+			var decoded any
+			if err := json.Unmarshal(item, &decoded); err != nil {
+				return nil, err
+			}
+			selected = append(selected, decoded)
+		}
+		full["cases"] = selected
+		minimal, err := generalProviderProjection(full)
+		if err != nil {
+			return nil, err
+		}
+		result, err := attributionparity.SerializeBatch([]byte(attributionprovider.BatchPreamble), minimal)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := attributionprovider.ValidateBatchWire(result); err != nil {
+			return nil, err
+		}
+		return result, nil
 	}
 	partial, err := json.Marshal(struct {
 		Version           int               `json:"version"`

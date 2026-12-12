@@ -2,6 +2,7 @@ package attributionparity
 
 import (
 	"database/sql"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,6 +17,11 @@ var synthetic = regexp.MustCompile(`(?i)^\s*(?:\[IMPORTANT:|\[INTERNAL NOTIFICAT
 var machine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:|\+\s+(?:export|token=|source=|set\s+-)|Waiting for the cluster test|\{\s*"(?:card|data|results)"\s*:)`)
 var localPath = regexp.MustCompile(`(?i)(?:file://)?/(?:Users|home|private|var|tmp|opt|root|Volumes)/(?:[^\s,;"<>\]\)]+)`)
 var privateRepo = regexp.MustCompile(`(?i)\bmanticoresoftware/clockoli-data\b`)
+var recognizableSecret = regexp.MustCompile(`(?i)(?:\bauthorization:\s*bearer\s+|\b(?:api[_-]?key|access[_-]?token|secret|password|token)["']?\s*[:=]\s*)(?:"[^"]*"?|'[^']*'?|[^\s,;"<>]+)|\b(?:gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{16,})\b`)
+var wireLink = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
+var wireEmail = regexp.MustCompile(`(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
+var generatedContext = regexp.MustCompile(`(?i)^\s*(?:context:|(?:итог|summary)[\s\\]+(?:цель|goal)(?:[\s:]|$)|#{2,}\s*(?:code notes|note \d+)|<environment_context>|You are a bounded task-attribution classifier|SUPPLIED JSON DATA:)|<!--\s*air-session-note|clockoli-(?:attribution|automatic-replay|ai-attribution-product-plan)|Clockoli.{0,40}(?:attribution (?:classifier|evaluation|development)|phase 4)`)
+var wireClause = regexp.MustCompile(`[.!?;\n]+(?:\s+|$)`)
 var continuation = regexp.MustCompile(`(?i)^\s*(?:ок\b|давай\b|продолж|сделай\b|исправь\b|посмотри\b|проверь\b|fix\b|continue\b|proceed\b|implement\s+the\s+proposed)`)
 
 func russianContinuation(text string) bool {
@@ -37,6 +43,13 @@ func russianContinuation(text string) bool {
 func scrub(s string) string {
 	return localPath.ReplaceAllString(privateRepo.ReplaceAllString(s, "[private repository omitted]"), "[private_path omitted]")
 }
+func scrubGeneral(s string) string {
+	return wireEmail.ReplaceAllString(wireLink.ReplaceAllString(recognizableSecret.ReplaceAllString(scrub(s), "[credential omitted]"), "[link omitted]"), "[email omitted]")
+}
+
+// GeneralProviderDisplayTitle is the final transport boundary for task titles.
+// Local canonical task identities are never derived from its redacted value.
+func GeneralProviderDisplayTitle(title string) string { return scrubGeneral(title) }
 func exactDecision(text, url string, refs []string) string {
 	seen := stringSet(refs)
 	if !seen[url] || len(seen) > 1 || !strings.Contains(text, url) {
@@ -107,6 +120,68 @@ func salient(chunks []string, terms map[string]bool, limit int) ([]string, bool)
 	return out, partial
 }
 
+// A general lexical match may occur in the middle of a user turn. Do not
+// transmit the unrelated first/last segments retained by frozen parity.
+func salientGeneral(chunks []string, terms map[string]bool, limit int) ([]string, bool) {
+	// Rank only text that can actually appear on the wire. A link or IDE
+	// attachment may match locally but is never a user instruction.
+	type excerpt struct {
+		text string
+		hits map[string]bool
+	}
+	var candidates []excerpt
+	seen := map[string]bool{}
+	clauses := 0
+	for _, chunk := range chunks {
+		if generatedContext.MatchString(chunk) {
+			clauses++
+			continue
+		}
+		for _, part := range wireClause.Split(scrubGeneral(chunk), -1) {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			clauses++
+			if seen[part] || utf8.RuneCountInString(part) > limit {
+				continue
+			}
+			seen[part] = true
+			hits := words(part)
+			for word := range hits {
+				if !terms[word] || word == "omitted" || word == "link" || word == "credential" {
+					delete(hits, word)
+				}
+			}
+			if len(hits) > 0 {
+				candidates = append(candidates, excerpt{part, hits})
+			}
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return len(candidates[i].hits) > len(candidates[j].hits) })
+	var out []string
+	for _, item := range candidates {
+		if len(out) == 2 {
+			break
+		}
+		if len(item.hits) == 1 {
+			// A strong admitted request may distribute its terms across
+			// sentences. Only send singles as a pair with distinct evidence.
+			if len(candidates[0].hits) > 1 || len(out) > 0 && intersection(candidates[0].hits, item.hits) != 0 {
+				continue
+			}
+		}
+		if n := utf8.RuneCountInString(item.text); n <= limit {
+			out = append(out, item.text)
+			limit -= n
+		}
+	}
+	if len(out) == 1 && len(candidates[0].hits) == 1 {
+		return nil, true
+	}
+	return out, len(out) < clauses
+}
+
 // batchMetadata retains all validated offers (including deterministic pairs)
 // and only relationships incident to model options. A second-hop edge does
 // not make an unrelated task relevant to the provider.
@@ -146,7 +221,16 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 	return tasks, edges
 }
 
+const GeneralLexicalPolicy = "general-lexical-v3"
+
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
+	return preflightWithPolicy(db, retr, graphPath, "")
+}
+
+func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy string) (map[string]any, map[string]any, error) {
+	if policy != "" && policy != GeneralLexicalPolicy {
+		return nil, nil, fmt.Errorf("unknown matching policy")
+	}
 	// Retrieval is cohort-bounded, but predecessor lookup must use the same
 	// bounds even when a reused activity index contains older session rows.
 	bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string)
@@ -202,7 +286,7 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 			projectMention := project != "" && strings.Contains(strings.ToLower(text), project)
 			metaRelated := h["repository_hint"].(bool) || h["branch_hint"].(bool)
 			explicit := h["explicit_reference"].(bool)
-			if synthetic.MatchString(text) || machine.MatchString(text) {
+			if synthetic.MatchString(text) || machine.MatchString(text) || policy == GeneralLexicalPolicy && generatedContext.MatchString(text) {
 				pruned["synthetic_or_machine_output_not_direct_instruction"]++
 				continue
 			}
@@ -212,7 +296,14 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 				continue
 			}
 			relatedEnough := explicit || (metaRelated && h["term_overlap"].(int) >= 1) || (strongTitle && (projectMention || h["title_overlap"].(int) >= 2) && h["term_overlap"].(int) >= 3)
-			if r.Repository.Valid && !metaRelated && !explicit && !(projectMention && strongTitle && h["term_overlap"].(int) >= 4) {
+			if policy == GeneralLexicalPolicy {
+				// Direct-user lexical agreement does not need a repository,
+				// project or temporal match. Keep independently supported
+				// repository/title evidence, but never treat a mismatch as a veto.
+				// Slugs do not establish identity.
+				relatedEnough = relatedEnough ||
+					(h["lexical_seed_rank"] != nil && h["term_overlap"].(int) >= 3 && intersection(words(wireLink.ReplaceAllString(title, "")), words(wireLink.ReplaceAllString(text, ""))) >= 3)
+			} else if r.Repository.Valid && !metaRelated && !explicit && !(projectMention && strongTitle && h["term_overlap"].(int) >= 4) {
 				relatedEnough = false
 			}
 			if !relatedEnough {
@@ -238,8 +329,26 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 			if offers[a] == nil {
 				offers[a] = map[string]any{}
 			}
-			offers[a][task] = map[string]any{"status": status, "rank": h["rank"], "evidence": evidence}
+			entry := map[string]any{"status": status, "rank": h["rank"], "evidence": evidence}
+			if policy == GeneralLexicalPolicy {
+				entry["score"] = h["score"]
+			}
+			offers[a][task] = entry
 			counts["eligible_pairs"]++
+		}
+	}
+	if policy == GeneralLexicalPolicy {
+		boundGeneralOffers(offers)
+		counts["eligible_pairs"], counts["model_pairs"], counts["deterministic_pairs"] = 0, 0, 0
+		for _, byTask := range offers {
+			for _, raw := range byTask {
+				counts["eligible_pairs"]++
+				if raw.(map[string]any)["status"] == "deterministic" {
+					counts["deterministic_pairs"]++
+				} else {
+					counts["model_pairs"]++
+				}
+			}
 		}
 	}
 	counts["eligible_unique_activities"] = len(offers)
@@ -274,8 +383,32 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 		}
 		chunks := stringsJSON(r.Chunks)
 		snippets, partial := salient(chunks, terms, 1250)
+		if policy == GeneralLexicalPolicy {
+			titleTerms := map[string]bool{}
+			for _, task := range remaining {
+				for word := range words(wireLink.ReplaceAllString(tasks[task].(map[string]any)["title"].(string), "")) {
+					titleTerms[word] = true
+				}
+			}
+			snippets, partial = salientGeneral(chunks, titleTerms, 420)
+			if len(snippets) == 0 {
+				// Do not leave phantom model offers in the private trace.
+				// Translation requires a case for every non-deterministic offer.
+				for _, task := range remaining {
+					delete(taskmap, task)
+				}
+				counts["eligible_pairs"] -= len(remaining)
+				counts["model_pairs"] -= len(remaining)
+				if len(taskmap) == 0 {
+					delete(offers, a)
+					counts["eligible_unique_activities"]--
+				}
+				pruned["no_relevant_excerpt_for_provider"]++
+				continue
+			}
+		}
 		prior := []any{}
-		if utf8.RuneCountInString(strings.Join(chunks, " ")) < 180 || continuation.MatchString(strings.Join(chunks, " ")) || russianContinuation(strings.Join(chunks, " ")) {
+		if policy != GeneralLexicalPolicy && (utf8.RuneCountInString(strings.Join(chunks, " ")) < 180 || continuation.MatchString(strings.Join(chunks, " ")) || russianContinuation(strings.Join(chunks, " "))) {
 			previous := stringsJSON(r.Prior)
 			if len(previous) > 2 {
 				previous = previous[len(previous)-2:]
@@ -299,7 +432,13 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 		for _, s := range snippets {
 			cleanSnippets = append(cleanSnippets, scrub(s))
 		}
-		cases = append(cases, map[string]any{"case_id": a, "task_options": remaining, "activity": map[string]any{"agent": r.Agent, "utc": r.UTC, "logical_session_alias": r.Logical, "native_status": r.Status, "native_turn_alias": null(r.Turn), "repository": null(r.Repository), "branch": scrub(value(r.Branch)), "source_title": scrub(value(r.Title)), "typed_refs": stringsJSON(r.Refs), "direct_user_segments": cleanSnippets, "preceding_user_context": prior, "partial": r.Partial != 0 || partial}})
+		repository, branch, sourceTitle := null(r.Repository), scrub(value(r.Branch)), scrub(value(r.Title))
+		refs := stringsJSON(r.Refs)
+		if policy == GeneralLexicalPolicy {
+			// Ranking used this metadata already; it need not leave the host.
+			repository, branch, sourceTitle, refs = nil, "", "", []string{}
+		}
+		cases = append(cases, map[string]any{"case_id": a, "task_options": remaining, "activity": map[string]any{"agent": r.Agent, "utc": r.UTC, "logical_session_alias": r.Logical, "native_status": r.Status, "native_turn_alias": null(r.Turn), "repository": repository, "branch": branch, "source_title": sourceTitle, "typed_refs": refs, "direct_user_segments": cleanSnippets, "preceding_user_context": prior, "partial": r.Partial != 0 || partial}})
 		counts["provider_cases"]++
 		if r.Partial != 0 || partial {
 			counts["partial_provider_cases"]++
@@ -318,7 +457,11 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 		if strings.Contains(url, "/issues/") {
 			kind = "issue"
 		}
-		catalog = append(catalog, map[string]any{"id": task, "title": scrub(info["title"].(string)), "url": url, "kind": kind, "description_excerpt": scrub(truncateRunes(info["description_retrieval_only"].(string), 900)), "description_retrospective": true})
+		sanitize := scrub
+		if policy == GeneralLexicalPolicy {
+			sanitize = scrubGeneral
+		}
+		catalog = append(catalog, map[string]any{"id": task, "title": sanitize(info["title"].(string)), "url": url, "kind": kind, "description_excerpt": sanitize(truncateRunes(info["description_retrieval_only"].(string), 900)), "description_retrospective": true})
 	}
 	var graph graphData
 	if e = readJSON(graphPath, &graph); e != nil {
@@ -345,6 +488,45 @@ func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]an
 	if bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string); bounds[0] != frozenCohortStart || bounds[1] != frozenCutoff {
 		trace["policy"] = "Caller-bounded activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"
 	}
+	if policy == GeneralLexicalPolicy {
+		trace["policy"] = GeneralLexicalPolicy
+		trace["candidate_budget_per_activity"] = 4
+	}
 	catalog, relationships = batchMetadata(catalog, relationships, cases, offers)
 	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": instruction}, trace, nil
+}
+
+// Keep deterministic references while bounding uncertain offers before the
+// provider draft. Retrieval score is evidence, not a confirmation threshold.
+func boundGeneralOffers(offers map[string]map[string]any) {
+	for _, byTask := range offers {
+		type candidate struct {
+			id    string
+			rank  int
+			score float64
+		}
+		list := make([]candidate, 0, len(byTask))
+		for id, raw := range byTask {
+			v := raw.(map[string]any)
+			if v["status"] == "deterministic" {
+				continue
+			}
+			rank, _ := v["rank"].(int)
+			score, _ := v["score"].(float64)
+			list = append(list, candidate{id, rank, score})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			x, y := list[i], list[j]
+			if x.score != y.score {
+				return x.score > y.score
+			}
+			if x.rank != y.rank {
+				return x.rank < y.rank
+			}
+			return x.id < y.id
+		})
+		for _, item := range list[min(4, len(list)):] {
+			delete(byTask, item.id)
+		}
+	}
 }
