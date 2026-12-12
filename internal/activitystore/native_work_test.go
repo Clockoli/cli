@@ -184,6 +184,16 @@ func TestNativeCodexCumulativeNeedsUniqueOwnerAndPriorSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(1)
+	// Desktop compaction can project a different thread snapshot between
+	// two ordinary token_count events. It cannot be a delta or a baseline.
+	var source string
+	if err := s.db.QueryRow("SELECT source_id FROM usage_events LIMIT 1").Scan(&source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO usage_events SELECT ?,source_id,session_id,turn_id,timestamp_ms,semantics,500,300,40,7,scope_id,scope_kind,20,NULL FROM usage_events WHERE ordinal=45`, s.ScopedID("usage", source, "20", "compacted", "")); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
 	if _, err := s.db.Exec("UPDATE usage_events SET input_tokens=1 WHERE ordinal=45"); err != nil {
 		t.Fatal(err)
 	}

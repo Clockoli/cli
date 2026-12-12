@@ -281,7 +281,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			return nil, e
 		}
 		if agent == "codex" && semantics.String == "cumulative" {
-			ok, err := codexIncrement(ctx, tx, usage.String, &in, &cached, &write, &output, &reason)
+			ok, err := s.codexIncrement(ctx, tx, usage.String, &in, &cached, &write, &output, &reason)
 			if err != nil {
 				return nil, err
 			}
@@ -470,20 +470,42 @@ func (s *Store) WorkSamples(ctx context.Context, scope string, lo, hi int64) ([]
 // Never charge an owner's lifetime total to its first observed turn. A
 // missing baseline, owner shared with a fork, mixed counter sequence or
 // reset leaves this measurement unknown.
-func codexIncrement(ctx context.Context, tx *sql.Tx, id string, in, cached, write, output, reason *sql.NullInt64) (bool, error) {
+func (s *Store) codexIncrement(ctx context.Context, tx *sql.Tx, id string, in, cached, write, output, reason *sql.NullInt64) (bool, error) {
 	var prev [5]sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT p.input_tokens,p.cached_tokens,p.cache_write_tokens,p.output_tokens,p.reasoning_tokens
+	rows, err := tx.QueryContext(ctx, `SELECT u.source_id,u.ordinal,p.id,p.ordinal,p.input_tokens,p.cached_tokens,p.cache_write_tokens,p.output_tokens,p.reasoning_tokens
  FROM usage_events u JOIN usage_events p ON p.scope_kind='owner' AND p.scope_id=u.scope_id
  AND p.source_id=u.source_id AND p.session_id=u.session_id AND p.ordinal<u.ordinal AND p.timestamp_ms<=u.timestamp_ms
  WHERE u.id=? AND NOT EXISTS(SELECT 1 FROM usage_events f WHERE f.scope_kind='owner' AND f.scope_id=u.scope_id
  AND (f.source_id<>u.source_id OR f.session_id<>u.session_id OR f.semantics<>'cumulative'
  OR (f.ordinal<u.ordinal AND f.timestamp_ms>u.timestamp_ms)))
- ORDER BY p.ordinal DESC LIMIT 1`, id).Scan(&prev[0], &prev[1], &prev[2], &prev[3], &prev[4])
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+ ORDER BY p.ordinal DESC`, id)
 	if err != nil {
 		return false, err
+	}
+	defer rows.Close()
+	// A desktop compaction record projects a transient context snapshot.
+	// It is neither a billable increment nor a baseline for the next one.
+	// Use the collector's immutable record identity, never a size heuristic.
+	found := false
+	for rows.Next() {
+		var source, previous string
+		var currentN, previousN int64
+		if err := rows.Scan(&source, &currentN, &previous, &previousN, &prev[0], &prev[1], &prev[2], &prev[3], &prev[4]); err != nil {
+			return false, err
+		}
+		compacted := func(offset int64) string {
+			return s.ScopedID("usage", source, strconv.FormatInt(offset, 10), "compacted", "")
+		}
+		if id == compacted(currentN) {
+			return false, nil
+		}
+		if previous != compacted(previousN) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false, rows.Err()
 	}
 	for i, v := range []*sql.NullInt64{in, cached, write, output, reason} {
 		if !v.Valid || !prev[i].Valid {
