@@ -55,6 +55,7 @@ type TimeHarnessReport struct {
 	Assigned     int64  `json:"assigned"`
 }
 type TimeReport struct {
+	HumanSource                 string              `json:"human_source,omitempty"`
 	AIWork                      *TaskWorkReport     `json:"ai_work,omitempty"`
 	HumanTimeMS                 int64               `json:"human_time_ms"`
 	Harnesses                   []TimeHarnessReport `json:"harnesses"`

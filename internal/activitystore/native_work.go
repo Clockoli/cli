@@ -562,10 +562,26 @@ func (r *TimeReport) ApplyHumanSnapshot(totals map[string]int64) {
 	if r.AIWork == nil {
 		return
 	}
+	matched := false
 	for id, t := range r.AIWork.Tasks {
 		if n, ok := totals[id]; ok {
 			t.Human = &n
 			t.HumanSource = "local_bridge"
+			matched = true
 		}
+	}
+	// Legacy MVP scopes have their own aggregate. In a semantic-only
+	// installation avoid displaying the empty legacy projection as zero
+	// human work. Bind the bridge to an actual scoped task first.
+	if matched && r.ScopeCount == 0 {
+		var total int64
+		for _, ms := range totals {
+			if ms < 0 || ms > math.MaxInt64-total {
+				return
+			}
+			total += ms
+		}
+		r.HumanTimeMS = total
+		r.HumanSource = "local_bridge"
 	}
 }

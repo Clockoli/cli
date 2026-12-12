@@ -287,7 +287,20 @@ func TestHumanOverlayKeepsUnrelatedScopes(t *testing.T) {
 	old := int64(5)
 	r := TimeReport{AIWork: &TaskWorkReport{Tasks: map[string]*NativeWork{"task": {Human: &old}, "other": {Human: &old}}}}
 	r.ApplyHumanSnapshot(map[string]int64{"task": 15, "unmatched": 33})
-	if len(r.AIWork.Tasks) != 2 || *r.AIWork.Tasks["task"].Human != 15 || *r.AIWork.Tasks["other"].Human != 5 || r.AIWork.Tasks["task"].HumanSource != "local_bridge" {
+	if r.HumanTimeMS != 48 || r.HumanSource != "local_bridge" || len(r.AIWork.Tasks) != 2 || *r.AIWork.Tasks["task"].Human != 15 || *r.AIWork.Tasks["other"].Human != 5 || r.AIWork.Tasks["task"].HumanSource != "local_bridge" {
 		t.Fatal("incorrect human snapshot overlay")
+	}
+}
+
+func TestNoLiveHumanAggregateAcrossScopes(t *testing.T) {
+	r := TimeReport{HumanTimeMS: 7, AIWork: &TaskWorkReport{Tasks: map[string]*NativeWork{"a": {}}}}
+	r.ApplyHumanSnapshot(map[string]int64{"b": 30})
+	if r.HumanTimeMS != 7 || r.HumanSource != "" {
+		t.Fatal("unrelated bridge")
+	}
+	r.ScopeCount = 1
+	r.ApplyHumanSnapshot(map[string]int64{"a": 20})
+	if r.HumanTimeMS != 7 || r.HumanSource != "" || *r.AIWork.Tasks["a"].Human != 20 {
+		t.Fatal("replaced legacy projection")
 	}
 }

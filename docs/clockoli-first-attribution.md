@@ -118,8 +118,8 @@ its strict all-selected-sources contract. Task eligibility is not restricted by
 the seven-day AI-activity window; no timer or production time repository is
 written by this CLI command.
 
-Normal automatic sync uses the versioned `general-lexical-v5` admission policy;
-the explicit offline Python-port commands retain their frozen strict preflight.
+Normal automatic sync uses the versioned `general-lexical-v6` admission policy.
+The explicit offline Python-port commands retain their frozen strict preflight.
 A pasted or formatted human request, including work on Clockoli itself,
 goes through the same evidence checks as other work. Bounded Codex indexing
 uses noninteractive invocation metadata together with a dedicated provider or
@@ -139,11 +139,21 @@ Temporal proximity alone never qualifies. Repository and time inform ranking.
 At most four non-deterministic task options per activity are retained. The model
 may select one, several, or none.
 
-A continuation may reuse one clause from the immediately preceding, independently
-eligible request in the same native conversation. It needs an unambiguous task
-title phrase, a bare resume instruction or a shared named subject and explicit
-continuation language. Both excerpts together stay within 420 characters. An
-aborted or open Codex turn is deferred. No assignment is inherited. To audit
+A prior high-confidence single-task decision can retain a candidate across
+related instructions in the same selected conversation. The decision must
+still have an authenticated original invocation and a current scoped link.
+For a growing Codex file the original prefix must verify. Hermes requires
+unbranched native TUI compression links. A pasted handover can qualify with
+a unique prior project and topic match in the selected sources. Only the
+visible heading is read. No attachment path is followed.
+
+Task changes, unrelated requests and conflicting references break continuity.
+Each anchor has an eight-step, 48-hour limit with at most 24 hours per gap.
+Only verified decisions can renew that evidence. A direct reference takes
+priority over continuity, which precedes ordinary lexical candidates. The
+one-step title-phrase rule remains available for unconfirmed predecessors.
+The classifier still decides each case separately. An aborted or unfinished
+Codex turn earns no credit. To audit
 one discovered thread use `attribution sync --codex-only --codex-session UUID`.
 This narrows matching only. Collection, consent, provider and publication checks
 are unchanged. Other sources stay deferred.
@@ -173,10 +183,10 @@ Legacy publications without any remaining owner proof stay inactive.
 ### Advanced batch workflow
 
 To reproduce automatic admission with a fixed snapshot and source inventory,
-use `attribution run --matching-policy general-lexical-v5` with the existing
+use `attribution run --matching-policy general-lexical-v6` with the existing
 advanced run arguments. Omitting this option keeps the frozen policy.
 
-Prepare an owner-only `$CACHE_ROOT` and a separate private `$DB` directory; keep both, the export, native logs, source map, graph and keys outside Git. `$SOURCE_MAP` explicitly names each selected source (`{"C1":{"agent":"codex","source_path":"..."},"H1":{"agent":"hermes","native_session_id":"..."}}`). The sealed Hermes SQLite file is required only when the selected map contains a Hermes session. For Codex/Claude/OpenCode-only maps, omit `--hermes-state` entirely; the native stages do not open a synthetic empty database. A discovered but incomplete live Hermes state is not an absent source: automatic sync reports partial and retains it for retry rather than substituting an empty seal. Automatic selection reports incomplete sources separately; a selected source must prove completeness before its evidence reaches inference. The task URL comes from the validated complete export, not a title guess. Choose UTC millisecond bounds for the intended cohort. The graph is a private, explicitly reviewed `{"nodes":[],"edges":[]}` when no relationships are known.
+Prepare an owner-only `$CACHE_ROOT` and a separate private `$DB` directory; keep both, the export, native logs, source map, graph and keys outside Git. `$SOURCE_MAP` explicitly names each selected source (`{"C1":{"agent":"codex","source_path":"..."},"H1":{"agent":"hermes","native_session_id":"..."}}`). The frozen path requires sealed Hermes input when Hermes is selected. With the automatic policy, supply the collected live Hermes path in each source entry and as `--hermes-state` using the same collection bounds. For Codex/Claude/OpenCode-only maps, omit `--hermes-state` entirely; the native stages do not open a synthetic empty database. A discovered but incomplete live Hermes state is not an absent source: automatic sync reports partial and retains it for retry rather than substituting an empty seal. Automatic selection reports incomplete sources separately; a selected source must prove completeness before its evidence reaches inference. The task URL comes from the validated complete export, not a title guess. Choose UTC millisecond bounds for the intended cohort. The graph is a private, explicitly reviewed `{"nodes":[],"edges":[]}` when no relationships are known.
 
 ```sh
 go run . attribution run --db "$DB" --directory "$EXPORT_DIR" \
@@ -316,14 +326,17 @@ completed native turns across pages, including previously collected prefixes.
 It uses native duration when supplied and consistent with the event pair,
 otherwise a missing duration is derived from the pair. Multiple independent
 user messages, conflicting boundaries or a delegated owner preclude this join.
-Separate Desktop environment and question-reply envelopes remain observations.
+Separate Desktop environment and question-reply envelopes remain observations. A structurally empty image attachment within the same turn adds no second instruction.
 Counter deltas are confined to the native offsets. Missing baselines, counter
 resets and shared cumulative owners still fail closed.
 
 For Hermes a background dispatch must follow a linked request or verified
 completion receipt in its native parent. After compression, follow only a
-unique TUI successor with a new native receipt for a verified delegation
-that has completed. Ignore copied history before the new session starts.
+unique TUI successor with a verified completion receipt or a retained
+terminal tool result with identical native UID, tool call and timestamp.
+An identical terminal receipt may have a new UID if the original timestamp,
+full receipt, completed dispatch and fresh compression marker agree. Do
+not charge copied history or the gap between sessions.
 A new user request, unrelated delegation or ambiguous branch ends the
 association. Each resumed dispatch must independently prove its child. A unique one-request child with the
 exact goal owns its cumulative counters. The calendar anchors the measured
@@ -351,6 +364,19 @@ for these verified counters. Check totalled_events against usage_events.
 Per-task human_ms covers completed records clipped to the report window.
 execution_ms sums measured operations and elapsed_ms merges their intervals.
 Shared operations appear in each linked task but count once in unique.
+
+With saved consent the default live report uses the latest validated local
+bridge generation for completed human entries on matching scoped tasks.
+The field `human_source` identifies the overlay. With no legacy MVP scope,
+the top-level human total covers all tasks in that same bridge window.
+An explicit database or historical end time preserves the stored view.
+
+To replay only the measurements for previously linked Codex and Hermes
+sources, use `clockoli attribution refresh-resources --source-map PATH
+--cohort-start-utc START --cutoff-utc END` with the owner-only inventory
+and original Hermes collection window. It reads through the committed
+Codex offset and checks the digest. It does not advance collection or call
+the provider. Refresh the local calendar separately.
 
 ### Local calendar
 
