@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Clockoli/cli/internal/attributionprivacy"
 )
 
 var refClause = regexp.MustCompile(`(?i)\b(?:please|read|review|fix|implement|work on|investigate|look at|check|analy[sz]e|evaluate)\b|(?:почитай|посмотри|изучи|проверь|сделай|исправь|разбери|оцен[иь]|подтверди)`)
@@ -44,6 +46,7 @@ func scrub(s string) string {
 	return localPath.ReplaceAllString(privateRepo.ReplaceAllString(s, "[private repository omitted]"), "[private_path omitted]")
 }
 func scrubGeneral(s string) string {
+	s = attributionprivacy.RedactPassword(s)
 	return wireEmail.ReplaceAllString(wireLink.ReplaceAllString(recognizableSecret.ReplaceAllString(scrub(s), "[credential omitted]"), "[link omitted]"), "[email omitted]")
 }
 

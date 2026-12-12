@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Clockoli/cli/internal/attributionprivacy"
 )
 
 // BatchPreamble is the literal prefix of the successful one-call classifier wire.
@@ -48,15 +50,20 @@ type BatchRunner interface {
 
 var _ BatchRunner = Provider{}
 
-// uniqueJSON rejects duplicate keys at every depth, which encoding/json otherwise
+// checkJSON rejects duplicate keys at every depth, which encoding/json otherwise
 // silently resolves by keeping the last value. It also rejects trailing data.
-func uniqueJSON(data []byte) error {
+func checkJSON(data []byte, wire bool) error {
 	d := json.NewDecoder(bytes.NewReader(data))
 	var walk func() error
 	walk = func() error {
 		token, err := d.Token()
 		if err != nil {
 			return err
+		}
+		// A previously sealed wire may predate the redaction rule.
+		// Check decoded strings so JSON escapes cannot conceal the label.
+		if text, ok := token.(string); wire && ok && attributionprivacy.HasPassword(text) {
+			return ErrInvalidRequest
 		}
 		delim, ok := token.(json.Delim)
 		if !ok {
@@ -107,7 +114,7 @@ func ValidateBatchWire(prompt []byte) ([]BatchCase, error) {
 		return nil, ErrInvalidRequest
 	}
 	raw := prompt[len(BatchPreamble):]
-	if uniqueJSON(raw) != nil {
+	if checkJSON(raw, true) != nil {
 		return nil, ErrInvalidRequest
 	}
 	var top map[string]json.RawMessage
@@ -161,7 +168,7 @@ func ValidateBatchWire(prompt []byte) ([]BatchCase, error) {
 // DecodeBatchResponse validates exact schema fields and every selected task
 // against its particular case, then returns decisions in offered case order.
 func DecodeBatchResponse(raw []byte, cases []BatchCase) ([]BatchDecision, error) {
-	if len(raw) > maxBatchBytes || uniqueJSON(raw) != nil || len(cases) == 0 {
+	if len(raw) > maxBatchBytes || checkJSON(raw, false) != nil || len(cases) == 0 {
 		return nil, ErrInvalidOutput
 	}
 	var body struct {
@@ -238,7 +245,7 @@ func decodeBatchEvents(output []byte, cases []BatchCase) (BatchResult, error) {
 	var result BatchResult
 	messages, completed := 0, 0
 	for _, line := range bytes.Split(bytes.TrimSpace(output), []byte("\n")) {
-		if len(line) == 0 || len(line) > maxBatchBytes || uniqueJSON(line) != nil {
+		if len(line) == 0 || len(line) > maxBatchBytes || checkJSON(line, false) != nil {
 			return BatchResult{}, ErrInvalidOutput
 		}
 		var e event

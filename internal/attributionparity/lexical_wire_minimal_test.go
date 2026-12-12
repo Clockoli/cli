@@ -37,3 +37,11 @@ func TestGeneralExcerptSplitEvidenceAndGeneratedNotes(t *testing.T) {
 		}
 	}
 }
+
+func TestRussianPasswordProjection(t *testing.T) {
+	s := "Review snapshot cursor пароль Fake_Value_42"
+	got, _ := salientGeneral([]string{s}, words("snapshot cursor"), 420)
+	if len(got) != 1 || strings.Contains(got[0], "Fake_Value") || strings.Contains(GeneralProviderDisplayTitle(s), "Fake_Value") {
+		t.Fatal("password survived context or title projection")
+	}
+}

@@ -154,3 +154,12 @@ func TestRecordedBatchOfflineParity(t *testing.T) {
 		t.Fatalf("recorded response rejected: %v", err)
 	}
 }
+
+func TestRussianPasswordStaleWire(t *testing.T) {
+	for _, replacement := range []string{"пароль Fake_Value_42", "\\u043fароль: Fake_Value_42"} {
+		raw := strings.Replace(syntheticBatchJSON, "Inspect widget", replacement, 1)
+		if _, err := ValidateBatchWire([]byte(BatchPreamble + raw)); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatal("accepted a credential from an older sealed batch")
+		}
+	}
+}

@@ -42,3 +42,11 @@ func TestIdentityAndSanitization(t *testing.T) {
 		t.Fatal("exclusive UTC cutoff violated")
 	}
 }
+
+func TestRussianPasswordSource(t *testing.T) {
+	counts := map[string]int{}
+	got, err := sanitized("Review layout, пароль Fake_Value_42 then continue", 480, map[string]int{}, counts)
+	if err != nil || strings.Contains(got, "Fake_Value") || !strings.Contains(got, "then continue") || counts["credential"] != 1 {
+		t.Fatal("password not safely removed at source")
+	}
+}

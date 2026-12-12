@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionprivacy"
 	"github.com/dlclark/regexp2"
 	_ "modernc.org/sqlite"
 )
@@ -81,6 +82,7 @@ var substitutions = []substitution{
 	{"private_key", re(`-----BEGIN [^-\n]*(?:PRIVATE|OPENSSH) KEY-----[\s\S]*?-----END [^-\n]*KEY-----`)},
 	{"known_token", re(`(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_-]{15,}|github_pat_[A-Za-z0-9_-]{15,})\b`)},
 	{"credential", re(`(?i)\b(?:password|secret|api[_-]?key|access[_-]?token|auth[_-]?token|bearer|authorization|credential)\s*(?:[:=]|\s)\s*["']?[^\s"';,]{6,}`)},
+	{"credential", re(attributionprivacy.RussianPassword)},
 	{"email", re(`(?<!\w)[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}`)},
 	{"path", re(`(?<!\w)/(?:Users|home|private|var|opt|root)/[^\s,;:]+`)},
 	{"mention", re(`(?<!\w)@[\w.-]{2,}`)},
@@ -451,6 +453,7 @@ func readOnly(path string, immutable bool) (*sql.DB, error) {
 	}
 	return db, nil
 }
+
 // A session title has no independent timestamp. If its session predates the
 // cohort, it may contain pre-window user text and cannot be sent to inference.
 func (b *builder) hermesTitle(start, title any) any {

@@ -52,3 +52,12 @@ func TestChunksAndAliases(t *testing.T) {
 		t.Fatal("alias shape")
 	}
 }
+
+func TestRussianPasswordCorpus(t *testing.T) {
+	for _, s := range []string{"пароль Fake_Value_42", "ПАРОЛЬ: \"FAKE PRIVATE VALUE\"", "пароль=«FAKE PRIVATE VALUE»", "Пароль\u00a0FAKE"} {
+		got, c := Redact("Review layout " + s + " then continue")
+		if c["credential_assignment"] != 1 || !strings.Contains(got, "then continue") || strings.Contains(strings.ToLower(got), "fake") || strings.Contains(got, "PRIVATE") {
+			t.Fatal("password not safely removed in corpus")
+		}
+	}
+}
