@@ -91,6 +91,21 @@ type HermesExecution struct {
 // Only matched direct instructions cause a targeted delegation lookup. A
 // compression copy cannot own work dispatched in another native session.
 func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, error) {
+	return readHermesExecutions(ctx, path, start, end, match, nil)
+}
+
+type HermesInterval struct {
+	Evidence   string
+	Start, End int64
+	Partial    bool
+}
+
+func ReadHermesWork(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, error) {
+	var spans []HermesInterval
+	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans)
+	return workers, spans, err
+}
+func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval) ([]HermesExecution, error) {
 	var out []HermesExecution
 	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
@@ -100,6 +115,20 @@ func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time
 		ops, e := hermesChildren(ctx, tx, path, m, ev, end)
 		if e != nil {
 			return e
+		}
+		if parents != nil {
+			owned := map[string]bool{}
+			for _, op := range ops {
+				owned[op.Delegation] = true
+			}
+			spans, e := hermesParent(ctx, tx, m, end, owned)
+			if e != nil {
+				return e
+			}
+			for _, span := range spans {
+				span.Evidence = ev
+				*parents = append(*parents, span)
+			}
 		}
 		out = append(out, ops...)
 		return nil
@@ -183,4 +212,79 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 		out = append(out, HermesExecution{ev, did.String, child.String, index, completion.UnixMilli(), duration})
 	}
 	return out, rows.Err()
+}
+
+var hermesResume = regexp.MustCompile(`^\[ASYNC DELEGATION BATCH COMPLETE — ([a-zA-Z0-9_-]{1,128})\]`)
+
+// Read only lifecycle metadata in the direct request's own session. A stop
+// closes the interval even when the TUI remains open. Only a native receipt
+// for an owned delegation can reopen it. No tool body is needed here.
+func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end time.Time, owned map[string]bool) ([]HermesInterval, error) {
+	var supported int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('messages') WHERE name='finish_reason'").Scan(&supported); err != nil || supported == 0 {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT role,timestamp,coalesce(display_kind,''),coalesce(finish_reason,''),coalesce(tool_name,''),
+ CASE WHEN role='user' AND display_kind='async_delegation_complete' THEN substr(content,1,180) ELSE '' END
+ FROM messages WHERE session_id=?1 AND timestamp>=(SELECT timestamp FROM messages WHERE id=?2)
+ AND id>?2 AND timestamp<?3 ORDER BY timestamp,id`, m.SessionID, m.ID, float64(end.UnixMilli())/1000)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []HermesInterval
+	start, last := m.Timestamp.UnixMilli(), m.Timestamp.UnixMilli()
+	closePart := func(partial bool) {
+		if start > 0 && last > start {
+			out = append(out, HermesInterval{Start: start, End: last, Partial: partial})
+		}
+		start = 0
+	}
+	for rows.Next() {
+		var role, display, finish, tool string
+		var note sql.NullString
+		var ts float64
+		if err = rows.Scan(&role, &ts, &display, &finish, &tool, &note); err != nil {
+			return nil, err
+		}
+		t, e := localHermesPageTime(ts)
+		if e != nil {
+			return nil, e
+		}
+		ms := t.UnixMilli()
+		if role == "user" {
+			closePart(true)
+			if display != "async_delegation_complete" {
+				break
+			}
+			match := hermesResume.FindStringSubmatch(note.String)
+			if len(match) != 2 || !owned[match[1]] {
+				break
+			}
+			start, last = ms, ms
+			continue
+		}
+		if start == 0 {
+			continue
+		}
+		if role != "assistant" && role != "tool" {
+			break
+		}
+		if role == "tool" && (tool == "clarify" || tool == "ask_user") {
+			// This synchronous tool blocks on human input. Resume when it returns.
+			closePart(true)
+			start = ms
+		}
+		last = ms
+		if role == "assistant" && finish == "stop" {
+			closePart(false)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	// Compression or an unfinished turn supplies a lower bound through
+	// its last observed operation only. Do not bridge to the next message.
+	closePart(true)
+	return out, nil
 }

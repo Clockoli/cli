@@ -228,7 +228,7 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 	return tasks, edges
 }
 
-const GeneralLexicalPolicy = "general-lexical-v4"
+const GeneralLexicalPolicy = "general-lexical-v5"
 
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
 	return preflightWithPolicy(db, retr, graphPath, "")
@@ -295,7 +295,11 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			explicit := h["explicit_reference"].(bool)
 			wrapper := synthetic.MatchString(text) || machine.MatchString(text)
 			if policy == GeneralLexicalPolicy {
-				wrapper = generatedContext.MatchString(text) || generalMachine.MatchString(text)
+				wrapper = generatedContext.MatchString(text) || generalMachine.MatchString(text) || strings.HasPrefix(strings.TrimSpace(text), "<send_user_message_question_reply>")
+				if r.Agent == "codex" && (r.Status == "incomplete" || r.Status == "aborted" || r.Status == "conflict") {
+					pruned["unfinished_or_ambiguous_turn"]++
+					continue
+				}
 			}
 			if wrapper {
 				pruned["synthetic_or_machine_output_not_direct_instruction"]++
@@ -348,7 +352,10 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			counts["eligible_pairs"]++
 		}
 	}
+	continuations := map[string]continuationEvidence{}
 	if policy == GeneralLexicalPolicy {
+		boundGeneralOffers(offers)
+		continuations = continuationOffers(records, offers, tasks, rankMaps)
 		boundGeneralOffers(offers)
 		counts["eligible_pairs"], counts["model_pairs"], counts["deterministic_pairs"] = 0, 0, 0
 		for _, byTask := range offers {
@@ -402,6 +409,10 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 				}
 			}
 			snippets, partial = salientGeneral(chunks, titleTerms, 420)
+			if c, ok := continuations[a]; ok && taskmap[c.task] != nil {
+				snippets = []string{c.current}
+				partial = true
+			}
 			if len(snippets) == 0 {
 				// Do not leave phantom model offers in the private trace.
 				// Translation requires a case for every non-deterministic offer.
@@ -419,6 +430,9 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			}
 		}
 		prior := []any{}
+		if c, ok := continuations[a]; ok && taskmap[c.task] != nil {
+			prior = append(prior, map[string]any{"redacted_context": []string{c.previous}, "partial": true})
+		}
 		if policy != GeneralLexicalPolicy && (utf8.RuneCountInString(strings.Join(chunks, " ")) < 180 || continuation.MatchString(strings.Join(chunks, " ")) || russianContinuation(strings.Join(chunks, " "))) {
 			previous := stringsJSON(r.Prior)
 			if len(previous) > 2 {

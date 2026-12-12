@@ -167,7 +167,7 @@ func runAutomaticAttributionSync(t clockolitime.TransportSnapshot, consentPath s
 	return runAutomaticAttributionSyncSelected(t, consentPath, collectionReport{}, map[string]bool{"codex": true, "claude": true, "hermes": true, "opencode": true}, 0, out, diag)
 }
 
-func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, consentPath string, collected collectionReport, selected map[string]bool, deferred int, out, diag io.Writer) int {
+func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, consentPath string, collected collectionReport, selected map[string]bool, deferred int, out, diag io.Writer, session ...string) int {
 	partial := func(reason string) int {
 		return attributionResult(out, diag, attributionSyncReport("partial", reason), 1)
 	}
@@ -196,6 +196,30 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			return partial("source_selection_changed")
 		}
 		deferred += excluded
+		if len(session) > 0 && session[0] != "" {
+			// A diagnostic may narrow ordinary matching to one verified direct
+			// thread. A selector can never supply a path, a task or a decision.
+			var key string
+			for k := range allowed {
+				path, ok := strings.CutPrefix(k, "codex\x00")
+				if !ok {
+					continue
+				}
+				meta, e := ai.ReadLocalCodexContext(context.Background(), ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path})
+				if e != nil || meta.Delegated || meta.SessionID != session[0] {
+					continue
+				}
+				if key != "" {
+					return partial("ambiguous_codex_source")
+				}
+				key = k
+			}
+			if key == "" {
+				return partial("selected_codex_source_unavailable")
+			}
+			deferred += len(allowed) - 1
+			allowed = map[string]bool{key: true}
+		}
 		for harness := range selected {
 			found := false
 			for key := range allowed {

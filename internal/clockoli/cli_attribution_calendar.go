@@ -20,6 +20,7 @@ type calendarTask struct {
 	Human [][2]int64 `json:"human"`
 }
 type calendarWork struct {
+	Basis     string `json:"basis,omitempty"`
 	Request   int    `json:"request"`
 	Agent     string `json:"agent"`
 	Tasks     []int  `json:"tasks"`
@@ -99,7 +100,7 @@ func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot
 		if !m.Operation && measured[m.Request] {
 			continue
 		}
-		w := calendarWork{m.Request, m.Agent, nil, m.At, m.End, m.Duration, m.Input, m.Cached, m.CacheWrite, m.Output, m.Reasoning, m.Tokens}
+		w := calendarWork{m.Basis, m.Request, m.Agent, nil, m.At, m.End, m.Duration, m.Input, m.Cached, m.CacheWrite, m.Output, m.Reasoning, m.Tokens}
 		if m.TokenTotals != m.TokenEvents {
 			w.Tokens = nil
 		}

@@ -33,16 +33,18 @@ type LocalActivityUsage struct {
 // detect conflicts across records. Fork/owner usage dedup across files is NOT
 // solved by this adapter: do not sum parent and fork counters blindly.
 type LocalActivityRecord struct {
-	Offset    int64               `json:"offset"`
-	SessionID string              `json:"-"`
-	TurnID    string              `json:"-"`
-	NativeKey string              `json:"-"`
-	Kind      string              `json:"kind"`
-	Role      string              `json:"role,omitempty"`
-	Status    string              `json:"status,omitempty"`
-	Timestamp time.Time           `json:"timestamp"`
-	Usage     *LocalActivityUsage `json:"usage,omitempty"`
-	OwnerID   string              `json:"-"`
+	DurationMS  *int64              `json:"-"`
+	ContextOnly bool                `json:"-"`
+	Offset      int64               `json:"offset"`
+	SessionID   string              `json:"-"`
+	TurnID      string              `json:"-"`
+	NativeKey   string              `json:"-"`
+	Kind        string              `json:"kind"`
+	Role        string              `json:"role,omitempty"`
+	Status      string              `json:"status,omitempty"`
+	Timestamp   time.Time           `json:"timestamp"`
+	Usage       *LocalActivityUsage `json:"usage,omitempty"`
+	OwnerID     string              `json:"-"`
 }
 
 // LocalActivityRead contains accepted metadata records and the cursor to

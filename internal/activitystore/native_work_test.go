@@ -233,3 +233,42 @@ func TestSharedNativeWorkHasOneOwnerAndTwoTaskViews(t *testing.T) {
 		}
 	}
 }
+
+func TestInstructionSpansRequireLivePublication(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	d := p.Decisions[0]
+	if _, e := s.db.Exec("UPDATE observations SET role='user'"); e != nil {
+		t.Fatal(e)
+	}
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+		t.Fatal(e)
+	}
+	cursor, _, _ := s.Cursor(ctx, source)
+	span := InstructionSpan{Evidence: d.EvidenceID, Basis: "derived-parent", Start: 900, End: 1100}
+	if e := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 2; i++ {
+		r, e := s.TimeReport(ctx, 0, 2000)
+		if e != nil || r.AIWork == nil || r.AIWork.Total.TokenEvents != 0 || r.AIWork.Total.Derived != 1 || *r.AIWork.Total.Elapsed != 200 {
+			t.Fatalf("missing derived interval %v %+v", e, r.AIWork)
+		}
+		if e := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := s.SaveInstructionSpans(ctx, source, cursor, nil); e != nil {
+		t.Fatal(e)
+	}
+	r, e := s.TimeReport(ctx, 0, 2000)
+	if e != nil || r.AIWork == nil || r.AIWork.Total.Duration != nil {
+		t.Fatal("stale times after correction")
+	}
+	cursor.Generation++
+	if e := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); e == nil {
+		t.Fatal("accepted stale generation")
+	}
+}

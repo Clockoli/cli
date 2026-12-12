@@ -401,6 +401,15 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 		if err != nil {
 			return n, err
 		}
+		if n > 0 {
+			for _, entry := range inventory {
+				if entry.Agent == "codex" {
+					if err := activitycollect.CollectLinkedCodex(ctx, p.store, entry.SourcePath); err != nil {
+						return n, errors.New("native Codex resource collection incomplete")
+					}
+				}
+			}
+		}
 		if p.live != nil && n > 0 {
 			start, e1 := time.Parse(time.RFC3339Nano, c.prepare.CohortStartUTC)
 			end, e2 := time.Parse(time.RFC3339Nano, c.prepare.CutoffUTC)

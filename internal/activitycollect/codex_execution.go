@@ -1,0 +1,110 @@
+//go:build (!freebsd && !openbsd && !netbsd && !dragonfly) || (freebsd && (amd64 || arm64)) || (openbsd && (amd64 || arm64))
+
+package activitycollect
+
+import (
+	"context"
+	"errors"
+	"github.com/Clockoli/cli/internal/activitysegment"
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
+	"math"
+	"strconv"
+)
+
+// A completed run can span many collection batches. Rebuild source-order
+// boundaries only for a matched file, against its committed prefix checksum.
+// Do not modify historical observations or trigger decision invalidation.
+func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path string) error {
+	id, e := store.SourceID("codex", "jsonl", path)
+	if e != nil {
+		return e
+	}
+	cursor, ok, e := store.Cursor(ctx, id)
+	if e != nil || !ok || cursor.Status != "complete" {
+		return activitystore.ErrConflict
+	}
+	linked, e := store.LinkedRequests(ctx, id, cursor.Generation, 0, math.MaxInt64)
+	if e != nil || len(linked) == 0 {
+		return e
+	}
+	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}
+	if cursor.Offset > 64<<20 || cursor.Offset != cursor.SourceSize {
+		return activitystore.ErrConflict
+	}
+	var prev ai.ClockoliJSONLCursor
+	var records []ai.LocalActivityRecord
+	for prev.Offset < cursor.Offset {
+		page, err := ai.ReadLocalCodexSource(ctx, source, prev)
+		if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
+			return err
+		}
+		if page.Reset || page.Cursor.Offset <= prev.Offset || page.Cursor.Offset > cursor.Offset {
+			return activitystore.ErrConflict
+		}
+		prev = page.Cursor
+		for _, r := range page.Records {
+			if r.Role == "user" || r.TurnID != "" {
+				records = append(records, r)
+			}
+		}
+	}
+	if prev.PrefixSHA256 != cursor.Fingerprint {
+		return activitystore.ErrConflict
+	}
+	return store.SaveInstructionSpans(ctx, id, cursor, codexSpans(store, id, linked, records))
+}
+func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) []activitystore.InstructionSpan {
+	var events []activitysegment.Event
+	for _, r := range records {
+		events = append(events, activitysegment.Event{SourceID: id, SessionID: r.SessionID, Kind: r.Kind, Role: r.Role, TurnID: r.TurnID})
+	}
+	type run struct {
+		start, at, first int64
+		users            int
+		evidence         string
+	}
+	turns := map[string]*run{}
+	var out []activitystore.InstructionSpan
+	for i, event := range activitysegment.Codex(events) {
+		r := records[i]
+		if event.Status != "complete" || r.SessionID == "" || r.OwnerID != "" && r.OwnerID != r.SessionID {
+			continue
+		}
+		k := r.SessionID + "\x00" + event.TurnID
+		if r.Kind == "task_started" {
+			turns[k] = &run{start: r.Timestamp.UnixMilli(), first: r.Offset}
+			continue
+		}
+		a := turns[k]
+		if a == nil {
+			continue
+		}
+		if r.Role == "user" && !r.ContextOnly {
+			a.users++
+			ev := store.ScopedID("observation", id, strconv.FormatInt(r.Offset, 10), "message", "user")
+			if linked[ev] == store.ScopedID("session", "codex", r.SessionID) {
+				a.evidence = ev
+				a.at = r.Timestamp.UnixMilli()
+			}
+		}
+		if r.Kind != "task_complete" || a.users != 1 || a.evidence == "" {
+			continue
+		}
+		end := r.Timestamp.UnixMilli()
+		if a.start <= 0 || a.at < a.start || end < a.at {
+			continue
+		}
+		basis := "event-turn"
+		if d := r.DurationMS; d != nil {
+			// The wall timestamp and monotonic native duration may differ slightly.
+			if *d < 0 || *d > end || *d > end-a.start+1000 || *d < end-a.start-1000 {
+				continue
+			}
+			a.start = end - *d
+			basis = "native-turn"
+		}
+		out = append(out, activitystore.InstructionSpan{Evidence: a.evidence, Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
+	}
+	return out
+}

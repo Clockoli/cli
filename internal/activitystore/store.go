@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 18
+const schemaVersion = 19
 
 type Options struct {
 	ConfigDir string
@@ -1110,6 +1110,18 @@ func (s *Store) migrate(ctx context.Context) error {
             CREATE INDEX IF NOT EXISTS idx_execution_evidence ON native_executions(evidence_id);
             PRAGMA user_version=18`); e != nil {
 			return errors.New("activitystore: operation migration failed")
+		}
+	}
+	if v < 19 {
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS instruction_spans(
+ source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL, evidence_id TEXT NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
+ operation_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+ basis TEXT NOT NULL, first_offset INTEGER NOT NULL, last_offset INTEGER NOT NULL,
+ PRIMARY KEY(source_id,operation_id));
+ CREATE INDEX IF NOT EXISTS idx_instruction_spans ON instruction_spans(evidence_id);
+ PRAGMA user_version=19`); e != nil {
+			return errors.New("activitystore: instruction interval migration failed")
 		}
 	}
 	var verifier string

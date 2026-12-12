@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -114,10 +115,11 @@ type localCodexLine struct {
 	Type      string    `json:"type"`
 	Timestamp time.Time `json:"timestamp"`
 	Payload   struct {
-		Type   string `json:"type"`
-		Role   string `json:"role"`
-		TurnID string `json:"turn_id"`
-		Latest *struct {
+		Type       string `json:"type"`
+		Role       string `json:"role"`
+		TurnID     string `json:"turn_id"`
+		DurationMS *int64 `json:"duration_ms"`
+		Latest     *struct {
 			Thread *localCodexCounters `json:"thread_token_usage"`
 		} `json:"latest_token_usage_record"`
 		Info *struct {
@@ -230,6 +232,7 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 			record.TurnID, record.NativeKey = event.Payload.TurnID, event.Payload.TurnID
 		case event.Type == "event_msg" && event.Payload.TurnID != "" && event.Payload.Type == "task_complete":
 			record.Kind, record.Status = "task_complete", "completed"
+			record.DurationMS = event.Payload.DurationMS
 			record.TurnID, record.NativeKey = event.Payload.TurnID, event.Payload.TurnID
 		case event.Type == "event_msg" && event.Payload.TurnID != "" && event.Payload.Type == "turn_aborted":
 			record.Kind, record.Status = "turn_aborted", "aborted"
@@ -257,6 +260,17 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 			record.Kind, record.Role = "message", "assistant"
 		case event.Type == "response_item" && event.Payload.Type == "message" && (event.Payload.Role == "user" || event.Payload.Role == "assistant"):
 			record.Kind, record.Role = "message", event.Payload.Role
+			if record.Role == "user" {
+				// Codex Desktop adds separate environment and reply envelopes inside
+				// a turn. Keep the observations, but they are not new instructions.
+				var msg struct {
+					Payload struct{ Content []struct{ Type, Text string } }
+				}
+				if json.Unmarshal(line, &msg) == nil && len(msg.Payload.Content) == 1 && msg.Payload.Content[0].Type == "input_text" {
+					text := strings.TrimSpace(msg.Payload.Content[0].Text)
+					record.ContextOnly = strings.HasPrefix(text, "<environment_context>") && strings.HasSuffix(text, "</environment_context>") || strings.HasPrefix(text, "<send_user_message_question_reply>") && strings.HasSuffix(text, "</send_user_message_question_reply>")
+				}
+			}
 		case event.Type == "compacted":
 			// A compacted record is a native snapshot, not a replay of its
 			// replacement_history. Preserve it separately so the coordinator

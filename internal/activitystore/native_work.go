@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"strconv"
 )
 
 // A link must still belong to the active publication, source revision and
@@ -124,7 +125,59 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 	return tx.Commit()
 }
 
+// An interval belongs to an observation, not a session. Only Codex has
+// offset-bounded per-instruction counters. Parent summaries never own usage.
+type InstructionSpan struct {
+	Evidence, Basis         string
+	Start, End, First, Last int64
+}
+
+func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan) error {
+	tx, e := s.db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	var harness string
+	if e = tx.QueryRowContext(ctx, "SELECT harness FROM sources WHERE source_id=? AND status='complete' AND generation=? AND source_size=? AND offset=? AND fingerprint=? AND source_identity=?", id, cursor.Generation, cursor.SourceSize, cursor.Offset, cursor.Fingerprint, cursor.SourceIdentity).Scan(&harness); e != nil {
+		return ErrConflict
+	}
+	// One verified pass covers all current links for this source.
+	if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=?", id); e != nil {
+		return e
+	}
+	for _, v := range spans {
+		if !digest(v.Evidence) || v.Start <= 0 || v.End < v.Start {
+			return ErrConflict
+		}
+		switch harness {
+		case "hermes":
+			if v.Basis != "derived-parent" && v.Basis != "derived-prefix" || v.First != 0 || v.Last != 0 {
+				return ErrConflict
+			}
+		case "codex":
+			if v.Basis != "native-turn" && v.Basis != "event-turn" || v.First < 0 || v.Last <= v.First || v.Last >= cursor.Offset {
+				return ErrConflict
+			}
+		default:
+			return ErrConflict
+		}
+		op := s.ScopedID("instruction", id, v.Evidence, strconv.FormatInt(v.Start, 10))
+		r, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(
+  SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user' AND timestamp_ms<=?)`,
+			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, v.Evidence, id, v.End)
+		if err != nil {
+			return err
+		}
+		if n, err := r.RowsAffected(); err != nil || n != 1 {
+			return ErrConflict
+		}
+	}
+	return tx.Commit()
+}
+
 type NativeWork struct {
+	Derived     int    `json:"derived_intervals,omitempty"`
 	Human       *int64 `json:"human_ms,omitempty"`
 	Elapsed     *int64 `json:"elapsed_ms"`
 	Tokens      *int64 `json:"total_tokens"`
@@ -175,24 +228,29 @@ func addMeasured(dest **int64, n sql.NullInt64) error {
 }
 
 // Account whole completed operations in the UTC window of their native
-// completion. Sum parallel worker effort, never parent wall time. Delta
+// completion. Parent intervals exclude the union of verified children. Delta
 // events and single-child cumulative counters are intentionally disjoint.
 const taskWorkQuery = `WITH linked AS (` + currentWorkLinks + ` AND (?3='' OR d.scope_id=?3)),
  work AS (
- SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished
+ SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, '' AS basis,0 AS first_offset,0 AS last_offset
  FROM linked a JOIN native_executions x ON x.evidence_id=a.evidence_id AND x.source_id=a.source_id AND x.source_generation=a.source_generation
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
- WHERE a.harness='codex' AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
+ SELECT a.*,i.operation_id,i.end_ms-i.start_ms,NULL,a.session_id,i.end_ms,i.basis,i.first_offset,i.last_offset
+ FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
+ WHERE i.end_ms>=?1 AND i.end_ms<?2
+ UNION ALL
+ SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0 FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
+ WHERE a.harness='codex' AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
- UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
- SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,
+ UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0 FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
+ SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,w.basis,
  u.id,u.semantics,u.input_tokens,u.cached_tokens,u.cache_write_tokens,u.output_tokens,u.reasoning_tokens
  FROM work w LEFT JOIN usage_events u ON u.source_id=w.source_id AND u.session_id=w.child_session_id
  AND ((w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
- OR (w.harness='codex' AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished
+ OR (w.harness='codex' AND ((w.last_offset>0 AND u.ordinal>w.first_offset AND u.ordinal<w.last_offset)
+ OR (w.last_offset=0 AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished))
      AND (u.semantics='delta' OR (u.semantics='cumulative' AND u.scope_kind='owner')))
  OR (w.harness IN ('claude','opencode') AND u.turn_id=w.turn_id AND u.scope_kind='message'
      AND u.semantics=CASE w.harness WHEN 'claude' THEN 'cumulative' ELSE 'delta' END
@@ -215,11 +273,11 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	owners := map[string]*workAccumulator{}
 	requests := map[string]int{}
 	for rows.Next() {
-		var scope, ev, task, agent string
+		var scope, ev, task, agent, basis string
 		var finished, at int64
 		var op, usage, semantics sql.NullString
 		var dur, in, cached, write, output, reason sql.NullInt64
-		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &usage, &semantics, &in, &cached, &write, &output, &reason); e != nil {
+		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason); e != nil {
 			return nil, e
 		}
 		if agent == "codex" && semantics.String == "cumulative" {
@@ -259,7 +317,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 		}
 		sample := samples[key]
 		if sample == nil {
-			sample = &WorkSample{Request: requests[ev], Agent: agent, At: at, End: finished, Scope: scope, Operation: op.Valid}
+			sample = &WorkSample{Basis: basis, Request: requests[ev], Agent: agent, At: at, End: finished, Scope: scope, Operation: op.Valid}
 			samples[key] = sample
 			owners[key] = accumulator(&sample.NativeWork)
 			out.Samples = append(out.Samples, sample)
@@ -281,6 +339,10 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 						return nil, errors.New("invalid native interval")
 					}
 					m.Timed++
+					if basis != "" && basis != "native-turn" {
+						m.Derived++
+						out.MeasuredOnly = false
+					}
 					a.timed[ev] = true
 					a.intervals = append(a.intervals, [2]int64{finished - dur.Int64, finished})
 					if e = addMeasured(&m.Duration, dur); e != nil {
@@ -382,11 +444,11 @@ func (a *workAccumulator) finish() {
 // cross the extension boundary.
 type WorkSample struct {
 	NativeWork
-	Scope, Agent string
-	Request      int
-	Tasks        []string
-	At, End      int64
-	Operation    bool
+	Scope, Agent, Basis string
+	Request             int
+	Tasks               []string
+	At, End             int64
+	Operation           bool
 }
 
 func (s *Store) WorkSamples(ctx context.Context, scope string, lo, hi int64) ([]*WorkSample, error) {
@@ -434,4 +496,22 @@ func codexIncrement(ctx context.Context, tx *sql.Tx, id string, in, cached, writ
 		v.Int64 -= prev[i].Int64
 	}
 	return in.Valid && output.Valid && (!reason.Valid || reason.Int64 <= output.Int64), nil
+}
+
+func (s *Store) WorkerIntervals(ctx context.Context, source string, generation int64) (map[string][][2]int64, error) {
+	rows, e := s.db.QueryContext(ctx, "SELECT evidence_id,completed_ms-duration_ms,completed_ms FROM native_executions WHERE source_id=? AND source_generation=? AND duration_ms IS NOT NULL ORDER BY completed_ms-duration_ms", source, generation)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := map[string][][2]int64{}
+	for rows.Next() {
+		var id string
+		var interval [2]int64
+		if e = rows.Scan(&id, &interval[0], &interval[1]); e != nil {
+			return nil, e
+		}
+		out[id] = append(out[id], interval)
+	}
+	return out, rows.Err()
 }

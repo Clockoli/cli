@@ -118,7 +118,7 @@ its strict all-selected-sources contract. Task eligibility is not restricted by
 the seven-day AI-activity window; no timer or production time repository is
 written by this CLI command.
 
-Normal automatic sync uses the versioned `general-lexical-v4` admission policy;
+Normal automatic sync uses the versioned `general-lexical-v5` admission policy;
 the explicit offline Python-port commands retain their frozen strict preflight.
 A pasted or formatted human request, including work on Clockoli itself,
 goes through the same evidence checks as other work. Bounded Codex indexing
@@ -138,9 +138,18 @@ number, project name, matching repository, or overlapping tracked time.
 Temporal proximity alone never qualifies. Repository and time inform ranking.
 At most four non-deterministic task options per activity are retained. The model
 may select one, several, or none.
+
+A continuation may reuse one clause from the immediately preceding, independently
+eligible request in the same native conversation. It needs an unambiguous task
+title phrase, a bare resume instruction or a shared named subject and explicit
+continuation language. Both excerpts together stay within 420 characters. An
+aborted or open Codex turn is deferred. No assignment is inherited. To audit
+one discovered thread use `attribution sync --codex-only --codex-session UUID`.
+This narrows matching only. Collection, consent, provider and publication checks
+are unchanged. Other sources stay deferred.
 This broader gate can transmit a bounded, sanitized excerpt from a genuine but
 ultimately unrelated conversation. The general-policy provider wire omits
-unrelated first/last chunks, preceding conversation context, native typed
+unrelated first/last chunks, unrelated prior context, native typed
 references, and repository/branch/title metadata after those signals have
 been used for local ranking. The provider receives only offered task aliases and display titles,
 relevant relationship edges and up to two relevant clauses (420 characters in
@@ -164,7 +173,7 @@ Legacy publications without any remaining owner proof stay inactive.
 ### Advanced batch workflow
 
 To reproduce automatic admission with a fixed snapshot and source inventory,
-use `attribution run --matching-policy general-lexical-v4` with the existing
+use `attribution run --matching-policy general-lexical-v5` with the existing
 advanced run arguments. Omitting this option keeps the frozen policy.
 
 Prepare an owner-only `$CACHE_ROOT` and a separate private `$DB` directory; keep both, the export, native logs, source map, graph and keys outside Git. `$SOURCE_MAP` explicitly names each selected source (`{"C1":{"agent":"codex","source_path":"..."},"H1":{"agent":"hermes","native_session_id":"..."}}`). The sealed Hermes SQLite file is required only when the selected map contains a Hermes session. For Codex/Claude/OpenCode-only maps, omit `--hermes-state` entirely; the native stages do not open a synthetic empty database. A discovered but incomplete live Hermes state is not an absent source: automatic sync reports partial and retains it for retry rather than substituting an empty seal. Automatic selection reports incomplete sources separately; a selected source must prove completeness before its evidence reaches inference. The task URL comes from the validated complete export, not a title guess. Choose UTC millisecond bounds for the intended cohort. The graph is a private, explicitly reviewed `{"nodes":[],"edges":[]}` when no relationships are known.
@@ -301,20 +310,30 @@ available operations. A null field indicates missing evidence. Token classes
 are separate and may overlap. Matching invocation costs and counters remain
 in their own ledger.
 
-Codex requires a completed native turn with one owning user observation.
-The collector attaches enclosed events only within an unambiguous completed
-native segment. Deltas and differences between consecutive cumulative
-snapshots are eligible. Missing baselines, resets, mixed semantics and
-shared cumulative owners are excluded. Unchanged old JSONL prefixes do
-not acquire new ownership metadata until reprocessed. A cut across pages,
-duplicate user rows or ambiguous turn can leave work unmeasured.
+Schema 19 stores keyed instruction intervals and counter boundaries. For linked
+Codex files the collector verifies the committed JSONL hash and reconstructs
+completed native turns across pages, including previously collected prefixes.
+It uses native duration when supplied and consistent with the event pair,
+otherwise a missing duration is derived from the pair. Multiple independent
+user messages, conflicting boundaries or a delegated owner preclude this join.
+Separate Desktop environment and question-reply envelopes remain observations.
+Counter deltas are confined to the native offsets. Missing baselines, counter
+resets and shared cumulative owners still fail closed.
 
 For Hermes a background dispatch must follow a linked request in the same
 parent before the next direct request. A unique one-request child with the
 exact goal owns its cumulative counters. The calendar anchors the measured
 duration from the final runner marker at the native child close timestamp.
 Placement is approximate to seconds. A missing marker leaves duration
-unknown. No session lifespan or parent total is allocated.
+unknown. Hermes parent time is derived from the request to the assistant
+stop in the same session. A linked native asynchronous receipt can reopen
+the parent. Synchronous human clarification waits are excluded. A compression
+or missing terminal boundary gives only a partial interval to the last observed
+operation. Never extend it to the next instruction. The parent contributes only
+time outside the union of measured workers and never contributes its session
+token totals. The `basis` field distinguishes native turns, event-derived turns,
+parent intervals and partial prefixes. The calendar details expose the export
+time, which does not certify collection or matching freshness.
 
 Claude Code and OpenCode SQLite message usage requires a direct native
 parent identifier for the unique user message in the same source and session.

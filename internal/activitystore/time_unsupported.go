@@ -95,6 +95,7 @@ func (*Store) UpsertTimeSourceEvidence(context.Context, string, string, *CursorS
 }
 
 type WorkSample struct {
+	Basis                                                          string
 	Scope, Agent                                                   string
 	Request, TokenEvents, TokenTotals                              int
 	Tasks                                                          []string

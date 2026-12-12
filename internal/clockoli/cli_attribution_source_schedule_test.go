@@ -105,3 +105,14 @@ func TestAutomaticWindowSourceScheduleDefersWithoutCompletingHistory(t *testing.
 		t.Fatal("partial cursor was accepted")
 	}
 }
+
+func TestCodexSessionFilter(t *testing.T) {
+	for _, s := range []string{"", "../other", "abc", "/private/path", "00000000-0000-0000-0000-00000000000g"} {
+		if validCodexSession(s) {
+			t.Fatal("invalid selector", s)
+		}
+	}
+	if !validCodexSession("12345678-1234-1234-1234-123456789012") {
+		t.Fatal("native uuid")
+	}
+}

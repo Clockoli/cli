@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -149,20 +150,34 @@ func attributionPrivateDefaults(consentPath string) error {
 // time snapshot. Three seconds is not enough for either operation in a live run.
 var attributionBridgeWait = 3 * time.Minute
 
+var codexUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func validCodexSession(id string) bool { return codexUUID.MatchString(id) }
 func runAttributionSync(args []string, out, diag io.Writer) int {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	consent := flags.Bool("consent-history", false, "allow collection of Codex, Claude, Hermes and OpenCode history and inference with the authenticated Codex CLI")
 	hermesOnly := flags.Bool("hermes-only", false, "restrict this matching pass to collected Hermes activity")
+	session := flags.String("codex-session", "", "only match one discovered native Codex session")
 	codexOnly := flags.Bool("codex-only", false, "attribute only verified Codex sources; report other agent histories as deferred")
 	backfill := flags.String("backfill", "", "reserved inclusive UTC activity date range YYYY-MM-DD..YYYY-MM-DD (not yet available)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only | --hermes-only] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
+		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only [--codex-session UUID] | --hermes-only] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
 		fmt.Fprintln(out, "Consent: collect Codex, Claude Code, Hermes and OpenCode histories and analyze bounded context with the authenticated Codex CLI. Local experimental host-read and privacy limitations apply.")
 		fmt.Fprintln(out, "Historical --backfill is not yet available; a valid range returns partial without collecting it.")
 		return 0
 	} else if err != nil || flags.NArg() != 0 || *hermesOnly && *codexOnly {
 		fmt.Fprintln(diag, "Invalid attribution sync arguments")
+		return 2
+	}
+	badSelector := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "codex-session" && (!*codexOnly || !validCodexSession(*session)) {
+			badSelector = true
+		}
+	})
+	if badSelector {
+		fmt.Fprintln(diag, "Expected --codex-only and a native session UUID")
 		return 2
 	}
 	var backfillDates []string
@@ -257,7 +272,7 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	if _, err := automaticSyncScope(transport); err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_scope_ambiguous"), 1)
 	}
-	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag)
+	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag, *session)
 	// A partial pass can still contain verified tasks. Export only the current
 	// publications, independently of discovery coverage and inference success.
 	if _, err := publishTaskCalendar(transport); err != nil {

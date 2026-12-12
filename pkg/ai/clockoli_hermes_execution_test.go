@@ -66,3 +66,40 @@ func TestHermesWorkerProof(t *testing.T) {
 		t.Fatal("worker crossed into unmatched request")
 	}
 }
+func TestInstructionHermesBoundaries(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	_, e = db.Exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,timestamp REAL,role TEXT,display_kind TEXT,finish_reason TEXT,content TEXT);
+ INSERT INTO messages VALUES(1,'s',101,'user',null,null,''),(2,'s',110,'assistant',null,'tool_calls',''),(3,'s',121,'tool',null,null,''),(4,'s',123,'assistant',null,'stop',''),(5,'s',130,'user','async_delegation_complete',null,'[ASYNC DELEGATION BATCH COMPLETE — deleg_abc]'),(6,'s',134,'assistant',null,'stop',''),(7,'s',150,'user',null,null,''),(8,'s',160,'assistant',null,'stop',''); ALTER TABLE messages ADD COLUMN tool_name TEXT;`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tx, _ := db.Begin()
+	defer tx.Rollback()
+	m := LocalHermesDateMessage{}
+	m.Timestamp = time.Unix(101, 0)
+	m.ID = 1
+	m.SessionID = "s"
+	parts, e := hermesParent(context.Background(), tx, m, time.Unix(180, 0), map[string]bool{"deleg_abc": true})
+	if e != nil || len(parts) != 2 || parts[0].Start != 101000 || parts[0].End != 123000 || parts[1].Start != 130000 || parts[1].End != 134000 {
+		t.Fatal(parts, e)
+	}
+	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), nil)
+	if e != nil || len(parts) != 1 {
+		t.Fatal("unrelated notification", parts, e)
+	}
+	parts, e = hermesParent(context.Background(), tx, m, time.Unix(122, 0), nil)
+	if e != nil || len(parts) != 1 || parts[0].End != 121000 || !parts[0].Partial {
+		t.Fatal("missing cutoff prefix", parts, e)
+	}
+	if _, err := tx.Exec("UPDATE messages SET tool_name='clarify' WHERE id=3"); err != nil {
+		t.Fatal(err)
+	}
+	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), nil)
+	if e != nil || len(parts) != 2 || parts[0].End != 110000 || parts[1].Start != 121000 {
+		t.Fatal("included clarification wait", parts, e)
+	}
+}

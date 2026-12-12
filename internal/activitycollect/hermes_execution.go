@@ -4,6 +4,7 @@ package activitycollect
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"time"
 
@@ -24,7 +25,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	if e != nil || len(requests) == 0 {
 		return e
 	}
-	ops, e := ai.ReadHermesExecutions(ctx, path, start, end, func(row ai.LocalHermesDateMessage) string {
+	ops, parents, e := ai.ReadHermesWork(ctx, path, start, end, func(row ai.LocalHermesDateMessage) string {
 		ev := store.ScopedID("observation", id, row.SessionID, "id:"+strconv.FormatInt(row.ID, 10))
 		if row.MessageUID != "" {
 			ev = store.ScopedID("observation", id, "uid:"+row.MessageUID, "user", strconv.FormatInt(row.Timestamp.UnixMilli(), 10))
@@ -41,5 +42,44 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	for _, op := range ops {
 		work = append(work, activitystore.NativeExecution{Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
 	}
-	return store.SaveExecutions(ctx, id, cursor.Generation, requests, work)
+	if e = store.SaveExecutions(ctx, id, cursor.Generation, requests, work); e != nil {
+		return e
+	}
+	// Use the reconciled rows, including saved durations whose ephemeral
+	// runner logs have since expired.
+	workers, e := store.WorkerIntervals(ctx, id, cursor.Generation)
+	if e != nil {
+		return e
+	}
+	var spans []activitystore.InstructionSpan
+	for _, parent := range parents {
+		basis := "derived-parent"
+		if parent.Partial {
+			basis = "derived-prefix"
+		}
+		for _, span := range parentOnly(parent.Start, parent.End, workers[parent.Evidence]) {
+			spans = append(spans, activitystore.InstructionSpan{Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis})
+		}
+	}
+	return store.SaveInstructionSpans(ctx, id, cursor, spans)
+}
+
+// Worker durations remain cumulative across distinct parallel agents.
+// Only the part of the parent not covered by any worker adds effort.
+func parentOnly(lo, hi int64, workers [][2]int64) [][2]int64 {
+	sort.Slice(workers, func(i, j int) bool { return workers[i][0] < workers[j][0] })
+	var result [][2]int64
+	for _, w := range workers {
+		if w[0] >= hi {
+			break
+		}
+		if lo < w[0] {
+			result = append(result, [2]int64{lo, w[0]})
+		}
+		lo = max(lo, w[1])
+	}
+	if lo < hi {
+		result = append(result, [2]int64{lo, hi})
+	}
+	return result
 }
