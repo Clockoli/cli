@@ -164,9 +164,8 @@ func attributionRunSourceGate(ctx context.Context, p *attributionRunPublication,
 			}
 		}
 		if p.live != nil {
-			digest, err := p.selection.hermesVersion(ctx, inventory, true)
-			if err != nil || digest != p.live.Digest {
-				return errors.New("selected Hermes user evidence changed")
+			if err := p.live.VerifyPrefix(ctx, p.selection.HermesState, p.selection.CohortStartUTC, p.selection.CutoffUTC, inventory); err != nil {
+				return err
 			}
 		}
 		return explicitRunSelectedOpenCodeProof(ctx, p, inventory)

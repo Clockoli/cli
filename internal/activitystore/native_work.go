@@ -53,8 +53,8 @@ func (s *Store) LinkedRequests(ctx context.Context, source string, generation, l
 
 // Only replace operations of verified requests. Lost short-lived runner
 // logs do not erase measurements already saved for the same generation.
-func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64, ops []NativeExecution) error {
-	if len(ops) == 0 {
+func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64, requests map[string]string, ops []NativeExecution) error {
+	if len(requests) == 0 && len(ops) == 0 {
 		return nil
 	}
 	tx, e := s.db.BeginTx(ctx, nil)
@@ -65,6 +65,43 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 	var current int64
 	if e = tx.QueryRowContext(ctx, "SELECT generation FROM sources WHERE source_id=? AND status='complete' AND harness='hermes'", id).Scan(&current); e != nil || current != generation {
 		return ErrConflict
+	}
+	// A changed dispatch can disappear without changing the tool row ID.
+	// Retire only operations disproved by this reread, never other dates.
+	keep := map[string]NativeExecution{}
+	for _, op := range ops {
+		if requests[op.Evidence] == "" {
+			return ErrConflict
+		}
+		keep[op.Operation] = op
+	}
+	for evidence := range requests {
+		rows, e := tx.QueryContext(ctx, "SELECT operation_id,child_session_id,usage_id,completed_ms FROM native_executions WHERE source_id=? AND evidence_id=?", id, evidence)
+		if e != nil {
+			return e
+		}
+		var stale []string
+		for rows.Next() {
+			var op, child, usage string
+			var end int64
+			if e = rows.Scan(&op, &child, &usage, &end); e != nil {
+				rows.Close()
+				return e
+			}
+			if v, ok := keep[op]; !ok || v.Evidence != evidence || v.Child != child || v.Usage != usage || v.CompletedMS != end {
+				stale = append(stale, op)
+			}
+		}
+		if e = rows.Err(); e != nil {
+			rows.Close()
+			return e
+		}
+		rows.Close()
+		for _, op := range stale {
+			if _, e = tx.ExecContext(ctx, "DELETE FROM native_executions WHERE source_id=? AND operation_id=?", id, op); e != nil {
+				return e
+			}
+		}
 	}
 	for _, op := range ops {
 		if !digest(op.Evidence) || !digest(op.Operation) || !digest(op.Child) || !digest(op.Usage) || op.CompletedMS <= 0 || op.DurationMS != nil && *op.DurationMS < 0 {

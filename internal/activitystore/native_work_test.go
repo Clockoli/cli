@@ -19,7 +19,7 @@ func TestNativeWorkRequiresLiveTaskAndIgnoresMatcherUsage(t *testing.T) {
 	p.Decisions = []ReconciliationDecision{d}
 	measured := int64(350)
 	x := NativeExecution{Evidence: d.EvidenceID, Operation: s.ScopedID("operation", "one"), Child: b.Sessions[0].ID, Usage: b.Usage[0].ID, DurationMS: &measured, CompletedMS: 1100}
-	if e := s.SaveExecutions(ctx, source, 1, []NativeExecution{x}); e != nil {
+	if e := s.SaveExecutions(ctx, source, 1, map[string]string{d.EvidenceID: b.Sessions[0].ID}, []NativeExecution{x}); e != nil {
 		t.Fatal(e)
 	}
 	report := func() *TaskWorkReport {
@@ -38,12 +38,19 @@ func TestNativeWorkRequiresLiveTaskAndIgnoresMatcherUsage(t *testing.T) {
 	if e := s.SaveAttributionInvocation(ctx, AttributionInvocation{ID: s.ScopedID("usage", "matcher"), ContextID: d.ContextID, ModelID: d.ModelID, PromptVersion: d.PromptVersion, InputTokens: 2500, OutputTokens: 7}); e != nil {
 		t.Fatal(e)
 	}
-	if e := s.SaveExecutions(ctx, source, 1, []NativeExecution{x}); e != nil {
+	if e := s.SaveExecutions(ctx, source, 1, map[string]string{d.EvidenceID: b.Sessions[0].ID}, []NativeExecution{x}); e != nil {
 		t.Fatal(e)
 	}
 	r := report()
 	if r == nil || r.Tasks[d.TaskID] == nil || r.Total.Operations != 1 || r.Total.TokenEvents != 1 || r.Total.Timed != 1 || *r.Total.Duration != 350 || *r.Total.Input != 50 || *r.Total.Cached != 20 || *r.Total.Output != 5 || r.Total.Reasoning != nil {
 		t.Fatalf("incorrect native work: %+v", r)
+	}
+	owner := map[string]string{d.EvidenceID: b.Sessions[0].ID}
+	if e := s.SaveExecutions(ctx, source, 1, owner, nil); e != nil || report() != nil {
+		t.Fatal("disappeared dispatch still counted")
+	}
+	if e := s.SaveExecutions(ctx, source, 1, owner, []NativeExecution{x}); e != nil {
+		t.Fatal(e)
 	}
 	if _, e := s.db.Exec("UPDATE native_executions SET duration_ms=NULL"); e != nil {
 		t.Fatal(e)

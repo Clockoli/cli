@@ -41,5 +41,5 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	for _, op := range ops {
 		work = append(work, activitystore.NativeExecution{Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
 	}
-	return store.SaveExecutions(ctx, id, cursor.Generation, work)
+	return store.SaveExecutions(ctx, id, cursor.Generation, requests, work)
 }

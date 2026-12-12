@@ -28,6 +28,20 @@ type HermesInputs struct {
 // ReadHermesInputs checks the exact inputs consumed by the selected projection.
 // The WAL can change independently in other sessions or after the cutoff.
 func ReadHermesInputs(ctx context.Context, path, from, to string, inventory map[string]Entry) (HermesInputs, error) {
+	return readHermesInputs(ctx, path, from, to, inventory, nil)
+}
+
+// VerifyPrefix allows a later direct turn in a still-running session.
+// Only the exact prepared prefix is published. A deletion, insertion into
+// that prefix, edit, or change in native ownership invalidates the batch.
+func (h HermesInputs) VerifyPrefix(ctx context.Context, path, from, to string, inventory map[string]Entry) error {
+	current, err := readHermesInputs(ctx, path, from, to, inventory, &h)
+	if err != nil || current.Digest != h.Digest {
+		return errors.New("selected Hermes user evidence changed")
+	}
+	return nil
+}
+func readHermesInputs(ctx context.Context, path, from, to string, inventory map[string]Entry, baseline *HermesInputs) (HermesInputs, error) {
 	var out HermesInputs
 	lo, e := time.Parse(time.RFC3339Nano, from)
 	hi, e2 := time.Parse(time.RFC3339Nano, to)
@@ -87,7 +101,7 @@ func ReadHermesInputs(ctx context.Context, path, from, to string, inventory map[
 		if e != nil {
 			return out, e
 		}
-		for rows.Next() {
+		for (baseline == nil || len(out.Sessions[id]) < len(baseline.Sessions[id])) && rows.Next() {
 			var mid int64
 			var ts float64
 			var uid, body sql.NullString

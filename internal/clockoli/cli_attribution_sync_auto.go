@@ -262,6 +262,18 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	var progress *automaticProgress
 	if allowed != nil {
 		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
+		// A malformed OpenCode part can leave a complete metadata cursor.
+		// Isolate that text projection before admitting unaffected peers.
+		if err != nil && selected["opencode"] && len(selected) > 1 {
+			for key := range allowed {
+				if strings.HasPrefix(key, "opencode\x00") {
+					delete(allowed, key)
+					deferred++
+				}
+			}
+			delete(selected, "opencode")
+			progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
+		}
 		if err != nil {
 			return partial("source_selection_changed")
 		}
