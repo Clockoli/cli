@@ -88,7 +88,7 @@ func TestTimeMatcherBoundariesDecisionsAndReport(t *testing.T) {
 		}
 	}
 	report, e := s.TimeReport(ctx, 90, 260)
-	if e != nil || report.HumanTimeMS != 200 || report.UnattributedUsageEvents != 1 {
+	if e != nil || report.HumanTimeMS != 200 || len(report.Harnesses) != 1 || report.Harnesses[0].Assigned != 1 || report.Harnesses[0].Observations != 1 {
 		t.Fatalf("report: %+v %v", report, e)
 	}
 	if len(report.SourceOutcomes) != 1 || report.SourceOutcomes[0].Harness != "hermes" || report.ScopeCount != 1 || report.IncompleteScopeCount != 0 {
@@ -271,4 +271,42 @@ func TestTimeMatcherBoundsEmptyHistoricalRanges(t *testing.T) {
 	if err != nil || !r.Partial || r.Remaining == 0 {
 		t.Fatalf("bounded call consumed all empty ranges: %+v %v", r, err)
 	}
+}
+
+func TestReportRequiresCurrentTaskWithoutTemporalOverlap(t *testing.T) {
+	s, only, _, _ := matchFixture(t)
+	ctx := context.Background()
+	if _, err := s.ReconcileTime(ctx, 90, 260, 100); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		r, err := s.TimeReport(ctx, 90, 260)
+		if err != nil || len(r.Harnesses) != want || want == 1 && (r.Harnesses[0].Observations != 1 || r.Harnesses[0].Assigned != 1) {
+			t.Fatalf("assigned observations: %+v %v", r.Harnesses, err)
+		}
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"unmatched", "ambiguous", "pending", "unattributed_usage_events", "undated_usage_events"} {
+			if strings.Contains(string(raw), `"`+field+`":`) {
+				t.Fatalf("private field %q in report", field)
+			}
+		}
+	}
+	check(0)
+	x, err := s.ExplainTime(ctx, only)
+	if err != nil || len(x.Candidates) != 1 {
+		t.Fatal("missing candidate")
+	}
+	outside := s.ScopedID("observation", "a") // 99 ms, before either human interval
+	if err = s.DecideTime(ctx, outside, x.Candidates[0].TaskID, "confirm"); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if _, err = s.ImportTime(ctx, "repo-1", "human", "user-1", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
 }

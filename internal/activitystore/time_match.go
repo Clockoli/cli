@@ -53,9 +53,6 @@ type TimeHarnessReport struct {
 	Harness      string `json:"harness"`
 	Observations int64  `json:"observations"`
 	Assigned     int64  `json:"assigned"`
-	Ambiguous    int64  `json:"ambiguous"`
-	Unmatched    int64  `json:"unmatched"`
-	Pending      int64  `json:"pending"`
 }
 type TimeReport struct {
 	HumanTimeMS                 int64               `json:"human_time_ms"`
@@ -65,8 +62,6 @@ type TimeReport struct {
 	IncompleteScopeCount        int64               `json:"last_import_partial_scopes"`
 	PendingRanges               int64               `json:"pending_ranges"`
 	SourceUnavailable           bool                `json:"source_unavailable"`
-	UnattributedUsageEvents     int64               `json:"unattributed_usage_events"`
-	UndatedUsageEvents          int64               `json:"undated_usage_events"`
 	PerIssueTokenUsageAvailable bool                `json:"per_issue_token_usage_available"`
 	Partial                     bool                `json:"partial"`
 }
@@ -378,17 +373,29 @@ func (s *Store) TimeReport(ctx context.Context, lowerMS, upperMS int64) (TimeRep
 		return TimeReport{}, timeFailure()
 	}
 	defer tx.Rollback()
-	rows, e := tx.QueryContext(ctx, `SELECT s.harness,count(*),sum(CASE WHEN a.status='assigned' THEN 1 ELSE 0 END),sum(CASE WHEN a.status='ambiguous' THEN 1 ELSE 0 END),sum(CASE WHEN a.status='unmatched' THEN 1 ELSE 0 END),sum(CASE WHEN a.status IS NULL THEN 1 ELSE 0 END) FROM observations o INDEXED BY idx_observations_time JOIN sources s ON s.source_id=o.source_id LEFT JOIN time_assignments a ON a.obs_id=o.id WHERE o.timestamp_ms>=? AND o.timestamp_ms<? GROUP BY s.harness ORDER BY s.harness`, lowerMS, upperMS)
+	// This legacy report owns only confirmed MVP observations. Check
+	// catalog membership in the same snapshot, even during reimport before
+	// reconciliation drains. Existence, not overlap, is the requirement.
+	rows, e := tx.QueryContext(ctx, `
+ SELECT s.harness,count(*)
+ FROM observations o INDEXED BY idx_observations_time
+ JOIN sources s ON s.source_id=o.source_id
+ JOIN time_assignments a ON a.obs_id=o.id AND a.status='assigned'
+ JOIN manual_decisions m ON m.obs_id=a.obs_id AND m.task_id=a.task_id AND m.action='confirm'
+ WHERE o.timestamp_ms>=? AND o.timestamp_ms<?
+ AND EXISTS (SELECT 1 FROM time_entries t JOIN time_scopes sc
+ ON sc.id=t.scope_id AND sc.projection='mvp' WHERE t.task_id=a.task_id)
+ GROUP BY s.harness ORDER BY s.harness`, lowerMS, upperMS)
 	if e != nil {
 		return TimeReport{}, timeFailure()
 	}
 	for rows.Next() {
 		var h TimeHarnessReport
-		if e = rows.Scan(&h.Harness, &h.Observations, &h.Assigned, &h.Ambiguous, &h.Unmatched, &h.Pending); e != nil {
+		if e = rows.Scan(&h.Harness, &h.Assigned); e != nil {
 			break
 		}
+		h.Observations = h.Assigned
 		out.Harnesses = append(out.Harnesses, h)
-		out.Partial = out.Partial || h.Pending > 0
 	}
 	if e == nil {
 		e = rows.Err()
@@ -402,14 +409,8 @@ func (s *Store) TimeReport(ctx context.Context, lowerMS, upperMS int64) (TimeRep
 	if e != nil {
 		return TimeReport{}, timeFailure()
 	}
-	e = tx.QueryRowContext(ctx, `SELECT count(*) FROM usage_events WHERE timestamp_ms>=? AND timestamp_ms<?`, lowerMS, upperMS).Scan(&out.UnattributedUsageEvents)
-	if e != nil {
-		return TimeReport{}, timeFailure()
-	}
-	e = tx.QueryRowContext(ctx, `SELECT count(*) FROM usage_events WHERE timestamp_ms IS NULL`).Scan(&out.UndatedUsageEvents)
-	if e != nil {
-		return TimeReport{}, timeFailure()
-	}
+	// Native counters in usage_events belong to local evidence. Without
+	// task-level attribution they cannot be presented as work or cost.
 	var queued int64
 	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM time_ranges`).Scan(&queued); e != nil {
 		return TimeReport{}, timeFailure()

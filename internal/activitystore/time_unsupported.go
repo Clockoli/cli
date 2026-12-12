@@ -58,9 +58,6 @@ type TimeHarnessReport struct {
 	Harness      string `json:"harness"`
 	Observations int64  `json:"observations"`
 	Assigned     int64  `json:"assigned"`
-	Ambiguous    int64  `json:"ambiguous"`
-	Unmatched    int64  `json:"unmatched"`
-	Pending      int64  `json:"pending"`
 }
 type TimeReport struct {
 	HumanTimeMS                 int64               `json:"human_time_ms"`
@@ -70,8 +67,6 @@ type TimeReport struct {
 	IncompleteScopeCount        int64               `json:"last_import_partial_scopes"`
 	PendingRanges               int64               `json:"pending_ranges"`
 	SourceUnavailable           bool                `json:"source_unavailable"`
-	UnattributedUsageEvents     int64               `json:"unattributed_usage_events"`
-	UndatedUsageEvents          int64               `json:"undated_usage_events"`
 	PerIssueTokenUsageAvailable bool                `json:"per_issue_token_usage_available"`
 	Partial                     bool                `json:"partial"`
 }

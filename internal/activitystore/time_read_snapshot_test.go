@@ -44,7 +44,7 @@ func TestTimeReadSnapshotsDuringManualDecisions(t *testing.T) {
 			t.Fatalf("inconsistent explanation snapshot: %s %d %v", x.Status, len(x.Candidates), err)
 		}
 		r, err := s.TimeReport(ctx, 90, 260)
-		if err != nil || len(r.Harnesses) != 1 || r.Harnesses[0].Observations != 7 || r.Harnesses[0].Assigned+r.Harnesses[0].Ambiguous+r.Harnesses[0].Unmatched+r.Harnesses[0].Pending != 7 {
+		if err != nil || len(r.Harnesses) != 0 || r.HumanTimeMS != 200 {
 			t.Fatalf("inconsistent aggregate snapshot: %+v %v", r, err)
 		}
 	}
