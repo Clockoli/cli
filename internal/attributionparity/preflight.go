@@ -17,12 +17,16 @@ var related = regexp.MustCompile(`(?i)\b(?:depends? on|dependency|related|see al
 var review = regexp.MustCompile(`(?i)\b(?:review|audit|evaluate|read|look at|check)\b|(?:почитай|посмотри|изучи|проверь|оцен[иь]|подтверди)`)
 var synthetic = regexp.MustCompile(`(?i)^\s*(?:\[IMPORTANT:|\[INTERNAL NOTIFICATION|\[ASYNC DELEGATION|\[CONTEXT COMPACTION|\[System:|#\s*AGENTS\.md instructions|Write a Git commit message for the supplied changes\.)`)
 var machine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:|\+\s+(?:export|token=|source=|set\s+-)|Waiting for the cluster test|\{\s*"(?:card|data|results)"\s*:)`)
+var generalMachine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\S+\s+\[?(?:DEBUG|INFO|WARN|ERROR|TRACE)\b|\+\s+(?:export|token=|source=|set\s+-)|Waiting for the cluster test|\{\s*"(?:card|data|results)"\s*:)`)
 var localPath = regexp.MustCompile(`(?i)(?:file://)?/(?:Users|home|private|var|tmp|opt|root|Volumes)/(?:[^\s,;"<>\]\)]+)`)
 var privateRepo = regexp.MustCompile(`(?i)\bmanticoresoftware/clockoli-data\b`)
 var recognizableSecret = regexp.MustCompile(`(?i)(?:\bauthorization:\s*bearer\s+|\b(?:api[_-]?key|access[_-]?token|secret|password|token)["']?\s*[:=]\s*)(?:"[^"]*"?|'[^']*'?|[^\s,;"<>]+)|\b(?:gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{16,})\b`)
 var wireLink = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
 var wireEmail = regexp.MustCompile(`(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
-var generatedContext = regexp.MustCompile(`(?i)^\s*(?:context:|(?:итог|summary)[\s\\]+(?:цель|goal)(?:[\s:]|$)|#{2,}\s*(?:code notes|note \d+)|<environment_context>|You are a bounded task-attribution classifier|SUPPLIED JSON DATA:)|<!--\s*air-session-note|clockoli-(?:attribution|automatic-replay|ai-attribution-product-plan)|Clockoli.{0,40}(?:attribution (?:classifier|evaluation|development)|phase 4)`)
+
+// These are native or integration envelope markers. A heading, summary,
+// pasted instruction or reference to Clockoli is not invocation provenance.
+var generatedContext = regexp.MustCompile(`(?i)^\s*(?:<environment_context>|\[INTERNAL NOTIFICATION|\[ASYNC DELEGATION|\[CONTEXT COMPACTION|\[System:|#\s*AGENTS\.md instructions)|<!--\s*air-session-notes?:`)
 var wireClause = regexp.MustCompile(`[.!?;\n]+(?:\s+|$)`)
 var continuation = regexp.MustCompile(`(?i)^\s*(?:ок\b|давай\b|продолж|сделай\b|исправь\b|посмотри\b|проверь\b|fix\b|continue\b|proceed\b|implement\s+the\s+proposed)`)
 
@@ -224,7 +228,7 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 	return tasks, edges
 }
 
-const GeneralLexicalPolicy = "general-lexical-v3"
+const GeneralLexicalPolicy = "general-lexical-v4"
 
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
 	return preflightWithPolicy(db, retr, graphPath, "")
@@ -289,7 +293,11 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			projectMention := project != "" && strings.Contains(strings.ToLower(text), project)
 			metaRelated := h["repository_hint"].(bool) || h["branch_hint"].(bool)
 			explicit := h["explicit_reference"].(bool)
-			if synthetic.MatchString(text) || machine.MatchString(text) || policy == GeneralLexicalPolicy && generatedContext.MatchString(text) {
+			wrapper := synthetic.MatchString(text) || machine.MatchString(text)
+			if policy == GeneralLexicalPolicy {
+				wrapper = generatedContext.MatchString(text) || generalMachine.MatchString(text)
+			}
+			if wrapper {
 				pruned["synthetic_or_machine_output_not_direct_instruction"]++
 				continue
 			}

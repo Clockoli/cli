@@ -1,0 +1,52 @@
+package attributionsource
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/Clockoli/cli/internal/attributionprovider"
+)
+
+// Keep classification local to a native invocation. A human can paste the
+// very same prompt into a development thread. Never infer automation from
+// the project name, subject matter, or authorship of the text.
+type codexInvocation struct {
+	automated, ide, exec bool
+}
+
+func (i *codexInvocation) observe(meta map[string]any) {
+	origin, _ := meta["originator"].(string)
+	source, _ := meta["source"].(string)
+	thread, _ := meta["thread_source"].(string)
+	cwd, _ := meta["cwd"].(string)
+	if thread != "user" && source == "vscode" && origin == "air-plugin:phpstorm" {
+		i.ide = true
+	}
+	if source != "exec" && origin != "codex_exec" && origin != "codex-exec" {
+		return
+	}
+	i.exec = true
+	// The provider uses os.MkdirTemp(base,"clockoli-attribution-").
+	// The evaluation runner works under its dedicated replay directory.
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(cwd)), "/") {
+		suffix, ok := strings.CutPrefix(part, "clockoli-attribution-")
+		if (ok && suffix != "" && strings.Trim(suffix, "0123456789") == "") || part == "clockoli-automatic-replay" {
+			i.automated = true
+		}
+	}
+}
+
+func (i codexInvocation) exclusion(text string, requests []request) string {
+	// An older exec trace may lack cwd. Require the protocol envelope
+	// as well as the non-interactive launcher, never just its opening line.
+	if i.automated || (i.exec && strings.HasPrefix(text, attributionprovider.BatchPreamble)) {
+		return "excluded_clockoli_invocation"
+	}
+	if i.ide && len(requests) == 2 && strings.HasPrefix(strings.TrimSpace(text), "Write a Git commit message for the supplied changes.") {
+		preface, _ := requests[0].text.(string)
+		if strings.HasPrefix(strings.TrimSpace(preface), "# AGENTS.md instructions") {
+			return "excluded_ide_commit_template"
+		}
+	}
+	return ""
+}

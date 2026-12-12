@@ -345,6 +345,7 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 	var firstStamp, last, title string
 	var repositoryValue, branchValue any
 	requests := []request{}
+	var invocation codexInvocation
 	for {
 		raw, err := reader.ReadBytes('\n')
 		if err != nil && err != io.EOF {
@@ -376,6 +377,7 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 		if entry.Agent == "codex" {
 			p := obj(d["payload"])
 			if d["type"] == "session_meta" && p != nil {
+				invocation.observe(p)
 				g := obj(p["git"])
 				repositoryValue = first(repository(g["repository_url"]), repository(p["cwd"]))
 				branchValue, e = gitBranch(g["branch"], b.result.Counts, b.result.Redactions)
@@ -432,6 +434,15 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 		return e
 	}
 	for _, r := range requests {
+		// Native session metadata can follow the first response item. Classify
+		// after reading the complete stream, before indexing any request text.
+		if entry.Agent == "codex" && !b.cohortStart.IsZero() {
+			text, _ := r.text.(string)
+			if reason := invocation.exclusion(text, requests); reason != "" {
+				b.result.Counts[reason]++
+				continue
+			}
+		}
 		if e = b.request(sid, entry.Agent, r.locator, r.stamp, r.origin, r.text, "", nil); e != nil {
 			return e
 		}
@@ -568,7 +579,7 @@ func (b *builder) hermes(ctx context.Context, state *sql.DB, lookup map[string]s
 		uid = nuid.String
 		rid := lookup[root(sid)]
 		if rid == "" {
-			rid = source
+			rid = sourceID(b.key, "hermes", root(sid))
 		}
 		if seen[rid] == nil {
 			seen[rid] = map[string]bool{}

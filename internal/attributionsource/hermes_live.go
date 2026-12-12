@@ -159,7 +159,7 @@ func (b *builder) hermesLive(ctx context.Context, state *sql.DB, lookup map[stri
 	for _, m := range messages {
 		rid := lookup[root(m.session)]
 		if rid == "" {
-			rid = lookup[m.session]
+			rid = sourceID(b.key, "hermes", root(m.session))
 		}
 		if seen[rid] == nil {
 			seen[rid] = map[string]bool{}
