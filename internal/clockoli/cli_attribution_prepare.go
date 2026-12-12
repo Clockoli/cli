@@ -61,7 +61,7 @@ func runAttributionPortPrepare(args []string, stdout, stderr io.Writer) int {
 	return runAttributionPortPrepareScoped(args, stdout, stderr, false)
 }
 
-func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, automatic bool) int {
+func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, automatic bool, history ...attributionparity.ContinuationContext) int {
 	flags := flag.NewFlagSet("attribution port-prepare", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	sourceMap := flags.String("source-map", "", "local selected source map")
@@ -178,10 +178,10 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 	if live {
 		buildattributionnative = attributionnative.Build
 	}
-	if _, err := buildattributionnative(ctx, attributionnative.Config{HermesLive: live,
+	if native, err := buildattributionnative(ctx, attributionnative.Config{HermesLive: live,
 		Corpus: corpus, SourceIndex: index, Inventory: *sourceMap,
 		HermesState: *state, IdentityKey: *idKey, AliasKey: *aliasKey, Output: activity, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
-	}); err != nil {
+	}); err != nil || *policy == attributionparity.GeneralLexicalPolicy && native.Counts["codex_snapshot_hash_mismatch"] > 0 {
 		fmt.Fprintln(stderr, "Offline native activity incomplete; private output retained")
 		return 1
 	}
@@ -227,5 +227,5 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		"--activity-db", activity, "--manifest", *manifest,
 		"--graph", *graph, "--output", filepath.Join(*output, "batch"),
 		"--cohort-start-utc", *cohortStart, "--cutoff-utc", *cutoff,
-	}, stdout, stderr, automatic)
+	}, stdout, stderr, automatic, history...)
 }

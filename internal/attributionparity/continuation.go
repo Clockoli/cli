@@ -38,7 +38,7 @@ func verifiedContinuation(prev, now activity, title string) (continuationEvidenc
 	}
 	before, current := stringsJSON(prev.Chunks), stringsJSON(now.Chunks)
 	a, b := strings.Join(before, " "), strings.TrimSpace(strings.Join(current, " "))
-	if b == "" || generatedContext.MatchString(b) || generalMachine.MatchString(b) || strings.HasPrefix(b, "<") || strings.HasPrefix(b, "[") {
+	if b == "" || changeSubject.MatchString(b) || generatedContext.MatchString(b) || generalMachine.MatchString(b) || strings.HasPrefix(b, "<") || strings.HasPrefix(b, "[") {
 		return no, false
 	}
 	terms := words(wireLink.ReplaceAllString(title, ""))

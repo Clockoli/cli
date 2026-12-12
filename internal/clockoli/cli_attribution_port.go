@@ -19,7 +19,7 @@ func runAttributionPortOffline(args []string, stdout, stderr io.Writer) int {
 	return runAttributionPortOfflineScoped(args, stdout, stderr, false)
 }
 
-func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, automatic bool) int {
+func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, automatic bool, history ...attributionparity.ContinuationContext) int {
 	flags := flag.NewFlagSet("attribution port-offline", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	activity := flags.String("activity-db", "", "explicit local activity snapshot")
@@ -47,7 +47,7 @@ func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, au
 		return 1
 	}
 	inputs := attributionparity.Inputs{ActivityDB: *activity, Manifest: *manifest, Graph: *graph, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff, Policy: *policy}
-	if err := attributionparity.Run(inputs, *output); err != nil {
+	if err := attributionparity.Run(inputs, *output, history...); err != nil {
 		fmt.Fprintln(stderr, "Offline attribution preparation incomplete; private output retained for inspection")
 		return 1
 	}

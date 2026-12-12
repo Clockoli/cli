@@ -146,7 +146,7 @@ func salientGeneral(chunks []string, terms map[string]bool, limit int) ([]string
 		}
 		for _, part := range wireClause.Split(scrubGeneral(chunk), -1) {
 			part = strings.TrimSpace(part)
-			if part == "" {
+			if part == "" || privateAside.MatchString(part) {
 				continue
 			}
 			clauses++
@@ -228,13 +228,13 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 	return tasks, edges
 }
 
-const GeneralLexicalPolicy = "general-lexical-v5"
+const GeneralLexicalPolicy = "general-lexical-v6"
 
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
 	return preflightWithPolicy(db, retr, graphPath, "")
 }
 
-func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy string) (map[string]any, map[string]any, error) {
+func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy string, history ...ContinuationContext) (map[string]any, map[string]any, error) {
 	if policy != "" && policy != GeneralLexicalPolicy {
 		return nil, nil, fmt.Errorf("unknown matching policy")
 	}
@@ -354,8 +354,12 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 	}
 	continuations := map[string]continuationEvidence{}
 	if policy == GeneralLexicalPolicy {
-		boundGeneralOffers(offers)
 		continuations = continuationOffers(records, offers, tasks, rankMaps)
+		if len(history) == 1 && len(history[0].Groups) > 0 {
+			if e := priorTaskOffers(db, history[0], records, offers, tasks, rankMaps, continuations); e != nil {
+				return nil, nil, e
+			}
+		}
 		boundGeneralOffers(offers)
 		counts["eligible_pairs"], counts["model_pairs"], counts["deterministic_pairs"] = 0, 0, 0
 		for _, byTask := range offers {
@@ -526,9 +530,10 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 func boundGeneralOffers(offers map[string]map[string]any) {
 	for _, byTask := range offers {
 		type candidate struct {
-			id    string
-			rank  int
-			score float64
+			id       string
+			rank     int
+			score    float64
+			priority int
 		}
 		list := make([]candidate, 0, len(byTask))
 		for id, raw := range byTask {
@@ -538,10 +543,22 @@ func boundGeneralOffers(offers map[string]map[string]any) {
 			}
 			rank, _ := v["rank"].(int)
 			score, _ := v["score"].(float64)
-			list = append(list, candidate{id, rank, score})
+			priority := 0
+			switch v["evidence"] {
+			case "reference_mention":
+				priority = 3
+			case "verified_continuation":
+				priority = 2
+			case "adjacent_instruction":
+				priority = 1
+			}
+			list = append(list, candidate{id, rank, score, priority})
 		}
 		sort.Slice(list, func(i, j int) bool {
 			x, y := list[i], list[j]
+			if x.priority != y.priority {
+				return x.priority > y.priority
+			}
 			if x.score != y.score {
 				return x.score > y.score
 			}

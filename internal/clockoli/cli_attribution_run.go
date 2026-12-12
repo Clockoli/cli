@@ -239,7 +239,7 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 		fmt.Fprintln(diag, "Selected source map invalid")
 		return 1
 	}
-	if automatic && c.prepare.HermesState != "" {
+	if (automatic || c.prepare.MatchingPolicy == attributionparity.GeneralLexicalPolicy) && c.prepare.HermesState != "" {
 		for _, entry := range inventory {
 			if entry.Agent == "hermes" && entry.SourcePath != "" {
 				c.prepare.HermesLive = true

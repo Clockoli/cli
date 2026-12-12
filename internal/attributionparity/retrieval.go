@@ -545,7 +545,7 @@ func SerializeBatch(preamble []byte, payload any) ([]byte, error) {
 }
 
 // Run generates retrieval and a single-batch provider draft without calling a provider.
-func Run(in Inputs, out string) error {
+func Run(in Inputs, out string, history ...ContinuationContext) error {
 	if in.ActivityDB == "" || in.Manifest == "" || in.Graph == "" {
 		return fmt.Errorf("explicit activity, manifest and graph required")
 	}
@@ -564,7 +564,7 @@ func Run(in Inputs, out string) error {
 	if e = writeJSON(out+"/retrieval-frozen-v2.json", retr); e != nil {
 		return e
 	}
-	payload, trace, e := preflightWithPolicy(db, retr, in.Graph, in.Policy)
+	payload, trace, e := preflightWithPolicy(db, retr, in.Graph, in.Policy, history...)
 	if e != nil {
 		return e
 	}

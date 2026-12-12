@@ -107,3 +107,9 @@ type WorkSample struct {
 func (*Store) WorkSamples(context.Context, string, int64, int64) ([]*WorkSample, error) {
 	return nil, errUnsupported
 }
+
+func (*Store) VerifiedPredecessor(context.Context, string, string, string, string, string, string, int64, bool) bool {
+	return false
+}
+
+func (*TimeReport) ApplyHumanSnapshot(map[string]int64) {}

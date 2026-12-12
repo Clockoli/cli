@@ -162,7 +162,7 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 	var lo, hi float64
 	e := tx.QueryRowContext(ctx, `SELECT p.timestamp,coalesce((SELECT min(timestamp) FROM messages
  WHERE session_id=p.session_id AND timestamp>=p.timestamp AND (timestamp>p.timestamp OR id>p.id)
- AND role='user' AND (?4 OR (display_kind IS NULL AND coalesce(_compressed_summary,0)=0))),?1)
+ AND role='user' AND (?4 OR (display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)))),?1)
  FROM messages p WHERE p.id=?2 AND p.session_id=?3`, float64(end.UnixMilli())/1000, m.ID, m.SessionID, m.DisplayKind.String == "async_delegation_complete").Scan(&lo, &hi)
 	if e != nil {
 		return nil, e
@@ -299,12 +299,12 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 	return out, nil
 }
 
-// Compression creates a new native parent. Only a fresh completion receipt
-// for an already verified dispatch can resume its work. The session edge
-// alone, copied context and subsequent direct instructions confer no ownership.
+// A unique TUI compression successor needs either a live tool handoff or
+// a fresh receipt for a verified dispatch. Mere ancestry is insufficient.
 func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalHermesDateMessage, ev string, end time.Time, initial []HermesExecution) ([]HermesExecution, []HermesInterval, error) {
-	if len(initial) == 0 {
-		return nil, nil, nil
+	var hasUID bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='message_uid')").Scan(&hasUID); err != nil {
+		return nil, nil, err
 	}
 	var ops []HermesExecution
 	var spans []HermesInterval
@@ -316,7 +316,7 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 	}
 	register(initial)
 	seen := map[string]bool{m.SessionID: true}
-	for len(pending) > 0 {
+	for hasUID || len(pending) > 0 {
 		var count int
 		var next sql.NullString
 		var born sql.NullFloat64
@@ -324,7 +324,7 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
  FROM sessions p JOIN sessions c ON c.parent_session_id=p.id AND c.created_source='tui'
  WHERE p.id=?1 AND p.created_source='tui' AND p.end_reason='compression'
  AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='user'
- AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0
+ AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)
  AND (timestamp,id)> (SELECT timestamp,id FROM messages WHERE id=?2))`, m.SessionID, m.ID).Scan(&count, &next, &born)
 		if err != nil {
 			return nil, nil, err
@@ -333,6 +333,34 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 			break
 		}
 		seen[next.String] = true
+		if hasUID {
+			resume, ok, e := hermesToolHandoff(ctx, tx, m, next.String, born.Float64, end)
+			if e != nil {
+				return nil, nil, e
+			}
+			if ok {
+				work, e := hermesChildren(ctx, tx, path, resume, ev, end)
+				if e != nil {
+					return nil, nil, e
+				}
+				register(work)
+				owned := map[string]bool{}
+				for d := range pending {
+					owned[d] = true
+				}
+				parts, e := hermesParent(ctx, tx, resume, end, owned)
+				if e != nil {
+					return nil, nil, e
+				}
+				ops = append(ops, work...)
+				spans = append(spans, parts...)
+				m = resume
+				continue
+			}
+		}
+		if len(pending) == 0 {
+			break
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT id,timestamp,coalesce(display_kind,''),
  CASE WHEN display_kind='async_delegation_complete' THEN substr(content,1,180) ELSE '' END
  FROM messages WHERE session_id=? AND role='user' AND timestamp>=? AND timestamp<?
@@ -402,4 +430,41 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 		}
 	}
 	return ops, spans, nil
+}
+
+// Only native recovery envelopes attached to a matching lifecycle marker
+// can be transparent to the ownership check. User-authored prose is a boundary.
+const hermesInternalResume = `(coalesce(substr(content,1,64),'') LIKE '[Your active task list was preserved across context compression]%' AND EXISTS(
+ SELECT 1 FROM messages marker WHERE marker.session_id=messages.session_id AND marker._compressed_summary=1 AND marker.timestamp<=messages.timestamp AND messages.timestamp-marker.timestamp<1))
+ OR (coalesce(content,'')='[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]' AND EXISTS(
+ SELECT 1 FROM messages marker WHERE marker.session_id=messages.session_id AND marker.display_kind='process_complete' AND marker.timestamp<=messages.timestamp AND messages.timestamp-marker.timestamp<30))`
+
+// The last operation of the interrupted request must be a tool result,
+// copied with the same native UID, time and call ID into a fresh summary.
+// Never read tool bodies or charge the gap across the compression boundary.
+func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, next string, born float64, end time.Time) (LocalHermesDateMessage, bool, error) {
+	var out LocalHermesDateMessage
+	var id int64
+	var stamp float64
+	err := tx.QueryRowContext(ctx, `WITH tail AS (
+ SELECT role,message_uid,tool_call_id,tool_name,timestamp FROM messages
+ WHERE session_id=?1 AND id>?2 AND timestamp>=(SELECT timestamp FROM messages WHERE id=?2)
+ ORDER BY timestamp DESC,id DESC LIMIT 1)
+ SELECT marker.id,marker.timestamp FROM messages marker
+ WHERE marker.session_id=?3 AND marker.role='user' AND marker._compressed_summary=1
+ AND marker.timestamp>=?4 AND marker.timestamp<?5
+ AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4)=1
+ AND NOT EXISTS(SELECT 1 FROM messages direct WHERE direct.session_id=?3 AND direct.timestamp>=?4 AND direct.timestamp<marker.timestamp AND direct.role='user' AND coalesce(direct._compressed_summary,0)=0)
+ AND (SELECT count(*) FROM tail t JOIN messages copy ON copy.session_id=?3 AND copy.message_uid=t.message_uid
+ AND copy.role='tool' AND copy.tool_call_id=t.tool_call_id AND copy.tool_name=t.tool_name AND copy.timestamp=t.timestamp
+ WHERE t.role='tool' AND t.message_uid<>'' AND t.tool_call_id<>'' AND t.timestamp<?4 AND t.tool_name NOT IN ('ask_user','clarify'))=1`, m.SessionID, m.ID, next, born, float64(end.UnixMilli())/1000).Scan(&id, &stamp)
+	if err == sql.ErrNoRows {
+		return out, false, nil
+	}
+	if err != nil {
+		return out, false, err
+	}
+	t, e := localHermesPageTime(stamp)
+	out.LocalHermesRow = LocalHermesRow{ID: id, SessionID: next, Timestamp: t}
+	return out, e == nil, e
 }

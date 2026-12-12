@@ -169,3 +169,57 @@ func TestInstructionHermesCompressedReceipt(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedToolHandoffWithoutPendingDelegation(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	_, e = db.Exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY,created_source TEXT,source TEXT,started_at REAL,ended_at REAL,parent_session_id TEXT,end_reason TEXT);
+ CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,timestamp REAL,role TEXT,content TEXT,tool_name TEXT,tool_call_id TEXT,display_kind TEXT,_compressed_summary INTEGER,finish_reason TEXT,message_uid TEXT);
+ INSERT INTO sessions VALUES ('s','tui','local',100,120,NULL,'compression'), ('c','tui','local',120,NULL,'s',NULL), ('w','subagent','subagent',132,137,'c','agent_close');
+ INSERT INTO messages VALUES
+ (1,'s',101,'user','request',null,null,null,0,null,'ask'),
+ (2,'s',112,'tool','', 'test','tool1',null,0,null,'uid'),
+ (3,'c',121,'user','summary',null,null,null,1,null,'summary'),
+ (4,'c',112,'tool','','test','tool1',null,0,null,'uid'),
+ (5,'c',131,'assistant','',null,null,null,0,'tool_calls','assistant'),
+ (6,'c',132,'tool','{"status":"dispatched","mode":"background","delegation_id":"next","goals":["job"],"live_transcripts":["ignored"]}','delegate_task','call',null,0,null,'dispatch'),
+ (7,'w',132,'user','job',null,null,null,0,null,'goal'),
+ (8,'c',133,'assistant','',null,null,null,0,'stop','stop'),
+ (9,'c',138,'user','switch subject',null,null,null,0,null,'new');`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tx, e := db.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1, SessionID: "s", Timestamp: time.Unix(101, 0)}}
+	check := func(n int) {
+		t.Helper()
+		ops, spans, e := compressedHermesWork(context.Background(), tx, "", m, "ev", time.Unix(200, 0), nil)
+		if e != nil || len(ops) != n || len(spans) != n || n == 1 && (spans[0].Start != 121000 || spans[0].End != 133000 || ops[0].Child != "w") {
+			t.Fatal(e, ops, spans)
+		}
+	}
+	check(1)
+	for _, stmt := range []string{"UPDATE messages SET message_uid='other' WHERE id=4", "UPDATE messages SET tool_call_id='other' WHERE id=4", "UPDATE messages SET _compressed_summary=0 WHERE id=3", "INSERT INTO messages(id,session_id,timestamp,role) VALUES(10,'s',115,'user')", "UPDATE sessions SET end_reason='fork' WHERE id='s'", "UPDATE messages SET timestamp=131.5 WHERE id=9"} {
+		if _, err := tx.Exec("SAVEPOINT mismatch;" + stmt); err != nil {
+			t.Fatal(err)
+		}
+		if stmt == "UPDATE messages SET timestamp=131.5 WHERE id=9" {
+			ops, _, err := compressedHermesWork(context.Background(), tx, "", m, "ev", time.Unix(200, 0), nil)
+			if err != nil || len(ops) != 0 {
+				t.Fatal("crossed fresh instruction", ops, err)
+			}
+		} else {
+			check(0)
+		}
+		if _, err := tx.Exec("ROLLBACK TO mismatch; RELEASE mismatch"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

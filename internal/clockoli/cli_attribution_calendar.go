@@ -143,14 +143,7 @@ func runAttributionCalendar(args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, "Usage: clockoli attribution calendar")
 		return 2
 	}
-	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
-	if path == "" {
-		base, e := os.UserConfigDir()
-		if e == nil {
-			path = filepath.Join(base, "clockoli", "bridge")
-		}
-	}
-	t, e := clockolitime.LatestLocalTransport(path)
+	t, e := latestCalendarSnapshot()
 	if e == nil {
 		if n, e := publishTaskCalendar(t); e == nil {
 			fmt.Fprintf(out, "{\"state\":\"published\",\"tasks\":%d,\"coverage\":\"partial\"}\n", n)
@@ -159,4 +152,33 @@ func runAttributionCalendar(args []string, out, diag io.Writer) int {
 	}
 	fmt.Fprintln(diag, "Local calendar unavailable. Check the private bridge snapshot and saved consent.")
 	return 1
+}
+
+func latestCalendarSnapshot() (clockolitime.TransportSnapshot, error) {
+	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
+	if path == "" {
+		base, e := os.UserConfigDir()
+		if e == nil {
+			path = filepath.Join(base, "clockoli", "bridge")
+		}
+	}
+	return clockolitime.LatestLocalTransport(path)
+
+}
+
+// Only the default live report may overlay the latest complete, actor-bound
+// local snapshot. Explicit databases and historical windows remain reproducible.
+func latestTaskHuman(s *activitystore.Store, report *activitystore.TimeReport, t clockolitime.TransportSnapshot, lo, hi int64) {
+	flags, err := automaticSyncScopeForWindow(t, activityWindow{time.UnixMilli(lo).UTC(), time.UnixMilli(hi).UTC()})
+	if err != nil {
+		return
+	}
+	p := flags.prepare
+	scope := s.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
+	totals := map[string]int64{}
+	for _, r := range t.Snapshot.Records {
+		id := s.ScopedID("clockoli-time-task", scope, r.TaskKind, r.TaskID)
+		totals[id] += max(int64(0), min(hi, r.EndUTC.UnixMilli())-max(lo, r.StartUTC.UnixMilli()))
+	}
+	report.ApplyHumanSnapshot(totals)
 }

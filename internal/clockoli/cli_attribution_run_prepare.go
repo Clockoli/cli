@@ -623,6 +623,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		store.Close()
 		return fail("task index failed")
 	}
+	history := priorTaskContext(ctx, store, c, snapshot, inventory)
 	ids := make([]string, 0, len(inventory))
 	for id := range inventory {
 		ids = append(ids, id)
@@ -704,7 +705,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		return fail("manifest write failed")
 	}
 	var output, diagnostic bytes.Buffer
-	if runAttributionPortPrepareScoped([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--matching-policy", c.MatchingPolicy, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true) != 0 {
+	if runAttributionPortPrepareScoped([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--matching-policy", c.MatchingPolicy, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true, history) != 0 {
 		return fail("port preparation incomplete")
 	}
 	var summary struct {

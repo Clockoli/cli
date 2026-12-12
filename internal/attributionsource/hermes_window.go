@@ -20,9 +20,10 @@ type HermesEvidence struct {
 	UID         string
 }
 type HermesInputs struct {
-	Digest   string
-	Sessions map[string][]HermesEvidence
-	Roots    map[string]string
+	Digest     string
+	Sessions   map[string][]HermesEvidence
+	Roots      map[string]string
+	Continuity map[string]string
 }
 
 // ReadHermesInputs checks the exact inputs consumed by the selected projection.
@@ -124,6 +125,50 @@ func readHermesInputs(ctx context.Context, path, from, to string, inventory map[
 		}
 		if len(out.Sessions[id]) == 0 {
 			return out, errors.New("Hermes direct evidence changed")
+		}
+	}
+	// Only unbranched, native compression can carry task context.
+	// A missing direct turn in an unselected session breaks the chain.
+	out.Continuity = map[string]string{}
+	var hasReason bool
+	if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='end_reason')").Scan(&hasReason); e != nil {
+		return out, e
+	}
+	for _, id := range ids {
+		group := id
+		seenGroup := map[string]bool{}
+		for hasReason && parents[group] != "" {
+			if seenGroup[group] {
+				return out, errors.New("cyclic compression")
+			}
+			seenGroup[group] = true
+			var ok bool
+			parent := parents[group]
+			if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND created_source='tui' AND end_reason='compression' AND (SELECT count(*) FROM sessions WHERE parent_session_id=?1 AND created_source='tui')=1 AND (?2 OR NOT EXISTS(SELECT 1 FROM messages INDEXED BY "+idx+" WHERE session_id=?1 AND role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0)))", parent, len(out.Sessions[parent]) > 0).Scan(&ok); e != nil {
+				return out, e
+			}
+			if !ok {
+				break
+			}
+			if prev := out.Continuity[parent]; prev != "" {
+				group = prev
+				break
+			}
+			if _, known := parents[parent]; !known {
+				var grand sql.NullString
+				if e = tx.QueryRowContext(ctx, "SELECT parent_session_id FROM sessions WHERE id=?", parent).Scan(&grand); e != nil {
+					return out, e
+				}
+				parents[parent] = grand.String
+			}
+			group = parent
+			if group == id {
+				return out, errors.New("cyclic compression")
+			}
+		}
+		out.Continuity[id] = group
+		if e = enc.Encode([]string{id, group}); e != nil {
+			return out, e
 		}
 	}
 	// Only ancestor IDs are needed for compression lineage. Do not import

@@ -18,6 +18,9 @@ import (
 // Read at most the committed byte count plus one EOF probe. A growing file
 // cannot turn a stat-based budget into an unbounded full-file hash.
 func automaticHashSourceBounded(ctx context.Context, path string, size int64) (string, error) {
+	return hashSelectedExtent(ctx, path, size, true)
+}
+func hashSelectedExtent(ctx context.Context, path string, size int64, requireEOF bool) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -42,6 +45,9 @@ func automaticHashSourceBounded(ctx context.Context, path string, size int64) (s
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if !requireEOF {
+		return hex.EncodeToString(h.Sum(nil)), nil
 	}
 	var extra [1]byte
 	n, err := f.Read(extra[:])

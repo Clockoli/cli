@@ -80,7 +80,14 @@ func runTimeAttribution(args []string, stdout, stderr io.Writer) int {
 	case "match":
 		value, err = store.ReconcileTime(ctx, lower, upper, *limit)
 	case "report":
-		value, err = store.TimeReport(ctx, lower, upper)
+		var report activitystore.TimeReport
+		report, err = store.TimeReport(ctx, lower, upper)
+		if err == nil && *path == "" && *at == "" && attributionRunHasConsent() {
+			if snapshot, e := latestCalendarSnapshot(); e == nil {
+				latestTaskHuman(store, &report, snapshot, lower, upper)
+			}
+		}
+		value = report
 	case "candidates":
 		value, err = store.ListTimeDecisions(ctx, lower, upper, *limit, *afterMS, *afterID)
 	case "explain":

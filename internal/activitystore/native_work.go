@@ -13,14 +13,16 @@ import (
 
 // A link must still belong to the active publication, source revision and
 // catalog. A timer's interval is never a gate on legitimate agent work.
-const currentWorkLinks = `
- SELECT DISTINCT d.scope_id,d.source_id,d.source_generation,d.evidence_id,l.task_id,o.session_id,o.turn_id,o.timestamp_ms,s.harness
+const currentWorkLinks = `SELECT DISTINCT d.scope_id,d.source_id,d.source_generation,d.evidence_id,l.task_id,o.session_id,o.turn_id,o.timestamp_ms,s.harness` + linkOwnership + exactLinkSource + linkCatalog
+const linkOwnership = `
  FROM reconciliation_links l JOIN reconciliation_decisions d ON d.id=l.decision_id
  JOIN reconciliation_publications p ON p.scope_id=d.scope_id AND p.source_id=d.source_id AND p.evidence_id=d.evidence_id
  AND p.algorithm_version=d.algorithm_version AND p.model_id=d.model_id AND p.prompt_version=d.prompt_version
  AND p.context_id=d.context_id AND p.candidate_set_id=d.candidate_set_id AND p.retired=0
  JOIN sources s ON s.source_id=d.source_id AND s.status='complete' AND s.generation=d.source_generation
- AND s.fingerprint=d.source_fingerprint AND s.source_identity=d.source_identity AND s.offset=d.source_offset AND s.source_size=d.source_size
+ AND s.source_identity=d.source_identity`
+const exactLinkSource = ` AND s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size`
+const linkCatalog = `
  JOIN observations o ON o.id=d.evidence_id AND o.source_id=s.source_id
  JOIN attribution_tasks t ON t.id=l.task_id AND t.revision=l.task_revision
  JOIN attribution_tasks original ON original.id=d.task_id AND original.revision=d.task_revision
@@ -177,6 +179,7 @@ func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor Curs
 }
 
 type NativeWork struct {
+	HumanSource string `json:"human_source,omitempty"`
 	Derived     int    `json:"derived_intervals,omitempty"`
 	Human       *int64 `json:"human_ms,omitempty"`
 	Elapsed     *int64 `json:"elapsed_ms"`
@@ -536,4 +539,33 @@ func (s *Store) WorkerIntervals(ctx context.Context, source string, generation i
 		out[id] = append(out[id], interval)
 	}
 	return out, rows.Err()
+}
+
+// VerifiedPredecessor is a retrieval hint only. Check the active publication,
+// its originating invocation and overrides even for an authenticated cache hit.
+// A completed JSONL turn may precede newly appended bytes. Its caller must
+// authenticate the original file prefix before allowing that exception.
+func (s *Store) VerifiedPredecessor(ctx context.Context, scope, source, identity, ev, task, call string, revision int64, prefix bool) bool {
+	sourceCheck := exactLinkSource
+	if prefix {
+		sourceCheck = ` AND s.harness='codex' AND s.source_size>=d.source_size`
+	}
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT count(distinct l.task_id)=1 AND coalesce(max(l.task_id=?1 AND d.invocation_id=?2 AND l.task_revision=?3 AND s.source_identity=?4),0)`+linkOwnership+sourceCheck+linkCatalog+`
+ AND d.scope_id=?5 AND d.source_id=?6 AND d.evidence_id=?7
+ AND NOT EXISTS(SELECT 1 FROM attribution_overrides WHERE context_id=?8)
+ AND EXISTS(SELECT 1 FROM attribution_usage u WHERE u.id=d.invocation_id AND u.model_id=d.model_id AND u.prompt_version=d.prompt_version)`, task, call, revision, identity, scope, source, ev, s.ScopedID("port-override-v4", scope, ev)).Scan(&ok)
+	return err == nil && ok
+}
+
+func (r *TimeReport) ApplyHumanSnapshot(totals map[string]int64) {
+	if r.AIWork == nil {
+		return
+	}
+	for id, t := range r.AIWork.Tasks {
+		if n, ok := totals[id]; ok {
+			t.Human = &n
+			t.HumanSource = "local_bridge"
+		}
+	}
 }

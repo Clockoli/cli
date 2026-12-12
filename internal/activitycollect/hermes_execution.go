@@ -39,7 +39,15 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		return e
 	}
 	work := make([]activitystore.NativeExecution, 0, len(ops))
+	independent := map[string]bool{}
+	for _, sid := range requests {
+		independent[sid] = true
+	}
 	for _, op := range ops {
+		// An independently attributed child owns its own time and usage.
+		if independent[store.ScopedID("session", "hermes", id, op.Child)] {
+			continue
+		}
 		work = append(work, activitystore.NativeExecution{Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
 	}
 	if e = store.SaveExecutions(ctx, id, cursor.Generation, requests, work); e != nil {
