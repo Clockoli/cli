@@ -1,8 +1,11 @@
 package clockoli
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionparity"
+	"github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
@@ -17,7 +21,7 @@ import (
 // Only a sealed, high confidence single choice that is still linked in the
 // current scope can seed retrieval. A proposal or stale cache file cannot.
 func priorTaskContext(ctx context.Context, s *activitystore.Store, c AttributionRunPreparation, snap clockolitime.AttributionSnapshot, inventory map[string]attributionsource.Entry) attributionparity.ContinuationContext {
-	out := attributionparity.ContinuationContext{Tasks: map[string]string{}, Groups: map[string]string{}}
+	out := attributionparity.ContinuationContext{Tasks: map[string]string{}, Contextual: map[string]bool{}, Groups: map[string]string{}}
 	if c.MatchingPolicy != attributionparity.GeneralLexicalPolicy {
 		return out
 	}
@@ -76,6 +80,12 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 		if e != nil || !portDigest(seal) || subtle.ConstantTimeCompare([]byte(seal), []byte(s.ScopedID("incremental-index-v1", string(unsigned)))) != 1 {
 			continue
 		}
+		prior, e := runPrivateJSON(filepath.Join(ix.Workspace, "port", "batch", "provider-wire-stdin.txt"))
+		digest := sha256.Sum256(prior)
+		if e != nil || ix.WireSHA != hex.EncodeToString(digest[:]) {
+			continue
+		}
+		contextTasks := priorContextTasks(prior)
 		for id, old := range ix.Entries {
 			decision := old.Decision
 			agent := paths[old.SourcePath]
@@ -102,6 +112,37 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 			}
 			if s.VerifiedPredecessor(ctx, scope, old.SourceID, old.SourceIdentity, old.EvidenceID, tasks[task], ix.Batch.ID, old.TaskRevisions[task], agent == "codex") {
 				out.Tasks[id] = task
+				out.Contextual[id] = contextTasks[id] == task
+			}
+		}
+	}
+	return out
+}
+
+// Only read the provenance of a previous case from its authenticated wire.
+// Reconstruct excerpts afresh from the current native projection.
+func priorContextTasks(wire []byte) map[string]string {
+	var data struct {
+		Cases []struct {
+			ID       string `json:"case_id"`
+			Activity struct {
+				Prior []struct {
+					Parts []string `json:"redacted_context"`
+				} `json:"preceding_user_context"`
+			}
+		}
+	}
+	if !bytes.HasPrefix(wire, []byte(attributionprovider.BatchPreamble)) || json.Unmarshal(wire[len(attributionprovider.BatchPreamble):], &data) != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, c := range data.Cases {
+		if len(c.Activity.Prior) != 1 || len(c.Activity.Prior[0].Parts) != 1 {
+			continue
+		}
+		if label, ok := strings.CutPrefix(c.Activity.Prior[0].Parts[0], "Prior linked task "); ok {
+			if id, _, ok := strings.Cut(label, ": "); ok {
+				out[c.ID] = id
 			}
 		}
 	}

@@ -12,8 +12,9 @@ import (
 // Tasks contains prior verified decisions by activity alias, never expected
 // answers. Groups maps selected native sources to unbranched conversations.
 type ContinuationContext struct {
-	Tasks  map[string]string
-	Groups map[string]string
+	Tasks      map[string]string
+	Contextual map[string]bool
+	Groups     map[string]string
 }
 
 var changeSubject = regexp.MustCompile(`(?i)\b(?:switch(?:ing)? (?:to|projects?)|unrelated (?:work|task|project)|(?:new|different|another) (?:issue|task|project|repo)\b|personal (?:project|repo)|instead work on)\b|переключ|друг(?:ой|ую) (?:задач|проект)|новая задача`)
@@ -123,14 +124,18 @@ func priorTaskOffers(db *sql.DB, h ContinuationContext, rows map[string]activity
 			}
 		}
 	}
-	carryVerified(h.Tasks, groups, rows, offers, tasks, ranks, result)
+	carryVerified(h, groups, rows, offers, tasks, ranks, result)
 	return nil
 }
 
-func carryVerified(anchors, groups map[string]string, rows map[string]activity, offers map[string]map[string]any, tasks map[string]any, ranks map[string]map[string]map[string]any, result map[string]continuationEvidence) {
+func carryVerified(h ContinuationContext, groups map[string]string, rows map[string]activity, offers map[string]map[string]any, tasks map[string]any, ranks map[string]map[string]map[string]any, result map[string]continuationEvidence) {
 	ids := sortedKeys(rows)
 	sort.SliceStable(ids, func(i, j int) bool { return rows[ids[i]].UTC < rows[ids[j]].UTC })
+	// A verified contextual decision still needs the preceding evidence
+	// that qualified it. Never use it to nominate itself on an append.
+	anchors := h.Tasks
 	states := map[string]conversation{}
+	fallback := map[string]conversation{}
 	for _, id := range ids {
 		r := rows[id]
 		if groups[id] == "" || r.Logical == "" {
@@ -150,6 +155,7 @@ func carryVerified(anchors, groups map[string]string, rows map[string]activity, 
 		if r.Agent == "codex" && r.Status != "completed" {
 			if r.Status != "aborted" || state.task == "" || !state.related(r, tasks[state.task].(map[string]any)["canonical_url"].(string)) {
 				delete(states, key)
+				delete(fallback, key)
 			}
 			continue
 		}
@@ -166,8 +172,10 @@ func carryVerified(anchors, groups map[string]string, rows map[string]activity, 
 			}
 			continue
 		}
-		if task := anchors[id]; task != "" && tasks[task] != nil {
-			states[key] = conversation{anchor: r, last: r, subject: r, task: task}
+		confirmed := anchors[id]
+		if confirmed != "" && tasks[confirmed] != nil && (!h.Contextual[id] || state.task != confirmed) {
+			states[key] = conversation{anchor: r, last: r, subject: r, task: confirmed}
+			delete(fallback, key)
 			continue
 		}
 		if state.task == "" {
@@ -177,8 +185,19 @@ func carryVerified(anchors, groups map[string]string, rows map[string]activity, 
 		info := tasks[task].(map[string]any)
 		handover := state.anchor.Logical != r.Logical && state.steps == 0
 		if !handover && !state.related(r, info["canonical_url"].(string)) {
-			delete(states, key)
-			continue
+			recent, ok := fallback[key]
+			delete(fallback, key)
+			if !ok || !recent.related(r, info["canonical_url"].(string)) {
+				delete(states, key)
+				if confirmed == task {
+					states[key] = conversation{anchor: r, last: r, subject: r, task: task}
+				}
+				continue
+			}
+			state = recent
+		}
+		if confirmed == task {
+			fallback[key] = conversation{anchor: r, last: r, subject: r, task: task}
 		}
 		terms := words(info["title"].(string))
 		prior := continuationClause(directText(state.anchor), terms, 155)

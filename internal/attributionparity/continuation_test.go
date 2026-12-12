@@ -49,7 +49,7 @@ func TestPriorTaskSurvivesCapAndStopsAtSwitch(t *testing.T) {
 		}
 		result := map[string]continuationEvidence{}
 		run := func() {
-			carryVerified(map[string]string{"a": task}, groups, rows, offers, tasks, nil, result)
+			carryVerified(ContinuationContext{Tasks: map[string]string{"a": task}}, groups, rows, offers, tasks, nil, result)
 			boundGeneralOffers(offers)
 		}
 		run()
@@ -83,5 +83,27 @@ func TestHandoffNeedsUniqueSubjectAndNoFileAccess(t *testing.T) {
 	}
 	if _, ok := handoff(r, rows, map[string]string{"x": "a", "y": "b"}, tasks); ok {
 		t.Fatal("ambiguous handover")
+	}
+}
+
+func TestConfirmedContinuationsStillRetrieveOnAppend(t *testing.T) {
+	task := "t"
+	tasks := map[string]any{task: map[string]any{"title": "Catalog telemetry", "canonical_url": "https://example.org/project/issues/5"}}
+	rows := map[string]activity{}
+	for _, r := range []activity{
+		{Alias: "a", UTC: "2026-12-10T10:00:00Z", Chunks: `["Implement catalog telemetry"]`},
+		{Alias: "b", UTC: "2026-12-10T11:00:00Z", Chunks: `["continue"]`},
+		{Alias: "c", UTC: "2026-12-10T12:00:00Z", Chunks: `["run the tests"]`},
+	} {
+		r.Agent = "hermes"
+		r.Logical = "session"
+		rows[r.Alias] = r
+	}
+	for _, confirmed := range []map[string]string{{"a": task}, {"a": task, "b": task}, {"a": task, "b": task, "c": task}} {
+		result := map[string]continuationEvidence{}
+		carryVerified(ContinuationContext{Tasks: confirmed, Contextual: map[string]bool{"b": true, "c": true}}, map[string]string{"a": "g", "b": "g", "c": "g"}, rows, map[string]map[string]any{}, tasks, nil, result)
+		if len(result) != 2 || result["b"].task != task || result["c"].task != task || result["a"].task != "" {
+			t.Fatal("case changed after publication", result)
+		}
 	}
 }
