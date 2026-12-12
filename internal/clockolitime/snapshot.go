@@ -605,21 +605,35 @@ func LoadDirectory(dir, login string, marker Completeness) (AttributionSnapshot,
 				file.Close()
 				return AttributionSnapshot{}, ErrSnapshotLimit
 			}
-			beforeRecords, beforeProjected := totalRecords, len(s.Records)
-			h := sha256.New()
-			err = readMonthly(io.TeeReader(file, h), "", login, &s, seen, &totalBytes, &totalRecords)
+			// The extension exports one pretty-printed JSON document for an
+			// active timer. Only the monthly files use one record per line.
+			body, readErr := io.ReadAll(io.LimitReader(file, maxRecordBytes+2))
 			closeErr := file.Close()
-			if err != nil {
-				return AttributionSnapshot{}, err
+			if readErr != nil {
+				return AttributionSnapshot{}, safeIO(readErr)
 			}
 			if closeErr != nil {
 				return AttributionSnapshot{}, safeIO(closeErr)
 			}
-			if totalRecords != beforeRecords+1 || len(s.Records) != beforeProjected {
+			totalBytes += int64(len(body))
+			totalRecords++
+			if len(body) > maxRecordBytes+1 || totalBytes > maxSnapshotBytes || totalRecords > maxSnapshotRecords {
+				return AttributionSnapshot{}, ErrSnapshotLimit
+			}
+			if int64(len(body)) != info.Size() || len(body) < 2 || body[len(body)-1] != '\n' {
+				return AttributionSnapshot{}, errors.New("invalid active document")
+			}
+			// Keep the original single trailing newline and allow CRLF.
+			doc := bytes.Trim(body[:len(body)-1], " \t\r")
+			if len(doc) < 2 || doc[0] != '{' || doc[len(doc)-1] != '}' {
+				return AttributionSnapshot{}, errors.New("invalid active document")
+			}
+			record, parseErr := parseAttributionRecord(body, "", login)
+			if parseErr != nil || !record.running || seen[record.ID] {
 				return AttributionSnapshot{}, errors.New("invalid active record")
 			}
-			var digest [32]byte
-			copy(digest[:], h.Sum(nil))
+			seen[record.ID] = true
+			digest := sha256.Sum256(body)
 			filesSeen = append(filesSeen, snapshotFile{activeRoot, entry.Name(), digest, maxRecordBytes + 1})
 		}
 	}

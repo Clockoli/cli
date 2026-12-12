@@ -202,3 +202,29 @@ func TestTransportRejectMutations(t *testing.T) {
 		}
 	}
 }
+
+func TestTransportPrettyPrintedRunningTimer(t *testing.T) {
+	root, seal := transportFixture(t)
+	gen := filepath.Join(root, transportNonce)
+	running := runningSample()
+	b, err := json.MarshalIndent(running, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The extension uses JSON.stringify(active, null, 2) plus a newline.
+	pretty := string(b) + "\n"
+	put(t, gen, "active/tester.json", pretty)
+	put(t, gen, ".clockoli/provisional-active-context.json", encoded(map[string]any{"version": 1, "local": running, "remote": running})+"\n")
+	seal()
+	got, err := LoadTransport(root, transportNonce)
+	if err != nil || got.Provisional.Local == nil || got.Provisional.Remote == nil || *got.Provisional.Local != *got.Provisional.Remote || len(got.Snapshot.Records) != 1 {
+		t.Fatal("indented timer must stay provisional and separate from completed records")
+	}
+	for _, bad := range []string{string(b), pretty + pretty, pretty + "\n", pretty + "{}\n"} {
+		put(t, gen, "active/tester.json", bad)
+		seal()
+		if _, err := LoadTransport(root, transportNonce); err == nil {
+			t.Fatal("accepted invalid active document framing")
+		}
+	}
+}
