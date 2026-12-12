@@ -1,0 +1,149 @@
+package attributionsource
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"math"
+	"sort"
+	"strings"
+	"time"
+)
+
+// HermesEvidence binds the native row to the collector's UID-based observation.
+// No message text or tool output survives this transaction.
+type HermesEvidence struct {
+	Row, Millis int64
+	UID         string
+}
+type HermesInputs struct {
+	Digest   string
+	Sessions map[string][]HermesEvidence
+	Roots    map[string]string
+}
+
+// ReadHermesInputs checks the exact inputs consumed by the selected projection.
+// The WAL can change independently in other sessions or after the cutoff.
+func ReadHermesInputs(ctx context.Context, path, from, to string, inventory map[string]Entry) (HermesInputs, error) {
+	var out HermesInputs
+	lo, e := time.Parse(time.RFC3339Nano, from)
+	hi, e2 := time.Parse(time.RFC3339Nano, to)
+	if e != nil || e2 != nil || !lo.Before(hi) {
+		return out, errors.New("invalid Hermes window")
+	}
+	ids := []string{}
+	for _, v := range inventory {
+		if v.Agent == "hermes" {
+			if v.SourcePath != path || v.NativeSessionID == "" {
+				return out, errors.New("Hermes selection mismatch")
+			}
+			ids = append(ids, v.NativeSessionID)
+		}
+	}
+	if len(ids) == 0 {
+		return out, errors.New("empty Hermes selection")
+	}
+	sort.Strings(ids)
+	db, e := readOnly(path, false)
+	if e != nil {
+		return out, e
+	}
+	defer db.Close()
+	tx, e := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if e != nil {
+		return out, e
+	}
+	defer tx.Rollback()
+	index, e := hermesLiveMessageIndex(ctx, tx)
+	if e != nil {
+		return out, e
+	}
+	idx := "\"" + strings.ReplaceAll(index, "\"", "\"\"") + "\""
+	stmt, e := tx.PrepareContext(ctx, "SELECT id,timestamp,message_uid,content FROM messages INDEXED BY "+idx+" WHERE session_id=? AND timestamp>=? AND timestamp<? AND role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 ORDER BY timestamp,id")
+	if e != nil {
+		return out, e
+	}
+	defer stmt.Close()
+	out.Sessions = map[string][]HermesEvidence{}
+	out.Roots = map[string]string{}
+	hash := sha256.New()
+	enc := json.NewEncoder(hash)
+	parents := map[string]string{}
+	for _, id := range ids {
+		var parent, kind, cwd, repo, branch sql.NullString
+		var started float64
+		e = tx.QueryRowContext(ctx, "SELECT parent_session_id,created_source,started_at,cwd,git_repo_root,git_branch FROM sessions WHERE id=?", id).Scan(&parent, &kind, &started, &cwd, &repo, &branch)
+		if e != nil || kind.Valid && kind.String != "tui" || started >= float64(hi.UnixMilli())/1000 {
+			return out, errors.New("unverified Hermes session")
+		}
+		parents[id] = parent.String
+		if e = enc.Encode([]any{id, parent, kind, started, cwd, repo, branch}); e != nil {
+			return out, e
+		}
+		rows, e := stmt.QueryContext(ctx, id, float64(lo.UnixMilli())/1000, float64(hi.UnixMilli())/1000)
+		if e != nil {
+			return out, e
+		}
+		for rows.Next() {
+			var mid int64
+			var ts float64
+			var uid, body sql.NullString
+			if e = rows.Scan(&mid, &ts, &uid, &body); e != nil {
+				break
+			}
+			if e = enc.Encode([]any{mid, ts, uid, body}); e != nil {
+				break
+			}
+			whole, fraction := math.Modf(ts)
+			ms := time.Unix(int64(whole), int64(fraction*1e9)).UnixMilli()
+			out.Sessions[id] = append(out.Sessions[id], HermesEvidence{mid, ms, uid.String})
+		}
+		if e == nil {
+			e = rows.Err()
+		}
+		rows.Close()
+		if e != nil {
+			return out, e
+		}
+		if len(out.Sessions[id]) == 0 {
+			return out, errors.New("Hermes direct evidence changed")
+		}
+	}
+	// Only ancestor IDs are needed for compression lineage. Do not import
+	// pre-window instructions, session summaries or tool bodies.
+	for _, id := range ids {
+		root := id
+		seen := map[string]bool{}
+		for parents[root] != "" {
+			if seen[root] {
+				return out, errors.New("cyclic Hermes ancestry")
+			}
+			seen[root] = true
+			next := parents[root]
+			if _, ok := parents[next]; !ok {
+				var parent sql.NullString
+				e = tx.QueryRowContext(ctx, "SELECT parent_session_id FROM sessions WHERE id=?", next).Scan(&parent)
+				if errors.Is(e, sql.ErrNoRows) {
+					break
+				}
+				if e != nil {
+					return out, e
+				}
+				parents[next] = parent.String
+			}
+			root = next
+		}
+		out.Roots[id] = root
+		if e = enc.Encode([]string{id, root}); e != nil {
+			return out, e
+		}
+	}
+	if e = tx.Commit(); e != nil {
+		return out, e
+	}
+	out.Digest = hex.EncodeToString(hash.Sum(nil))
+	return out, nil
+}

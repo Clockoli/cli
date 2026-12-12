@@ -32,6 +32,11 @@ func TestCollectHermesKeepsVerifiedSealButMarksMissingRealSource(t *testing.T) {
 	t.Setenv("HERMES_HOME", hermesHome)
 	live, path := syntheticLiveHermes(t, hermesHome, ".")
 	defer live.Close()
+	if _, e := live.Exec(`ALTER TABLE sessions ADD COLUMN last_activity_at REAL;
+    CREATE INDEX idx_sessions_effective_activity ON sessions(COALESCE(last_activity_at,started_at));
+    CREATE INDEX idx_messages_session ON messages(session_id,timestamp)`); e != nil {
+		t.Fatal(e)
+	}
 	consent, err := attributionConsentPath()
 	if err != nil {
 		t.Fatal(err)

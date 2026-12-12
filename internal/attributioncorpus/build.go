@@ -632,7 +632,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 							break
 						}
 						excerpt, excerptErr := attributionsource.RequestExcerpt(text.String)
-						if excerptErr != nil || indexedRow.Request != excerpt || indexedRow.UTC != time.UnixMilli(int64(stamp*1000+0.5)).UTC().Format("2006-01-02T15:04:05.000Z") {
+						if excerptErr != nil || indexedRow.Request != excerpt || indexedRow.UTC != time.Unix(int64(stamp), int64((stamp-float64(int64(stamp)))*1e9)).UTC().Format("2006-01-02T15:04:05.000Z") {
 							err = errors.New("Hermes indexed user changed since source index")
 							break
 						}

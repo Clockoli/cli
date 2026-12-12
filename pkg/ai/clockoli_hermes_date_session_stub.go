@@ -23,3 +23,7 @@ func ReadLocalHermesSessionDatePage(_ context.Context, _ string, _, _ time.Time,
 func ReadLocalHermesSessionDateRange(context.Context, string, time.Time, time.Time) ([]LocalHermesDateMessage, []LocalHermesSessionRow, bool, error) {
 	return nil, nil, false, errors.New("Hermes SQLite is not supported on this platform")
 }
+
+func StreamHermesWindow(context.Context, string, time.Time, time.Time, bool, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error) error {
+	return errors.New("Hermes SQLite is not supported on this platform")
+}

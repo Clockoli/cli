@@ -418,3 +418,7 @@ var ErrHistoryBudget = errors.New("activitystore: history budget exceeded")
 func (*Store) PromoteStage(context.Context, StagedReplacement) error          { return errUnsupported }
 func (*Store) ConfirmUnchangedStage(context.Context, StagedReplacement) error { return errUnsupported }
 func (*Store) DiscardStage(context.Context, StagedReplacement) error          { return errUnsupported }
+
+func (*Store) PromoteWindow(context.Context, StagedReplacement, int64, int64) error {
+	return errUnsupported
+}

@@ -153,14 +153,15 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	consent := flags.Bool("consent-history", false, "allow collection of Codex, Claude, Hermes and OpenCode history and inference with the authenticated Codex CLI")
+	hermesOnly := flags.Bool("hermes-only", false, "restrict this matching pass to collected Hermes activity")
 	codexOnly := flags.Bool("codex-only", false, "attribute only verified Codex sources; report other agent histories as deferred")
 	backfill := flags.String("backfill", "", "reserved inclusive UTC activity date range YYYY-MM-DD..YYYY-MM-DD (not yet available)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
+		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only | --hermes-only] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
 		fmt.Fprintln(out, "Consent: collect Codex, Claude Code, Hermes and OpenCode histories and analyze bounded context with the authenticated Codex CLI. Local experimental host-read and privacy limitations apply.")
 		fmt.Fprintln(out, "Historical --backfill is not yet available; a valid range returns partial without collecting it.")
 		return 0
-	} else if err != nil || flags.NArg() != 0 {
+	} else if err != nil || flags.NArg() != 0 || *hermesOnly && *codexOnly {
 		fmt.Fprintln(diag, "Invalid attribution sync arguments")
 		return 2
 	}
@@ -222,6 +223,14 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	selected, deferred, err := automaticSyncSelectionForAgents(report, *codexOnly)
 	if err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
+	}
+	if *hermesOnly {
+		for _, item := range report.Harnesses {
+			if item.Harness != "hermes" && selected[item.Harness] {
+				deferred += item.Sources
+				delete(selected, item.Harness)
+			}
+		}
 	}
 	// Collector Missing counts transitions, not sources still missing on a
 	// later run. Keep the durable missing inventory in every partial report.

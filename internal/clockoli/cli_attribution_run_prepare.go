@@ -29,6 +29,7 @@ import (
 // export and the already selected Python-port source inventory. No discovery,
 // production repository access or provider invocation occurs here.
 type AttributionRunPreparation struct {
+	HermesLive                                                   bool
 	DB, Directory, StorageLogin, Destination, ActorKind, ActorID string
 	AttestUnfiltered                                             bool
 	SourceMap, IdentityKey, AliasKey, HermesState, Graph, Output string
@@ -193,6 +194,17 @@ func runPreparationArtifacts(root string) (map[string]string, error) {
 	return artifacts, err
 }
 
+func (c AttributionRunPreparation) hermesVersion(ctx context.Context, inventory map[string]attributionsource.Entry, sealed bool) (string, error) {
+	if c.HermesLive {
+		v, e := attributionsource.ReadHermesInputs(ctx, c.HermesState, c.CohortStartUTC, c.CutoffUTC, inventory)
+		return v.Digest, e
+	}
+	if sealed {
+		return sealedHermesDigest(c.HermesState)
+	}
+	return runSQLiteInputVersion(c.HermesState)
+}
+
 func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c AttributionRunPreparation, inventory map[string]attributionsource.Entry) (string, error) {
 	h := sha256.New()
 	b, err := json.Marshal(snapshot)
@@ -218,7 +230,7 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 		h.Write([]byte(digest))
 	}
 	if c.HermesState != "" {
-		digest, err := runSQLiteInputVersion(c.HermesState)
+		digest, err := c.hermesVersion(context.Background(), inventory, false)
 		if err != nil {
 			return "", err
 		}
@@ -518,7 +530,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	}
 	initialState := ""
 	if c.HermesState != "" {
-		initialState, err = sealedHermesDigest(c.HermesState)
+		initialState, err = c.hermesVersion(ctx, inventory, true)
 		if err != nil {
 			return fail("sealed Hermes state required")
 		}
@@ -560,7 +572,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 				return fail("workspace artifact changed")
 			}
 		}
-		if hermes {
+		if hermes && !c.HermesLive {
 			// The immutable port artifacts can be reused, but native mapping
 			// still requires this selected seal's published complete cursor.
 			// A previous reconciliation may have marked it missing.
@@ -662,7 +674,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 			codexPaths = append(codexPaths, entry.SourcePath)
 		}
 	}
-	if hermes {
+	if hermes && !c.HermesLive {
 		source := ai.LocalActivitySource{Harness: "hermes", Type: "sqlite", Path: c.HermesState}
 		outcome, e := activitycollect.CollectHermes(ctx, store, source)
 		if e != nil || outcome.Status != "complete" {
@@ -735,7 +747,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		return fail("source inputs changed during preparation")
 	}
 	if c.HermesState != "" {
-		if currentState, err := sealedHermesDigest(c.HermesState); err != nil || currentState != initialState {
+		if currentState, err := c.hermesVersion(ctx, inventory, true); err != nil || currentState != initialState {
 			return fail("Hermes state changed during preparation")
 		}
 	}

@@ -23,6 +23,7 @@ import (
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributioncorpus"
 	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/pkg/ai"
 	_ "modernc.org/sqlite"
 )
@@ -175,6 +176,7 @@ type Source struct {
 	SHA256          string // JSONL: exact complete collector cursor fingerprint; SQLite: sealed file digest.
 }
 type Config struct {
+	LiveHermes                *attributionsource.HermesInputs
 	ActivityDB                string            // Immutable, sidecar-free native activity SQLite.
 	ActivitySHA256            string            // Digest of the immutable activity snapshot.
 	Sources                   map[string]Source // Native source_id -> explicit source-map entry.
@@ -410,7 +412,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			if err != nil || attributionopencode.Verify(s.SHA256, openCodeSnapshot) != nil || !openCodeSnapshot.Sessions[s.NativeSessionID] {
 				return nil, ErrMismatch
 			}
-		} else if s.Agent == "hermes" {
+		} else if s.Agent == "hermes" && c.LiveHermes == nil {
 			if err = sealed(s.SourcePath, s.SHA256, true); err != nil {
 				return nil, fmt.Errorf("%w: source_seal", err)
 			}
@@ -441,6 +443,12 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			if fingerprintErr != nil || fingerprint != cursor.Fingerprint || cursor.Offset != 0 || cursor.SourceSize != openCodeSnapshot.Cursor.SourceSize || cursor.SourceIdentity != c.Store.ScopedID("opencode-physical-main-file", openCodeSnapshot.Cursor.SourceID) {
 				return nil, ErrMismatch
 			}
+		} else if s.Agent == "hermes" && c.LiveHermes != nil {
+			start, e1 := time.Parse(time.RFC3339Nano, c.CohortStartUTC)
+			end, e2 := time.Parse(time.RFC3339Nano, c.CutoffUTC)
+			if e1 != nil || e2 != nil || !start.Before(end) || cursor.Offset != cursor.SourceSize || s.SHA256 != c.LiveHermes.Digest || cursor.SourceIdentity != activitycollect.HermesWindowIdentity(c.Store, sourceID, start, end) {
+				return nil, ErrMismatch
+			}
 		} else {
 			info, e := os.Stat(s.SourcePath)
 			if e != nil || cursor.Offset != info.Size() || cursor.SourceSize != info.Size() {
@@ -452,7 +460,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 				return nil, fmt.Errorf("%w: jsonl_source", err)
 			}
 		}
-		if s.Agent == "hermes" {
+		if s.Agent == "hermes" && c.LiveHermes == nil {
 			if cursor.SourceIdentity == "" {
 				return nil, fmt.Errorf("%w: hermes_identity", ErrUnsupported)
 			}
@@ -478,7 +486,19 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 		if s.Agent == "codex" {
 			candidates, err = codexCandidates(verificationCtx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
 		} else if s.Agent == "hermes" {
-			candidates, err = hermesCandidates(ctx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
+			if c.LiveHermes != nil {
+				for _, r := range c.LiveHermes.Sessions[s.NativeSessionID] {
+					event := attributioncorpus.IdentityEvent(c.IdentityKey, "hermes", native, "row:"+strconv.FormatInt(r.Row, 10))
+					alias := attributioncorpus.DigestAlias(c.AliasKey, "E", event)
+					obs := c.Store.ScopedID("observation", sourceID, s.NativeSessionID, "id:"+strconv.FormatInt(r.Row, 10))
+					if r.UID != "" {
+						obs = c.Store.ScopedID("observation", sourceID, "uid:"+r.UID, "user", strconv.FormatInt(r.Millis, 10))
+					}
+					candidates[alias] = nativeCandidate{evidence: obs}
+				}
+			} else {
+				candidates, err = hermesCandidates(ctx, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
+			}
 		} else if s.Agent == "opencode" {
 			candidates, err = openCodeCandidates(openCodeSnapshot, s, c.IdentityKey, c.AliasKey, native, sourceID, c.Store)
 		} else {
@@ -514,12 +534,14 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			if afterErr != nil || attributionopencode.Verify(s.SHA256, after) != nil {
 				return nil, ErrMismatch
 			}
-		} else if s.Agent == "hermes" {
+		} else if s.Agent == "hermes" && c.LiveHermes == nil {
 			if err = sealed(s.SourcePath, s.SHA256, true); err != nil {
 				return nil, err
 			}
-		} else if err = verifyMappingJSONL(verificationCtx, c.Store, s, cursor, &fallbackBudget); err != nil {
-			return nil, err
+		} else if s.Agent != "hermes" {
+			if err = verifyMappingJSONL(verificationCtx, c.Store, s, cursor, &fallbackBudget); err != nil {
+				return nil, err
+			}
 		}
 		current, ok, e := c.Store.Cursor(ctx, sourceID)
 		if e != nil || !ok || current != cursor {

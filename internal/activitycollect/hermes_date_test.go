@@ -27,7 +27,7 @@ func TestCollectHermesDateRangeDefersStaleSessionWithoutPublishing(t *testing.T)
 	}
 }
 
-func TestCollectHermesDateRangeBudgetIsPartial(t *testing.T) {
+func TestCollectHermesDateRangePastOldBudget(t *testing.T) {
 	store, db, source, _ := hermesFixture(t)
 	for _, q := range []string{
 		"CREATE INDEX idx_sessions_effective_activity ON sessions(COALESCE(last_activity_at,started_at))",
@@ -53,8 +53,8 @@ func TestCollectHermesDateRangeBudgetIsPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := CollectHermesDateRange(context.Background(), store, source, time.Unix(200, 0), time.Unix(210, 0))
-	if err != nil || result.Status != "partial" || result.ErrorCode != "budget" || summary(t, store).Sources != 0 {
-		t.Fatalf("budget must defer without writing: %+v %v", result, err)
+	if err != nil || result.Status != "complete" || result.Observations != 8194 || summary(t, store).Sources != 1 {
+		t.Fatalf("window must drain past multiple batches: %+v %v", result, err)
 	}
 }
 

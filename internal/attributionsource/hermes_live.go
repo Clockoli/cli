@@ -111,6 +111,11 @@ func (b *builder) hermesLive(ctx context.Context, state *sql.DB, lookup map[stri
 			m.session = id
 			m.uid = uid.String
 			m.stamp = stampBefore(timestamp, b.cutoff)
+			if ts, ok := timestamp.(float64); ok {
+				// Use the collector's truncation rather than rounding an event up
+				// across a millisecond boundary.
+				m.stamp = time.Unix(int64(ts), int64((ts-float64(int64(ts)))*1e9)).UTC().Format("2006-01-02T15:04:05.000Z")
+			}
 			if m.stamp == "" {
 				continue
 			}

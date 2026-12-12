@@ -43,6 +43,10 @@ func TestAutomaticSyncEmptyCohortCompletes32SourcesAndAppendReopens(t *testing.T
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, true)
 }
 
+func TestAutomaticSyncIndexedHermesWALAndReplay(t *testing.T) {
+	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, false, false, false, false, false, false, false, false, false, false, false, true)
+}
+
 func TestAutomaticSyncBridgeLiveHermesDeferredWithoutSeal(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, true, false, false, false, false, false, false)
 }
@@ -79,6 +83,7 @@ func TestAutomaticSyncVerifiedGraphCandidateOnly(t *testing.T) {
 }
 
 func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missingConfig, withOpenCode, changeText, partialHermes, missingAfterReplay, sealFailure bool, options ...bool) {
+	indexedHermes := len(options) > 6 && options[6]
 	emptyCohort := len(options) > 1 && options[1]
 	mutateDuringInference := len(options) > 2 && options[2]
 	codexOnly := len(options) > 3 && options[3]
@@ -120,7 +125,19 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	if withHermes {
 		live, _ := syntheticLiveHermes(t, hermesHome, ".")
 		defer live.Close()
-		if withOpenCode {
+		if indexedHermes {
+			for _, q := range []string{
+				"ALTER TABLE sessions ADD COLUMN last_activity_at REAL",
+				"CREATE INDEX idx_sessions_effective_activity ON sessions(COALESCE(last_activity_at,started_at))",
+				"CREATE INDEX idx_messages_session ON messages(session_id,timestamp)",
+				"UPDATE sessions SET last_activity_at=" + fmt.Sprint(recent.Unix()+5),
+			} {
+				if _, e := live.Exec(q); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}
+		if withOpenCode || indexedHermes {
 			if _, err := live.Exec(`UPDATE sessions SET created_source='tui' WHERE id='synthetic'; UPDATE messages SET timestamp=?, content='Fix private task title feature' WHERE id=1`, recent.Add(2*time.Second).Unix()); err != nil {
 				t.Fatal(err)
 			}
@@ -188,7 +205,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 			t.Fatal(err)
 		}
 	}
-	if !withOpenCode || withHermes {
+	if (!withOpenCode || withHermes) && !indexedHermes {
 		if err := os.WriteFile(journal, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -240,7 +257,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 	}
-	if withOpenCode {
+	if withOpenCode || indexedHermes {
 		recordPath := filepath.Join(export, "times", "2026-08", "tester.jsonl")
 		recordBytes, err := os.ReadFile(recordPath)
 		if err != nil {
@@ -364,6 +381,25 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			arguments = append(arguments, "--codex-only")
 		}
 		code := Run(arguments, &out, &diag)
+		if indexedHermes {
+			if code != 0 || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, 1-pass)) {
+				t.Fatalf("indexed Hermes pass=%d code=%d %s %s", pass, code, out.String(), diag.String())
+			}
+			read, e := sql.Open("sqlite", filepath.Join(filepath.Dir(consent), "activity.sqlite"))
+			if e != nil {
+				t.Fatal(e)
+			}
+			var count int
+			e = read.QueryRow(`SELECT count(*) FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id JOIN sources s ON s.source_id=o.source_id WHERE s.harness='hermes'`).Scan(&count)
+			read.Close()
+			if e != nil || count != 1 {
+				t.Fatalf("Hermes decision count %d: %v", count, e)
+			}
+			if pass == 1 {
+				return
+			}
+			continue
+		}
 		if mutateDuringInference {
 			if code != 1 || !strings.Contains(out.String(), `"state":"partial"`) || !strings.Contains(out.String(), `"provider_calls":1`) {
 				t.Fatalf("changed during inference: code=%d out=%q diag=%q", code, out.String(), diag.String())
@@ -654,10 +690,9 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			}
 		}
 		var incomplete int
-		wantIncomplete := 2
-		if codexOnly {
-			wantIncomplete = 1 // peer collection is retained, not selected for publication
-		}
+		// Unsupported Hermes schema failed before the first durable page.
+		// The malformed Claude journal has a persisted partial cursor.
+		wantIncomplete := 1
 		if err := db.QueryRow(`SELECT count(*) FROM sources WHERE harness IN ('hermes','claude') AND status='partial'`).Scan(&incomplete); err != nil || incomplete != wantIncomplete {
 			t.Fatalf("partial sources=%d err=%v", incomplete, err)
 		}

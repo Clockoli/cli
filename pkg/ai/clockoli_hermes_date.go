@@ -400,7 +400,7 @@ func localHermesDateIndex(ctx context.Context, tx *sql.Tx, first, second string)
 }
 
 func localHermesDateSession(ctx context.Context, tx *sql.Tx, id string, columns map[string]bool) (LocalHermesSessionRow, error) {
-	names := []string{"started_at", "ended_at", "last_activity_at", "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens", "reasoning_tokens", "title", "cwd", "git_repo_root", "git_branch", "parent_session_id"}
+	names := []string{"started_at", "ended_at", "last_activity_at", "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens", "reasoning_tokens", "title", "cwd", "git_repo_root", "git_branch", "parent_session_id", "created_source"}
 	projection := []string{localHermesBoundedText("id")}
 	for _, name := range names {
 		if columns[name] {
@@ -414,7 +414,7 @@ func localHermesDateSession(ctx context.Context, tx *sql.Tx, id string, columns 
 		}
 	}
 	var row LocalHermesSessionRow
-	err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(projection, ",")+" FROM sessions WHERE id=?", id).Scan(&row.ID, &row.StartedAt, &row.EndedAt, &row.LastActivityAt, &row.InputTokens, &row.CacheWriteTokens, &row.CacheReadTokens, &row.OutputTokens, &row.ReasoningTokens, &row.Title, &row.CWD, &row.GitRepoRoot, &row.GitBranch, &row.ParentSessionID)
+	err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(projection, ",")+" FROM sessions WHERE id=?", id).Scan(&row.ID, &row.StartedAt, &row.EndedAt, &row.LastActivityAt, &row.InputTokens, &row.CacheWriteTokens, &row.CacheReadTokens, &row.OutputTokens, &row.ReasoningTokens, &row.Title, &row.CWD, &row.GitRepoRoot, &row.GitBranch, &row.ParentSessionID, &row.CreatedSource)
 	if err != nil {
 		return row, localHermesPageError(ctx, err)
 	}

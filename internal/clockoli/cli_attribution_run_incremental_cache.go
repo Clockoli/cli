@@ -141,6 +141,13 @@ func incrementalSource(p *attributionRunPublication, inventory map[string]attrib
 			}
 			return path, cursor.SourceSize, digest, nil
 		}
+		if p.live != nil && e.Agent == "hermes" {
+			cursor, exists, err := p.store.Cursor(context.Background(), id)
+			if err != nil || !exists || cursor.Status != "complete" {
+				return "", 0, "", errors.New("Hermes evidence missing")
+			}
+			return path, cursor.SourceSize, p.live.Digest, nil
+		}
 		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() {
 			return "", 0, "", errors.New("source unavailable")
@@ -488,7 +495,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					continue
 				}
 				path, size, digest, err := incrementalSource(p, inventory, hermes, ev.SourceID)
-				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget) {
+				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !(ev.SourceID == hermesID && p.live != nil && ev.Cursor.SourceIdentity == entry.SourceIdentity || incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget)) {
 					continue
 				}
 				match := true

@@ -164,14 +164,8 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 			}
 		}
 	}
-	if hermesState != "" {
-		fingerprint, e := runSQLiteInputVersion(hermesState)
-		if e != nil {
-			return nil, e
-		}
-		p.fingerprints["hermes\x00"] = fingerprint
-		p.sourceInputs["hermes\x00"] = fingerprint
-	}
+	// Live SQLite completion binds to the collected date projection and
+	// selected native evidence. Unrelated WAL appends are not input changes.
 	p.store = store
 	keep = true
 	return p, nil

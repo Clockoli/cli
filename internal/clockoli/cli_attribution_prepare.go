@@ -115,8 +115,14 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		fmt.Fprintln(stderr, "Port-prepare selected Hermes state mismatch")
 		return 2
 	}
+	live := false
+	for _, entry := range selected {
+		if entry.Agent == "hermes" && entry.SourcePath != "" && automatic && *policy == attributionparity.GeneralLexicalPolicy {
+			live = true
+		}
+	}
 	initial := ""
-	if *state != "" {
+	if *state != "" && !live {
 		initial, err = sealedHermesDigest(*state)
 		if err != nil {
 			fmt.Fprintln(stderr, "Port-prepare requires a sealed Hermes snapshot without SQLite sidecars")
@@ -124,7 +130,7 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		}
 	}
 	checkSnapshot := func() bool {
-		if *state == "" {
+		if live || *state == "" {
 			return true
 		}
 		current, err := sealedHermesDigest(*state)
@@ -136,7 +142,11 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 	}
 	ctx := context.Background()
 	index := filepath.Join(*output, "index.sqlite")
-	if _, err := attributionsource.BuildSealed(ctx, attributionsource.Config{
+	buildattributionsource := attributionsource.BuildSealed
+	if live {
+		buildattributionsource = attributionsource.Build
+	}
+	if _, err := buildattributionsource(ctx, attributionsource.Config{HermesLive: live,
 		SourceMap: *sourceMap, IdentityKey: *idKey, HermesState: *state,
 		Output: index, TitlesOutput: filepath.Join(*output, "titles.sqlite"), CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {
@@ -148,7 +158,11 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		return 1
 	}
 	corpus := filepath.Join(*output, "segments.sqlite")
-	if _, err := attributioncorpus.BuildSealed(ctx, attributioncorpus.Config{
+	buildattributioncorpus := attributioncorpus.BuildSealed
+	if live {
+		buildattributioncorpus = attributioncorpus.Build
+	}
+	if _, err := buildattributioncorpus(ctx, attributioncorpus.Config{HermesLive: live,
 		SourceIndex: index, Inventory: *sourceMap, HermesState: *state,
 		IdentityKey: *idKey, AliasKey: *aliasKey, Output: corpus, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {
@@ -160,7 +174,11 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		return 1
 	}
 	activity := filepath.Join(*output, "activity.sqlite")
-	if _, err := attributionnative.BuildSealed(ctx, attributionnative.Config{
+	buildattributionnative := attributionnative.BuildSealed
+	if live {
+		buildattributionnative = attributionnative.Build
+	}
+	if _, err := buildattributionnative(ctx, attributionnative.Config{HermesLive: live,
 		Corpus: corpus, SourceIndex: index, Inventory: *sourceMap,
 		HermesState: *state, IdentityKey: *idKey, AliasKey: *aliasKey, Output: activity, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {

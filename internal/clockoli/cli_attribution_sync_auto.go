@@ -130,10 +130,18 @@ func automaticEmptyHermesState(path string) error {
 // failures and late arrivals both fail closed instead of hiding live work.
 func automaticHermesState(ctx context.Context, root string, sources []ai.LocalActivitySource, discover func(context.Context) ([]ai.LocalActivitySource, error)) (string, error) {
 	if len(sources) != 0 {
-		// The default windowed workflow never materializes a whole live SQLite
-		// database. Until native mapping/preparation accept the direct reader,
-		// defer Hermes and continue independently complete agent sources.
-		return "", errAutomaticHermesSeal
+		if len(sources) != 1 || sources[0].Harness != "hermes" || sources[0].Type != "sqlite" || !filepath.IsAbs(sources[0].Path) {
+			return "", errAutomaticHermesSeal
+		}
+		again, e := discover(ctx)
+		if e != nil || !reflect.DeepEqual(again, sources) || ctx.Err() != nil {
+			return "", errAutomaticHermesSeal
+		}
+		info, e := os.Lstat(sources[0].Path)
+		if e != nil || !info.Mode().IsRegular() {
+			return "", errAutomaticHermesSeal
+		}
+		return sources[0].Path, nil
 	}
 	again, err := discover(ctx)
 	if err != nil || len(again) != 0 || ctx.Err() != nil {
@@ -212,6 +220,9 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		}
 	}
 	state := ""
+	if len(hermesSources) != 0 && selected["hermes"] && allowed == nil {
+		return partial("hermes_collection_required")
+	}
 	if len(hermesSources) != 0 && selected["hermes"] {
 		// A present but incomplete source is retryable; never represent it
 		// with an empty synthetic state or mark it complete.
@@ -263,6 +274,51 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		graph: graph, state: state, model: model, executable: executable, progressScope: progressScope,
 		checkHermesAbsence: selected["hermes"] && len(hermesSources) == 0,
 	}
+	if progress != nil && state != "" {
+		key := "hermes\x00" + state
+		batches, extra, selectErr := automaticHermesEntries(context.Background(), state, c.prepare, progress)
+		if selectErr == nil {
+			for _, entries := range batches {
+				single := batch
+				single.selected = map[string]bool{"hermes": true}
+				single.sqliteEntries = entries
+				scope := map[string]bool{key: true}
+				one, e := newAutomaticProgress(context.Background(), root, progressScope, scope, state, c.prepare.CutoffUTC)
+				if e != nil {
+					return partial("source_selection_changed")
+				}
+				extra -= len(entries)
+				var result bytes.Buffer
+				code := single.run(deferred+len(allowed)-1+extra, &result, one, scope, key)
+				one.close()
+				var report struct {
+					State     string `json:"state"`
+					Reason    string `json:"reason"`
+					Calls     *int   `json:"provider_calls"`
+					Cases     int    `json:"provider_cases"`
+					Published int    `json:"published_decisions"`
+				}
+				if json.Unmarshal(result.Bytes(), &report) != nil || report.Calls == nil || *report.Calls != 0 || report.Cases != 0 || report.Published != 0 || report.Reason != "sources_deferred_retryable" || report.State != "partial" {
+					_, _ = out.Write(result.Bytes())
+					return code
+				}
+			}
+		}
+		if selectErr != nil {
+			deferred++
+		}
+		delete(selected, "hermes")
+		delete(allowed, key)
+		delete(progress.sourceInputs, key)
+		delete(progress.fingerprints, key)
+		batch.state = ""
+		if len(allowed) == 0 {
+			if deferred != 0 {
+				return automaticIdleDeferredSyncReport(out, deferred, "sources_deferred_retryable")
+			}
+			return attributionRunReport(out, "complete", 0, "", 0, 0)
+		}
+	}
 	if progress != nil && len(selected) == 1 && selected["codex"] {
 		// Collector completion is not matching completion. Sources without
 		// observations in this activity window stay explicitly deferred; do
@@ -286,6 +342,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 }
 
 type automaticAttributionBatch struct {
+	sqliteEntries                         map[string]attributionsource.Entry
 	transport                             clockolitime.TransportSnapshot
 	collected                             collectionReport
 	selected                              map[string]bool
@@ -331,7 +388,12 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 		// historical file before admitting current activity.
 		mapLimit = 1
 	}
-	inventory, extra, err := automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, mapLimit, allowed, shift, completed, mapRoot)
+	inventory := batch.sqliteEntries
+	var extra int
+	var err error
+	if inventory == nil {
+		inventory, extra, err = automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, mapLimit, allowed, shift, completed, mapRoot)
+	}
 	if extra < 0 {
 		// The deadline left native SQLite session cardinality unknown.
 		deferred = -1
@@ -468,7 +530,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 			return partial("source_selection_changed")
 		}
 	}
-	if state != "" && ai.CheckHermesSourceSealed(state) != nil {
+	if state != "" && batch.sqliteEntries == nil && ai.CheckHermesSourceSealed(state) != nil {
 		return partial("sealed_hermes_unavailable")
 	}
 	if progress != nil {

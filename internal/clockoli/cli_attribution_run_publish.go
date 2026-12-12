@@ -28,6 +28,8 @@ const (
 )
 
 type attributionRunPublication struct {
+	live           *attributionsource.HermesInputs
+	selection      AttributionRunPreparation
 	store          *activitystore.Store
 	input          PortDecisionTranslation
 	publications   map[string]activitystore.ReconciliationCandidateSet
@@ -103,8 +105,17 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	if err != nil || len(aliasKey) == 0 || len(aliasKey) > 4096 {
 		return fail(errors.New("private alias key unavailable"))
 	}
+	var live *attributionsource.HermesInputs
+	if c.prepare.HermesLive {
+		v, e := attributionsource.ReadHermesInputs(ctx, c.prepare.HermesState, c.prepare.CohortStartUTC, c.prepare.CutoffUTC, inventory)
+		if e != nil {
+			return fail(e)
+		}
+		live = &v
+	}
 	sources := make(map[string]attributionmapping.Source, len(inventory))
 	sourceHashes := map[string]string{}
+	sqlitePage := map[string]bool{}
 	for id, entry := range inventory {
 		path := entry.SourcePath
 		if entry.Agent == "hermes" {
@@ -125,13 +136,18 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 				return fail(errors.New("selected OpenCode source unavailable"))
 			}
 			digest = snapshot.Fingerprint
+			sqlitePage[sourceID] = true
 		} else if typ == "jsonl" {
 			digest, err = selectedJSONLCursorDigest(ctx, store, sourceID, path)
 			if err != nil {
 				return fail(errors.New("selected native source unavailable"))
 			}
 		} else {
-			digest, err = runPreparationHash(path)
+			if live != nil {
+				digest = live.Digest
+			} else {
+				digest, err = runPreparationHash(path)
+			}
 			if err != nil {
 				return fail(errors.New("selected native source unavailable"))
 			}
@@ -144,7 +160,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	if err != nil {
 		return fail(errors.New("native activity snapshot unavailable"))
 	}
-	mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store, CohortStartUTC: c.prepare.CohortStartUTC, CutoffUTC: c.prepare.CutoffUTC})
+	mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{LiveHermes: live, ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store, CohortStartUTC: c.prepare.CohortStartUTC, CutoffUTC: c.prepare.CutoffUTC})
 	if err != nil {
 		return fail(err)
 	}
@@ -252,6 +268,9 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 				continue
 			}
 			ev, mapped := byEvidence[old.EvidenceID]
+			if !mapped && (live != nil || sqlitePage[sourceID]) {
+				continue
+			} // a different session or date page owns this publication
 			if !mapped || ev.SourceID != sourceID {
 				return fail(errors.New("previously published evidence not in complete mapped cohort"))
 			}
@@ -264,7 +283,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		}
 	}
 	input.Results = nil
-	return &attributionRunPublication{store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
+	return &attributionRunPublication{live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
 }
 
 // Bind measured usage first, but keep choices pending until the final physical

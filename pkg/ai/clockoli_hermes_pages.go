@@ -96,6 +96,7 @@ type LocalHermesSessionRow struct {
 	CWD             sql.NullString `json:"-"`
 	GitRepoRoot     sql.NullString `json:"-"`
 	GitBranch       sql.NullString `json:"-"`
+	CreatedSource   sql.NullString `json:"-"`
 	ParentSessionID sql.NullString `json:"-"`
 }
 

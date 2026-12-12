@@ -22,8 +22,8 @@ func TestAutomaticSyncDoesNotSealLiveHermes(t *testing.T) {
 	if err != nil || len(sources) != 1 {
 		t.Fatalf("fixture discovery count=%d err=%v", len(sources), err)
 	}
-	if state, err := automaticHermesState(context.Background(), root, sources, ai.LocalHermesSQLiteSources); err == nil || state != "" {
-		t.Fatal("normal sync must defer live Hermes until direct matching is complete")
+	if state, err := automaticHermesState(context.Background(), root, sources, ai.LocalHermesSQLiteSources); err != nil || state != sources[0].Path {
+		t.Fatal("normal sync must select the live read-only Hermes path")
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 0 {

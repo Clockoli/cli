@@ -163,6 +163,12 @@ func attributionRunSourceGate(ctx context.Context, p *attributionRunPublication,
 				return err
 			}
 		}
+		if p.live != nil {
+			digest, err := p.selection.hermesVersion(ctx, inventory, true)
+			if err != nil || digest != p.live.Digest {
+				return errors.New("selected Hermes user evidence changed")
+			}
+		}
 		return explicitRunSelectedOpenCodeProof(ctx, p, inventory)
 	}
 }
@@ -233,6 +239,13 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 	if json.Unmarshal(raw, &inventory) != nil || len(inventory) == 0 || len(inventory) > 2048 {
 		fmt.Fprintln(diag, "Selected source map invalid")
 		return 1
+	}
+	if automatic && c.prepare.HermesState != "" {
+		for _, entry := range inventory {
+			if entry.Agent == "hermes" && entry.SourcePath != "" {
+				c.prepare.HermesLive = true
+			}
+		}
 	}
 	input, err := runPreparationInputs(snapshot, c.prepare, inventory)
 	if err != nil {

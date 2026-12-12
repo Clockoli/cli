@@ -452,6 +452,19 @@ var ErrHistoryBudget = errors.New("activitystore: history budget exceeded")
 // PromoteStage atomically publishes a complete staged generation. Only source
 // IDs and small pages of affected parent IDs enter Go; evidence stays in SQL.
 func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
+	return s.promoteStage(ctx, st, 0, 0)
+}
+
+// PromoteWindow applies authoritative changes only inside the observed interval.
+// Keep unrelated history in place, including counters without an event time.
+func (s *Store) PromoteWindow(ctx context.Context, st StagedReplacement, lo, hi int64) error {
+	if lo < 0 || lo >= hi {
+		return ErrConflict
+	}
+	return s.promoteStage(ctx, st, lo, hi)
+}
+
+func (s *Store) promoteStage(ctx context.Context, st StagedReplacement, lo, hi int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.New("activitystore: promotion begin failed")
@@ -470,25 +483,49 @@ func (s *Store) PromoteStage(ctx context.Context, st StagedReplacement) error {
 	if err = sourceTimeSnapshot(ctx, tx, id, true, nil); err != nil {
 		return errors.New("activitystore: promotion time snapshot failed")
 	}
-	for _, q := range []string{
-		`CREATE TEMP TABLE affected_sessions(id TEXT PRIMARY KEY)`, `CREATE TEMP TABLE affected_turns(id TEXT PRIMARY KEY)`,
-		`INSERT OR IGNORE INTO affected_sessions SELECT session_id FROM source_sessions WHERE source_id=?`,
-		`INSERT OR IGNORE INTO affected_sessions SELECT id FROM stage_sessions WHERE source_id=?`,
-		`INSERT OR IGNORE INTO affected_turns SELECT turn_id FROM source_turns WHERE source_id=?`,
-		`INSERT OR IGNORE INTO affected_turns SELECT id FROM stage_turns WHERE source_id=?`,
-	} {
-		if _, err = tx.ExecContext(ctx, q, id); err != nil {
-			return errors.New("activitystore: promotion failed")
+	if hi != 0 {
+		// Remove superseded keyed rows as well as absent in-range rows. An
+		// observation can move into the window without changing native identity.
+		for _, q := range []string{
+			`DELETE FROM observations WHERE source_id=?1 AND timestamp_ms>=?2 AND timestamp_ms<?3`,
+			`DELETE FROM usage_events WHERE source_id=?1 AND timestamp_ms>=?2 AND timestamp_ms<?3`,
+		} {
+			if _, err = tx.ExecContext(ctx, q, id, lo, hi); err != nil {
+				return errors.New("activitystore: window cleanup failed")
+			}
+		}
+		for _, q := range []string{
+			`DELETE FROM observations WHERE id IN (SELECT id FROM stage_observations WHERE source_id=?1) AND source_id=?1`,
+			`DELETE FROM usage_events WHERE id IN (SELECT id FROM stage_usage WHERE source_id=?1) AND source_id=?1`,
+			`DELETE FROM source_sessions WHERE source_id=?1 AND session_id IN (SELECT id FROM stage_sessions WHERE source_id=?1)`,
+			`DELETE FROM source_turns WHERE source_id=?1 AND turn_id IN (SELECT id FROM stage_turns WHERE source_id=?1)`,
+		} {
+			if _, err = tx.ExecContext(ctx, q, id); err != nil {
+				return errors.New("activitystore: window replacement failed")
+			}
 		}
 	}
-	for _, q := range []string{`DELETE FROM observations WHERE source_id=?`, `DELETE FROM usage_events WHERE source_id=?`, `DELETE FROM source_turns WHERE source_id=?`, `DELETE FROM source_sessions WHERE source_id=?`,
+	queries := []string{
+		`CREATE TEMP TABLE affected_sessions(id TEXT PRIMARY KEY)`, `CREATE TEMP TABLE affected_turns(id TEXT PRIMARY KEY)`,
+		`INSERT OR IGNORE INTO affected_sessions SELECT id FROM stage_sessions WHERE source_id=?`,
+		`INSERT OR IGNORE INTO affected_turns SELECT id FROM stage_turns WHERE source_id=?`,
+	}
+	if hi == 0 {
+		queries = append(queries,
+			`INSERT OR IGNORE INTO affected_sessions SELECT session_id FROM source_sessions WHERE source_id=?`,
+			`INSERT OR IGNORE INTO affected_turns SELECT turn_id FROM source_turns WHERE source_id=?`,
+			`DELETE FROM observations WHERE source_id=?`, `DELETE FROM usage_events WHERE source_id=?`,
+			`DELETE FROM source_turns WHERE source_id=?`, `DELETE FROM source_sessions WHERE source_id=?`)
+	}
+	queries = append(queries,
 		`INSERT OR IGNORE INTO sessions(id,started_ms,ended_ms,status) SELECT id,NULL,NULL,'unknown' FROM stage_sessions WHERE source_id=?`,
 		`INSERT OR IGNORE INTO turns(id,session_id,started_ms,ended_ms,status) SELECT id,session_id,NULL,NULL,'unknown' FROM stage_turns WHERE source_id=?`,
 		`INSERT INTO source_sessions(source_id,session_id,started_ms,ended_ms,status) SELECT source_id,id,started_ms,ended_ms,status FROM stage_sessions WHERE source_id=?`,
 		`INSERT INTO source_turns(source_id,turn_id,started_ms,ended_ms,status) SELECT source_id,id,started_ms,ended_ms,status FROM stage_turns WHERE source_id=?`,
 		`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms) SELECT id,source_id,session_id,turn_id,kind,role,timestamp_ms FROM stage_observations WHERE source_id=?`,
 		`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens) SELECT id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens FROM stage_usage WHERE source_id=?`,
-	} {
+	)
+	for _, q := range queries {
 		if _, err = tx.ExecContext(ctx, q, id); err != nil {
 			return errors.New("activitystore: promotion failed")
 		}

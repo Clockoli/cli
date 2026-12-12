@@ -148,6 +148,19 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer store.Close() //nolint:errcheck
+	// Bare collection uses the same persisted cohort as automatic matching.
+	// Explicit independent stores retain their existing import semantics.
+	if *path == "" && startUTC.IsZero() && (len(found["hermes"]) != 0 || len(found["opencode"]) != 0) {
+		consent, e := attributionConsentPath()
+		if e != nil {
+			return 1
+		}
+		window, e := automaticActivityWindow(filepath.Dir(consent), time.Now(), "", "")
+		if e != nil {
+			return 1
+		}
+		startUTC, endUTC = window.Start, window.End
+	}
 	for i := range report.Harnesses {
 		item := &report.Harnesses[i]
 		sources := found[item.Harness]
