@@ -55,14 +55,28 @@ func reconcileSourceObservations(ctx context.Context, tx *sql.Tx, sourceID strin
 		}
 	}
 	if difference != 0 || force {
-		stamps := changed
+		// Materialize once. A correlated EXISTS against the UNION can
+		// rerun the full source comparison for every imported time entry.
+		// The integer primary key gives each half-open interval a range seek.
+		if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE source_changed_stamps(stamp INTEGER PRIMARY KEY)`); err != nil {
+			return errors.New("activitystore: invalidation timestamp index failed")
+		}
+		stamps, args := changed, []any{sourceID, sourceID}
 		if force {
 			stamps = `WITH changed(stamp) AS (SELECT timestamp_ms FROM source_observations_before UNION SELECT timestamp_ms FROM observations WHERE source_id=?) `
-			if _, err := tx.ExecContext(ctx, stamps+`INSERT INTO time_invalidations(scope_id,start_ms,end_ms) SELECT DISTINCT t.scope_id,t.start_ms,t.end_ms FROM time_entries t WHERE t.start_ms<t.end_ms AND EXISTS(SELECT 1 FROM changed c WHERE t.start_ms<=c.stamp AND t.end_ms>c.stamp)`, sourceID); err != nil {
-				return errors.New("activitystore: source time invalidation failed")
-			}
-		} else if _, err := tx.ExecContext(ctx, stamps+`INSERT INTO time_invalidations(scope_id,start_ms,end_ms) SELECT DISTINCT t.scope_id,t.start_ms,t.end_ms FROM time_entries t WHERE t.start_ms<t.end_ms AND EXISTS(SELECT 1 FROM changed c WHERE t.start_ms<=c.stamp AND t.end_ms>c.stamp)`, sourceID, sourceID); err != nil {
+			args = args[:1]
+		}
+		if _, err := tx.ExecContext(ctx, stamps+`INSERT INTO source_changed_stamps SELECT stamp FROM changed`, args...); err != nil {
+			return errors.New("activitystore: invalidation timestamp calculation failed")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO time_invalidations(scope_id,start_ms,end_ms)
+            SELECT DISTINCT t.scope_id,t.start_ms,t.end_ms FROM time_entries t
+            WHERE t.start_ms<t.end_ms AND EXISTS
+             (SELECT 1 FROM source_changed_stamps c WHERE t.start_ms<=c.stamp AND t.end_ms>c.stamp)`); err != nil {
 			return errors.New("activitystore: source time invalidation failed")
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE source_changed_stamps`); err != nil {
+			return errors.New("activitystore: invalidation timestamp cleanup failed")
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `DROP TABLE source_observations_before`); err != nil {

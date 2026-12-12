@@ -45,3 +45,48 @@ func TestSourceObservationComparisonIndexesSnapshotID(t *testing.T) {
 		t.Fatal("source observation comparison scans the unindexed snapshot for every live observation")
 	}
 }
+
+func TestSourceInvalidationRangeUsesBothSidesOnce(t *testing.T) {
+	s, id, _, _, _, _ := publicationFixture(t)
+	ctx := context.Background()
+	for _, force := range []bool{false, true} {
+		// Imported interval [1000,2000). Move one native record across
+		// each boundary, checking both old and new timestamps.
+		for _, tc := range []struct {
+			stamp int
+			want  int
+		}{{2000, 1}, {2001, 0}, {1000, 1}, {1500, 1}, {1500, 0}} {
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err = tx.Exec("DELETE FROM time_invalidations"); err != nil {
+				t.Fatal(err)
+			}
+			if err = snapshotSourceObservations(ctx, tx, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Exec("UPDATE observations SET timestamp_ms=? WHERE source_id=?", tc.stamp, id); err != nil {
+				t.Fatal(err)
+			}
+			if err = reconcileSourceObservations(ctx, tx, id, force); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err = tx.QueryRow("SELECT count(*) FROM time_invalidations").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.want
+			if force && tc.stamp == 1500 {
+				want = 1
+			}
+			if n != want {
+				t.Fatalf("force=%t stamp=%d got %d invalidations, want %d", force, tc.stamp, n, want)
+			}
+			if err = tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
