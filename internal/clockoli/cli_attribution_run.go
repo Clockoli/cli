@@ -141,7 +141,7 @@ func explicitRunSelectedOpenCodeProof(ctx context.Context, p *attributionRunPubl
 		if err != nil {
 			return errors.New("OpenCode source changed before publication")
 		}
-		current, err := attributionopencode.Read(ctx, entry.SourcePath)
+		current, err := attributionopencode.ReadWindow(ctx, entry.SourcePath, p.selection.CohortStartUTC, p.selection.CutoffUTC)
 		if err != nil || !current.Sessions[entry.NativeSessionID] || current.Fingerprint != p.sourceHashes[id] {
 			return errors.New("OpenCode source changed before publication")
 		}

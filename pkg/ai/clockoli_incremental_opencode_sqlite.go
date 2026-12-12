@@ -66,8 +66,9 @@ type OpenCodeDirectUserKey struct {
 // OpenCodeDirectUserRead is transient and must never be persisted or serialized.
 // Its cursor is the same source cursor as the metadata snapshot.
 type OpenCodeDirectUserRead struct {
-	Read LocalActivityRead                `json:"-"`
-	Text map[OpenCodeDirectUserKey]string `json:"-"`
+	Started map[string]int64                 `json:"-"`
+	Read    LocalActivityRead                `json:"-"`
+	Text    map[OpenCodeDirectUserKey]string `json:"-"`
 }
 
 // ReadLocalOpenCodeSQLiteDirectUserText opts into bounded text only for native
@@ -81,7 +82,31 @@ func ReadLocalOpenCodeSQLiteDirectUserText(ctx context.Context, source LocalActi
 	return OpenCodeDirectUserRead{Read: read, Text: text}, nil
 }
 
-func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySource, withText bool, beforeSQLiteOpen, afterSQLiteOpen, afterSchema, afterRead func()) (LocalActivityRead, map[OpenCodeDirectUserKey]string, error) {
+// A bounded pass keeps a single read transaction and only materializes
+// message metadata pages. Matching opts in to text on direct user rows.
+type openCodeWindow struct {
+	started    map[string]int64
+	start, end time.Time
+	visit      func([]LocalActivityRecord) error
+}
+
+func ReadLocalOpenCodeWindow(ctx context.Context, source LocalActivitySource, start, end time.Time, withText bool, visit func([]LocalActivityRecord) error) (OpenCodeDirectUserRead, error) {
+	if start.IsZero() || !start.Before(end) || (withText && visit != nil) {
+		return OpenCodeDirectUserRead{}, errors.New("invalid OpenCode window")
+	}
+	w := &openCodeWindow{start: start, end: end, visit: visit, started: map[string]int64{}}
+	read, text, e := readLocalOpenCodeSQLiteSnapshot(ctx, source, withText, nil, nil, nil, nil, w)
+	if e != nil {
+		return OpenCodeDirectUserRead{}, e
+	}
+	return OpenCodeDirectUserRead{Read: read, Text: text, Started: w.started}, nil
+}
+
+func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySource, withText bool, beforeSQLiteOpen, afterSQLiteOpen, afterSchema, afterRead func(), windows ...*openCodeWindow) (LocalActivityRead, map[OpenCodeDirectUserKey]string, error) {
+	var window *openCodeWindow
+	if len(windows) != 0 {
+		window = windows[0]
+	}
 	fail := func() (LocalActivityRead, map[OpenCodeDirectUserKey]string, error) {
 		return LocalActivityRead{}, nil, errors.New("OpenCode SQLite metadata reconciliation failed")
 	}
@@ -101,7 +126,7 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 		return fail()
 	}
 	atPath, err := os.Stat(source.Path)
-	if err != nil || !os.SameFile(initial, atPath) || initial.Size() != atPath.Size() || !initial.ModTime().Equal(atPath.ModTime()) {
+	if err != nil || !os.SameFile(initial, atPath) || window == nil && (initial.Size() != atPath.Size() || !initial.ModTime().Equal(atPath.ModTime())) {
 		return fail()
 	}
 	identity, err := clockoliJSONLFileID(fh, initial)
@@ -225,6 +250,9 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 		if !tables[table] {
 			continue
 		}
+		if window != nil {
+			continue
+		} // scoped session ownership is verified in the range query
 		ids := map[string]bool{}
 		rows, err = tx.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND octet_length(id)<=256 THEN id END FROM "`+table+`"`)
 		if err != nil {
@@ -257,6 +285,24 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 	}
 	observations := make([]openCodeSQLiteObservation, 0)
 	owned := map[string]bool{}
+	var ordinal int64
+	var page []LocalActivityRecord
+	var collected []LocalActivityRecord
+	flush := func() error {
+		if len(page) == 0 {
+			return nil
+		}
+		if window.visit != nil {
+			if e := window.visit(page); e != nil {
+				return e
+			}
+		} else {
+			collected = append(collected, page...)
+		}
+		page = nil
+		count, total = 0, 0
+		return nil
+	}
 	for _, table := range []string{"session_message", "message"} {
 		seenMessages := map[string]bool{}
 		if !tables[table] {
@@ -295,6 +341,24 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 		for i := 0; i < n; i++ {
 			args = append(args, openCodeMetadataRowBudget)
 		}
+		if window != nil {
+			// Only scalar metadata crosses the SQLite boundary. Native v2
+			// owns a session even when its v2 rows precede this interval.
+			query = strings.Replace(query, "THEN session_id END", "AND EXISTS (SELECT 1 FROM "+sessionTable+" s WHERE s.id="+table+".session_id) THEN session_id END", 1)
+			query += " WHERE time_created>=? AND time_created<?"
+			args = append(args, window.start.UnixMilli(), window.end.UnixMilli())
+			if table == "message" && v2 {
+				query += " AND NOT EXISTS (SELECT 1 FROM session_message newer WHERE newer.session_id=message.session_id)"
+			}
+			if table == "session_message" {
+				query += " AND type NOT IN ('tool','tool_result','compaction')"
+			}
+			query += " ORDER BY time_created,session_id,"
+			if table == "session_message" {
+				query += "seq,"
+			}
+			query += "id"
+		}
 		rows, err = tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fail()
@@ -309,7 +373,7 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 				_ = rows.Close()
 				return fail()
 			}
-			if !sessions[sessionTable][sid.String] || seenMessages[id.String] {
+			if window == nil && !sessions[sessionTable][sid.String] || seenMessages[id.String] {
 				_ = rows.Close()
 				return fail()
 			}
@@ -354,6 +418,28 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 			if role.String == "assistant" && hasUsage {
 				record.Usage = usage
 			}
+			if window != nil {
+				// Preserve native session origin as a scalar for the index.
+				// Never fetch pre-window parts or their message content.
+				if withText && record.Role == "user" && window.started[record.SessionID] == 0 {
+					var first sql.NullInt64
+					if err := tx.QueryRowContext(ctx, "SELECT min(time_created) FROM "+table+" WHERE session_id=? AND time_created>0 AND time_created<=?", record.SessionID, created.Int64).Scan(&first); err != nil || !first.Valid {
+						_ = rows.Close()
+						return fail()
+					}
+					window.started[record.SessionID] = first.Int64
+				}
+				ordinal++
+				record.Offset = ordinal
+				page = append(page, record)
+				if len(page) == 200 {
+					if e := flush(); e != nil {
+						_ = rows.Close()
+						return LocalActivityRead{}, nil, e
+					}
+				}
+				continue
+			}
 			observations = append(observations, openCodeSQLiteObservation{record: record, seq: seq.Int64})
 		}
 		err = rows.Err()
@@ -385,10 +471,16 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 		o.record.Offset = int64(len(records) + 1)
 		records = append(records, o.record)
 	}
+	if window != nil {
+		if e := flush(); e != nil {
+			return LocalActivityRead{}, nil, e
+		}
+		records = collected
+	}
 	var text map[OpenCodeDirectUserKey]string
 	if withText {
 		var textErr error
-		text, textErr = openCodeDirectTextInSnapshot(ctx, tx, tables["part"], records)
+		text, textErr = openCodeDirectTextInSnapshot(ctx, tx, tables["part"], records, window != nil)
 		if textErr != nil {
 			return fail()
 		}
@@ -405,12 +497,16 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 	end, statErr := fh.Stat()
 	atPath, pathErr := os.Stat(source.Path)
 	if ctx.Err() != nil || statErr != nil || pathErr != nil || !os.SameFile(initial, end) || !os.SameFile(end, atPath) ||
-		end.Size() != initial.Size() || !end.ModTime().Equal(initial.ModTime()) ||
-		atPath.Size() != initial.Size() || !atPath.ModTime().Equal(initial.ModTime()) {
+		window == nil && (end.Size() != initial.Size() || !end.ModTime().Equal(initial.ModTime()) ||
+			atPath.Size() != initial.Size() || !atPath.ModTime().Equal(initial.ModTime())) {
 		return fail()
 	}
+	size := initial.Size()
+	if window != nil {
+		size = ordinal
+	}
 	return LocalActivityRead{Records: records, Reset: true, Cursor: ClockoliJSONLCursor{
-		SourceID: hex.EncodeToString(digest[:]), SourceSize: initial.Size(),
+		SourceID: hex.EncodeToString(digest[:]), SourceSize: size,
 	}}, text, nil
 }
 

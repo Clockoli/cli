@@ -5,6 +5,7 @@ package ai
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // OpenCode contains params for detecting heartbeats from OpenCode session logs.
@@ -45,11 +46,16 @@ type OpenCodeDirectUserKey struct {
 
 // OpenCodeDirectUserRead is never populated on unsupported platforms.
 type OpenCodeDirectUserRead struct {
-	Read LocalActivityRead                `json:"-"`
-	Text map[OpenCodeDirectUserKey]string `json:"-"`
+	Started map[string]int64                 `json:"-"`
+	Read    LocalActivityRead                `json:"-"`
+	Text    map[OpenCodeDirectUserKey]string `json:"-"`
 }
 
 // ReadLocalOpenCodeSQLiteDirectUserText fails closed without the validated reader.
 func ReadLocalOpenCodeSQLiteDirectUserText(context.Context, LocalActivitySource) (OpenCodeDirectUserRead, error) {
+	return OpenCodeDirectUserRead{}, errors.New("OpenCode SQLite reader unsupported on this platform")
+}
+
+func ReadLocalOpenCodeWindow(context.Context, LocalActivitySource, time.Time, time.Time, bool, func([]LocalActivityRecord) error) (OpenCodeDirectUserRead, error) {
 	return OpenCodeDirectUserRead{}, errors.New("OpenCode SQLite reader unsupported on this platform")
 }

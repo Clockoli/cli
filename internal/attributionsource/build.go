@@ -599,7 +599,7 @@ func (b *builder) hermes(ctx context.Context, state *sql.DB, lookup map[string]s
 // OpenCode uses only the validated collector's native user-message projection.
 // Its fingerprint includes selected part text, including committed WAL changes.
 func (b *builder) opencode(ctx context.Context, sid string, entry Entry) error {
-	snapshot, err := attributionopencode.Read(ctx, entry.SourcePath)
+	snapshot, err := attributionopencode.ReadRange(ctx, entry.SourcePath, b.cohortStart, b.cutoff)
 	if err != nil || entry.NativeSessionID == "" || !snapshot.Sessions[entry.NativeSessionID] {
 		return errors.New("OpenCode native session unavailable")
 	}
@@ -618,6 +618,9 @@ func (b *builder) opencode(ctx context.Context, sid string, entry Entry) error {
 	}
 	if started == "" {
 		return nil
+	}
+	if first := snapshot.Started[entry.NativeSessionID]; first > 0 {
+		started = time.UnixMilli(first).UTC().Format("2006-01-02T15:04:05.000Z")
 	}
 	if err := b.source(sid, "opencode", started, ended, nil, nil, nil, sid, nil, snapshot.Fingerprint); err != nil {
 		return err

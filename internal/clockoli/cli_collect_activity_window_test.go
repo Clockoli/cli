@@ -114,7 +114,11 @@ func TestNormalCollectBoundsNativeActivityAndKeepsLaterChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := activitycollect.OpenCodeMetadataFingerprint(store, id, activitycollect.FilterActivityRange(read.Records, start, end))
+	window, e := ai.ReadLocalOpenCodeWindow(context.Background(), source, start, end, false, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	selected, err := activitycollect.OpenCodeWindowFingerprint(store, id, window.Read.Records)
 	if err != nil || selected != cursor.Fingerprint {
 		t.Fatal("windowed OpenCode fingerprint did not match native filtered metadata")
 	}
@@ -140,11 +144,8 @@ func TestNormalCollectBoundsNativeActivityAndKeepsLaterChanges(t *testing.T) {
 			t.Fatalf("%s catch-up and change: %+v summary=%+v", harness, got, got.Summary)
 		}
 	}
-	// Until SQLite source-owned rows can be replaced atomically within the
-	// activity interval, a changed OpenCode snapshot must defer without
-	// deleting its previously committed evidence or blocking other agents.
 	got := run("opencode")
-	if got.State != "partial" || got.Harnesses[0].State != "partial" || got.Summary == nil || got.Summary.Observations != 5 {
-		t.Fatalf("OpenCode changed window must retain prior evidence: %+v summary=%+v", got, got.Summary)
+	if got.State != "complete" || got.Harnesses[0].State != "complete" || got.Summary == nil || got.Summary.Observations != 6 {
+		t.Fatalf("OpenCode changed window must reconcile eligible evidence: %+v summary=%+v", got, got.Summary)
 	}
 }

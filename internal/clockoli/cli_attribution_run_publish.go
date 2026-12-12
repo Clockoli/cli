@@ -131,7 +131,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		}
 		digest := ""
 		if entry.Agent == "opencode" {
-			snapshot, snapshotErr := attributionopencode.Read(ctx, path)
+			snapshot, snapshotErr := attributionopencode.ReadWindow(ctx, path, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
 			if snapshotErr != nil || !snapshot.Sessions[entry.NativeSessionID] {
 				return fail(errors.New("selected OpenCode source unavailable"))
 			}

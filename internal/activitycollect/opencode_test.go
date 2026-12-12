@@ -211,24 +211,25 @@ func TestOpenCodeWindowPreservesPriorUnboundedHistory(t *testing.T) {
 	}
 	prior := openCodeCursor(t, s, src)
 	start, end := time.UnixMilli(1795500000000).UTC(), time.UnixMilli(1795700000000).UTC()
-	assertPartial := func() {
+	assertWindow := func(n int) {
 		t.Helper()
-		out, err := CollectOpenCodeDateRange(ctx, s, src, start, end)
+		out, e := CollectOpenCodeDateRange(ctx, s, src, start, end)
 		cursor := openCodeCursor(t, s, src)
 		total := summary(t, s)
-		if err == nil || out.Status != "partial" || out.Observations != 0 || out.UsageEvents != 0 || cursor.Generation != prior.Generation || cursor.Fingerprint != prior.Fingerprint || cursor.SourceIdentity != prior.SourceIdentity || cursor.Status != "partial" || total.Observations != 2 || total.UsageEvents != 2 || !total.Partial {
-			t.Fatalf("window discarded published history: %+v %v cursor %+v summary %+v", out, err, cursor, total)
+		if e != nil || out.Status != "complete" || cursor.Generation <= prior.Generation || total.Observations != int64(n) || total.UsageEvents != int64(n) || total.Partial {
+			t.Fatalf("window reconciliation: %+v %v total=%+v", out, e, total)
 		}
+		prior = cursor
 	}
-	assertPartial() // An unchanged native snapshot must not erase older evidence.
+	assertWindow(2)
 	if _, err := db.Exec(`UPDATE session_message SET data='{"role":"assistant","tokens":{"input":8}}' WHERE id='recent'`); err != nil {
 		t.Fatal(err)
 	}
-	assertPartial() // An eligible edit cannot be published by replacing the window.
+	assertWindow(2)
 	if _, err := db.Exec(`DELETE FROM session_message WHERE id='recent'`); err != nil {
 		t.Fatal(err)
 	}
-	assertPartial() // Nor can an eligible deletion erase unrelated old evidence.
+	assertWindow(1)
 	if out, err := CollectOpenCode(ctx, s, src); err != nil || out.Status != "complete" || summary(t, s).Observations != 1 || summary(t, s).UsageEvents != 1 {
 		t.Fatalf("unbounded recovery: %+v %v", out, err)
 	}
@@ -250,8 +251,8 @@ func TestOpenCodeFirstWindowDoesNotImportOldHistory(t *testing.T) {
 		t.Fatalf("unchanged window: %+v %v", out, err)
 	}
 	openCodeInsert(t, db, "later", 2, `{"role":"assistant","tokens":{"input":5}}`)
-	if out, err := CollectOpenCodeDateRange(ctx, s, src, start, end); err == nil || out.Status != "partial" || summary(t, s).Observations != 1 || summary(t, s).UsageEvents != 1 || openCodeCursor(t, s, src).Fingerprint != prior.Fingerprint {
-		t.Fatalf("new eligible evidence must remain retryable: %+v %v", out, err)
+	if out, err := CollectOpenCodeDateRange(ctx, s, src, start, end); err != nil || out.Status != "complete" || summary(t, s).Observations != 2 || summary(t, s).UsageEvents != 2 || openCodeCursor(t, s, src).Fingerprint == prior.Fingerprint {
+		t.Fatalf("new eligible evidence must be collected: %+v %v", out, err)
 	}
 }
 
@@ -385,5 +386,49 @@ func TestOpenCodeABAFailedReadAndFailedApplyPreservePublishedRows(t *testing.T) 
 	}
 	if out, err := collectOpenCodeWithHooks(ctx, s, src, newRead, nil); err == nil || out.Observations != 0 || out.UsageEvents != 0 || openCodeCursor(t, s, src) != old || summary(t, s).Observations != 2 {
 		t.Fatalf("failed apply: %+v %v cursor %+v", out, err, openCodeCursor(t, s, src))
+	}
+}
+
+func TestOpenCodeWindowPagesAndIgnoresToolBodies(t *testing.T) {
+	store, db, src := openCodeFixture(t)
+	ctx := context.Background()
+	if _, e := db.Exec(`CREATE INDEX active ON session_message(time_created,session_id,seq,id);
+    CREATE TABLE part(id TEXT, message_id TEXT,session_id TEXT,data TEXT,time_created INTEGER);
+    CREATE INDEX part_message ON part(message_id);
+    INSERT INTO session_message VALUES ('irrelevant','private-session','assistant',0,1000,'broken old record');
+    WITH RECURSIVE v(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM v WHERE i<410)
+    INSERT INTO session_message SELECT 'a'||i,'private-session','assistant',i,1795600000000+i,'{"tokens":{"input":4}}' FROM v;
+    INSERT INTO session_message VALUES('tool','private-session','tool',411,1795600000411,zeroblob(5000000));
+    INSERT INTO session_message VALUES('request','private-session','user',412,1795600000412,'{}');
+    INSERT INTO part VALUES('large','request','private-session','{"type":"tool_result","body":"'||hex(zeroblob(600000))||'"}',1795600000412);
+    INSERT INTO part VALUES('text','request','private-session','{"type":"text","text":"recent request"}',1795600000413)`); e != nil {
+		t.Fatal(e)
+	}
+	start, end := time.UnixMilli(1795600000000).UTC(), time.UnixMilli(1795600000500).UTC()
+	out, e := CollectOpenCodeDateRange(ctx, store, src, start, end)
+	if e != nil || out.Observations != 411 || out.UsageEvents != 410 {
+		t.Fatalf("scoped projection: %+v %v", out, e)
+	}
+	d, e := ai.ReadLocalOpenCodeWindow(ctx, src, start, end, true, nil)
+	if e != nil || len(d.Text) != 1 || d.Text[ai.OpenCodeDirectUserKey{SessionID: "private-session", MessageID: "request", Ordinal: 411}] != "recent request" {
+		t.Fatalf("direct text after large tool: %v", e)
+	}
+	pages := 0
+	_, e = ai.ReadLocalOpenCodeWindow(ctx, src, start, end, false, func(page []ai.LocalActivityRecord) error {
+		if len(page) > 200 {
+			t.Fatal("page too large")
+		}
+		pages++
+		if pages == 1 {
+			openCodeInsert(t, db, "new", 413, "{}")
+		}
+		return nil
+	})
+	if e != nil || pages != 3 {
+		t.Fatalf("concurrent WAL append: %d %v", pages, e)
+	}
+	out, e = CollectOpenCodeDateRange(ctx, store, src, start, end)
+	if e != nil || out.Observations != 412 {
+		t.Fatalf("next snapshot: %+v %v", out, e)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"sort"
 	"time"
 
@@ -22,24 +23,53 @@ func CollectOpenCode(ctx context.Context, store *activitystore.Store, source ai.
 }
 
 func CollectOpenCodeDateRange(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, start, end time.Time) (Outcome, error) {
-	if !start.Before(end) || start.Location() != time.UTC || end.Location() != time.UTC {
-		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid activity window")
+	if store == nil || source.Harness != "opencode" || source.Type != "sqlite" || source.Path == "" || start.IsZero() || !start.Before(end) || start.Location() != time.UTC || end.Location() != time.UTC {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid OpenCode window")
 	}
-	reader := func(ctx context.Context, source ai.LocalActivitySource) (ai.LocalActivityRead, error) {
-		read, err := ai.ReadLocalOpenCodeSQLite(ctx, source)
-		if err == nil && !read.Partial {
-			read.Records = FilterActivityRange(read.Records, start, end)
+	id, e := store.SourceID(source.Harness, source.Type, source.Path)
+	if e != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, e
+	}
+	return collectSQLiteWindow(ctx, store, source, id, start, end, func(h hash.Hash, emit func(activitystore.Batch, int) error) error {
+		_, err := ai.ReadLocalOpenCodeWindow(ctx, source, start, end, false, func(records []ai.LocalActivityRecord) error {
+			b := activitystore.Batch{}
+			if e := projectOpenCode(store, id, records, &b); e != nil {
+				return e
+			}
+			if e := hashOpenCodePage(h, b); e != nil {
+				return e
+			}
+			return emit(b, len(records))
+		})
+		return err
+	})
+}
+
+// Hash the same ordered keyed metadata pages for collection and native joins.
+func hashOpenCodePage(h hash.Hash, b activitystore.Batch) error {
+	enc := json.NewEncoder(h)
+	if err := enc.Encode(b.Observations); err != nil {
+		return err
+	}
+	return enc.Encode(b.Usage)
+}
+func OpenCodeWindowFingerprint(store *activitystore.Store, id string, records []ai.LocalActivityRecord) (string, error) {
+	h := sha256.New()
+	for len(records) > 0 {
+		n := min(200, len(records))
+		b := activitystore.Batch{}
+		if err := projectOpenCode(store, id, records[:n], &b); err != nil {
+			return "", err
 		}
-		return read, err
+		if err := hashOpenCodePage(h, b); err != nil {
+			return "", err
+		}
+		records = records[n:]
 	}
-	return collectOpenCodeWithPolicy(ctx, store, source, reader, nil, true)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func collectOpenCodeWithHooks(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader openCodeReader, beforeApply func()) (Outcome, error) {
-	return collectOpenCodeWithPolicy(ctx, store, source, reader, beforeApply, false)
-}
-
-func collectOpenCodeWithPolicy(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader openCodeReader, beforeApply func(), windowed bool) (Outcome, error) {
 	unavailable := Outcome{Status: "unavailable", ErrorCode: "invalid_data"}
 	if store == nil || reader == nil || source.Harness != "opencode" || source.Type != "sqlite" || source.Path == "" {
 		return unavailable, errors.New("invalid OpenCode activity source")
@@ -107,23 +137,6 @@ func collectOpenCodeWithPolicy(ctx context.Context, store *activitystore.Store, 
 		fingerprint := hex.EncodeToString(digest[:])
 		next := activitystore.CursorState{Generation: 1, Offset: 0, Fingerprint: fingerprint, Status: "complete", SourceSize: read.Cursor.SourceSize, SourceIdentity: store.ScopedID("opencode-physical-main-file", read.Cursor.SourceID)}
 		unchanged := exists && old.Fingerprint == fingerprint && old.SourceIdentity == next.SourceIdentity
-		// A filtered snapshot is not a replacement boundary for previously
-		// published rows: it cannot distinguish old out-of-window evidence from
-		// deleted in-window evidence. Preserve the prior cursor and rows until a
-		// scoped atomic reconciliation exists (or an unbounded sweep is run).
-		if windowed && exists && !unchanged {
-			if beforeApply != nil {
-				beforeApply()
-			}
-			_, e = markPartial(ctx, store, id, source, old, "unknown")
-			if errors.Is(e, activitystore.ErrConflict) {
-				continue
-			}
-			if e != nil {
-				return Outcome{Status: "unavailable", ErrorCode: "io"}, e
-			}
-			return Outcome{Status: "partial", ErrorCode: "unknown"}, errors.New("OpenCode window cannot reconcile previously published evidence")
-		}
 		if exists {
 			previous := old
 			b.Expected = &previous

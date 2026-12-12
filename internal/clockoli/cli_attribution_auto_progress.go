@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionopencode"
 	"github.com/Clockoli/cli/internal/attributionsource"
 )
 
@@ -60,6 +61,13 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 			return nil, e
 		}
 		defer evidence.Close()
+	}
+	openVersion := runSQLiteInputVersion
+	if len(cutoffUTC) > 1 {
+		openVersion = func(path string) (string, error) {
+			v, e := attributionopencode.ReadWindow(ctx, path, cutoffUTC[1], cutoffUTC[0])
+			return v.Fingerprint, e
+		}
 	}
 	sourceCursors := map[string]activitystore.CursorState{}
 	physicalInputs := map[string]string{}
@@ -109,7 +117,7 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 			input = append(input, physical...)
 		}
 		if harness == "opencode" {
-			physical, e := runSQLiteInputVersion(path)
+			physical, e := openVersion(path)
 			if e != nil {
 				return nil, e
 			}
@@ -148,7 +156,7 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		read := runPhysicalInputVersion
 		if harness == "opencode" || harness == "hermes" {
 			typ = "sqlite"
-			read = runSQLiteInputVersion
+			read = openVersion
 		}
 		id, e := store.SourceID(harness, typ, path)
 		if e != nil {

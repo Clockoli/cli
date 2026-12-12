@@ -386,7 +386,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			if !ok || entry.Agent != "opencode" || entry.NativeSessionID == "" || entry.SourcePath == "" {
 				return result, errors.New("OpenCode source inventory incomplete")
 			}
-			snapshot, readErr := attributionopencode.Read(ctx, entry.SourcePath)
+			snapshot, readErr := attributionopencode.ReadWindow(ctx, entry.SourcePath, c.CohortStartUTC, c.CutoffUTC)
 			if readErr != nil || attributionopencode.Verify(s.Fingerprint, snapshot) != nil || !snapshot.Sessions[entry.NativeSessionID] {
 				return result, errors.New("OpenCode source changed or incomplete")
 			}

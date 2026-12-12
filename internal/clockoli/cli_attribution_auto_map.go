@@ -83,7 +83,7 @@ func automaticSelectedSourceMapProgress(ctx context.Context, hermesState string,
 
 // root is an owner-private matching-progress directory. The legacy entry
 // point above has no private root and cannot persist partial source reads.
-func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int, allowed map[string]bool, shift int, done func(attributionsource.Entry) (bool, error), root string) (map[string]attributionsource.Entry, int, error) {
+func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState string, remaining int64, selected map[string]bool, limit int, allowed map[string]bool, shift int, done func(attributionsource.Entry) (bool, error), root string, bounds ...string) (map[string]attributionsource.Entry, int, error) {
 	deferred := 0
 	if remaining <= 0 || ctx.Err() != nil {
 		return nil, 0, errAutomaticSourceMap
@@ -397,7 +397,11 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 			// The pinned native reader bounds projected metadata and selected text.
 			// SQLite's main file can contain unrelated pages, so charging its entire
 			// physical size permanently defers otherwise readable observations.
-			snapshot, readErr := attributionopencode.Read(ctx, source.Path)
+			var from, to string
+			if len(bounds) == 2 {
+				from, to = bounds[0], bounds[1]
+			}
+			snapshot, readErr := attributionopencode.ReadWindow(ctx, source.Path, from, to)
 			if readErr != nil {
 				return nil, 0, errAutomaticSourceMap
 			}

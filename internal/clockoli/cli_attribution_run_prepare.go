@@ -246,15 +246,9 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 	for _, id := range ids {
 		entry := inventory[id]
 		if entry.Agent == "opencode" {
-			physical, err := runSQLiteInputVersion(entry.SourcePath)
-			if err != nil {
-				return "", err
-			}
-			physicalInputs["sqlite\x00"+entry.SourcePath] = physical
-			h.Write([]byte(physical))
 			fingerprint, ok := openCodeFingerprints[entry.SourcePath]
 			if !ok {
-				snapshot, err := attributionopencode.Read(context.Background(), entry.SourcePath)
+				snapshot, err := attributionopencode.ReadWindow(context.Background(), entry.SourcePath, c.CohortStartUTC, c.CutoffUTC)
 				if err != nil {
 					return "", errors.New("OpenCode matching input unavailable")
 				}
@@ -268,18 +262,18 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 			if err != nil {
 				return "", err
 			}
-			physicalInputs["jsonl\x00"+entry.SourcePath] = digest
+			physicalInputs[entry.SourcePath] = digest
 			h.Write([]byte(digest))
 		}
 	}
-	for key, version := range physicalInputs {
-		path := key[len("sqlite\x00"):]
-		read := runSQLiteInputVersion
-		if strings.HasPrefix(key, "jsonl\x00") {
-			path = key[len("jsonl\x00"):]
-			read = runPhysicalInputVersion
+	for path, version := range openCodeFingerprints {
+		current, err := attributionopencode.ReadWindow(context.Background(), path, c.CohortStartUTC, c.CutoffUTC)
+		if err != nil || current.Fingerprint != version {
+			return "", errors.New("OpenCode matching input changed")
 		}
-		if current, err := read(path); err != nil || current != version {
+	}
+	for path, version := range physicalInputs {
+		if current, err := runPhysicalInputVersion(path); err != nil || current != version {
 			return "", errors.New("selected physical input changed")
 		}
 	}

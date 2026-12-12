@@ -22,6 +22,7 @@ type User struct {
 	Timestamp            string
 }
 type Snapshot struct {
+	Started     map[string]int64
 	Users       []User
 	Records     []ai.LocalActivityRecord
 	Sessions    map[string]bool
@@ -35,19 +36,44 @@ var errSnapshot = errors.New("OpenCode direct-user snapshot unavailable")
 // not just the SQLite main-file identity: committed WAL changes can retain the
 // collector cursor while changing a direct-user request.
 func Read(ctx context.Context, path string) (Snapshot, error) {
+	return ReadWindow(ctx, path, "", "")
+}
+func ReadWindow(ctx context.Context, path, from, to string) (Snapshot, error) {
+	var start, end time.Time
+	if from != "" {
+		var e error
+		start, e = time.Parse(time.RFC3339Nano, from)
+		if e != nil {
+			return Snapshot{}, errSnapshot
+		}
+		end, e = time.Parse(time.RFC3339Nano, to)
+		if e != nil || !start.Before(end) {
+			return Snapshot{}, errSnapshot
+		}
+	}
+	return ReadRange(ctx, path, start, end)
+}
+func ReadRange(ctx context.Context, path string, start, end time.Time) (Snapshot, error) {
 	if !filepath.IsAbs(path) || ctx.Err() != nil {
 		return Snapshot{}, errSnapshot
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	result, err := ai.ReadLocalOpenCodeSQLiteDirectUserText(ctx, ai.LocalActivitySource{Harness: "opencode", Type: "sqlite", Path: path})
+	source := ai.LocalActivitySource{Harness: "opencode", Type: "sqlite", Path: path}
+	var result ai.OpenCodeDirectUserRead
+	var err error
+	if start.IsZero() {
+		result, err = ai.ReadLocalOpenCodeSQLiteDirectUserText(ctx, source)
+	} else {
+		result, err = ai.ReadLocalOpenCodeWindow(ctx, source, start, end, true, nil)
+	}
 	if err != nil || !result.Read.Reset || result.Read.Partial || result.Read.Cursor.SourceID == "" || result.Read.Cursor.SourceSize < 0 {
 		return Snapshot{}, errSnapshot
 	}
-	s := Snapshot{Sessions: make(map[string]bool), Cursor: result.Read.Cursor, Records: result.Read.Records}
+	s := Snapshot{Started: result.Started, Sessions: make(map[string]bool), Cursor: result.Read.Cursor, Records: result.Read.Records}
 	h := sha256.New()
 	enc := json.NewEncoder(h)
-	if enc.Encode(result.Read.Cursor) != nil {
+	if enc.Encode(result.Read.Cursor) != nil || len(result.Started) > 0 && enc.Encode(result.Started) != nil {
 		return Snapshot{}, errSnapshot
 	}
 	seen := make(map[ai.OpenCodeDirectUserKey]bool)

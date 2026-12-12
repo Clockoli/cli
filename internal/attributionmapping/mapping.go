@@ -408,7 +408,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			if s.NativeSessionID == "" {
 				return nil, ErrUnsupported
 			}
-			openCodeSnapshot, err = attributionopencode.Read(ctx, s.SourcePath)
+			openCodeSnapshot, err = attributionopencode.ReadWindow(ctx, s.SourcePath, c.CohortStartUTC, c.CutoffUTC)
 			if err != nil || attributionopencode.Verify(s.SHA256, openCodeSnapshot) != nil || !openCodeSnapshot.Sessions[s.NativeSessionID] {
 				return nil, ErrMismatch
 			}
@@ -437,16 +437,20 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 				if startErr != nil || endErr != nil || start.Location() != time.UTC || end.Location() != time.UTC || !start.Before(end) {
 					return nil, ErrUnsupported
 				}
-				records = activitycollect.FilterActivityRange(records, start, end)
-			}
-			fingerprint, fingerprintErr := activitycollect.OpenCodeMetadataFingerprint(c.Store, sourceID, records)
-			if fingerprintErr != nil || fingerprint != cursor.Fingerprint || cursor.Offset != 0 || cursor.SourceSize != openCodeSnapshot.Cursor.SourceSize || cursor.SourceIdentity != c.Store.ScopedID("opencode-physical-main-file", openCodeSnapshot.Cursor.SourceID) {
-				return nil, ErrMismatch
+				fingerprint, e := activitycollect.OpenCodeWindowFingerprint(c.Store, sourceID, records)
+				if e != nil || fingerprint != cursor.Fingerprint || cursor.SourceSize != int64(len(records)) || cursor.Offset != cursor.SourceSize || cursor.SourceIdentity != activitycollect.SQLiteWindowIdentity(c.Store, "opencode", sourceID, start, end) {
+					return nil, ErrMismatch
+				}
+			} else {
+				fingerprint, fingerprintErr := activitycollect.OpenCodeMetadataFingerprint(c.Store, sourceID, records)
+				if fingerprintErr != nil || fingerprint != cursor.Fingerprint || cursor.Offset != 0 || cursor.SourceSize != openCodeSnapshot.Cursor.SourceSize || cursor.SourceIdentity != c.Store.ScopedID("opencode-physical-main-file", openCodeSnapshot.Cursor.SourceID) {
+					return nil, ErrMismatch
+				}
 			}
 		} else if s.Agent == "hermes" && c.LiveHermes != nil {
 			start, e1 := time.Parse(time.RFC3339Nano, c.CohortStartUTC)
 			end, e2 := time.Parse(time.RFC3339Nano, c.CutoffUTC)
-			if e1 != nil || e2 != nil || !start.Before(end) || cursor.Offset != cursor.SourceSize || s.SHA256 != c.LiveHermes.Digest || cursor.SourceIdentity != activitycollect.HermesWindowIdentity(c.Store, sourceID, start, end) {
+			if e1 != nil || e2 != nil || !start.Before(end) || cursor.Offset != cursor.SourceSize || s.SHA256 != c.LiveHermes.Digest || cursor.SourceIdentity != activitycollect.SQLiteWindowIdentity(c.Store, "hermes", sourceID, start, end) {
 				return nil, ErrMismatch
 			}
 		} else {
@@ -530,7 +534,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			result[v.alias] = Mapping{ActivityAlias: v.alias, EventAlias: v.event, EvidenceID: id, SourceID: sourceID, NativeSourceID: native, LogicalAlias: v.logical, NativeTurnAlias: v.turn, Cursor: cursor}
 		}
 		if s.Agent == "opencode" {
-			after, afterErr := attributionopencode.Read(ctx, s.SourcePath)
+			after, afterErr := attributionopencode.ReadWindow(ctx, s.SourcePath, c.CohortStartUTC, c.CutoffUTC)
 			if afterErr != nil || attributionopencode.Verify(s.SHA256, after) != nil {
 				return nil, ErrMismatch
 			}

@@ -124,7 +124,7 @@ func incrementalSource(p *attributionRunPublication, inventory map[string]attrib
 			continue
 		}
 		if e.Agent == "opencode" {
-			snapshot, snapshotErr := attributionopencode.Read(context.Background(), path)
+			snapshot, snapshotErr := attributionopencode.ReadWindow(context.Background(), path, p.selection.CohortStartUTC, p.selection.CutoffUTC)
 			if snapshotErr != nil || !snapshot.Sessions[e.NativeSessionID] {
 				return "", 0, "", errors.New("OpenCode source unavailable")
 			}

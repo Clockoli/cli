@@ -37,7 +37,7 @@ const openCodeSelectedPartQuery = `SELECT
  THEN 1 END END
  FROM part WHERE message_id=? ORDER BY time_created,id`
 
-func openCodeDirectTextInSnapshot(ctx context.Context, tx *sql.Tx, hasParts bool, records []LocalActivityRecord) (map[OpenCodeDirectUserKey]string, error) {
+func openCodeDirectTextInSnapshot(ctx context.Context, tx *sql.Tx, hasParts bool, records []LocalActivityRecord, windowed bool) (map[OpenCodeDirectUserKey]string, error) {
 	out := make(map[OpenCodeDirectUserKey]string)
 	selected := make(map[string]bool)
 	allIDs := make(map[string]bool)
@@ -59,7 +59,18 @@ func openCodeDirectTextInSnapshot(ctx context.Context, tx *sql.Tx, hasParts bool
 	seenParts := make(map[string]bool)
 	count, total := 0, 0
 	textTotal := 0
-	for _, r := range records {
+	selectedQuery := openCodeSelectedPartQuery
+	filter := ""
+	if windowed {
+		// Filter known non-text parts in SQLite, before the payload budget.
+		// Unknown or malformed user text still fails closed.
+		filter = ` AND CASE WHEN json_valid(data) THEN coalesce(json_extract(data,'$.type'),'') NOT IN ('tool','tool_result','reasoning','file','step-start','step-finish','snapshot','patch','agent','subtask') ELSE 1 END`
+		selectedQuery = strings.Replace(selectedQuery, " ORDER BY", filter+" ORDER BY", 1)
+	}
+	for idx, r := range records {
+		if windowed && idx%200 == 0 {
+			count, total, textTotal = 0, 0, 0
+		}
 		if r.Role != "user" {
 			continue
 		}
@@ -67,10 +78,10 @@ func openCodeDirectTextInSnapshot(ctx context.Context, tx *sql.Tx, hasParts bool
 		// even bounded scalar projections. A selected oversized part is an error,
 		// not a silently missing segment of the user's request.
 		var rowsCount, bytesCount, validSortKey sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT count(*),sum(coalesce(octet_length(id),0)+coalesce(octet_length(session_id),0)+coalesce(octet_length(data),0)+coalesce(octet_length(time_created),0)),min(CASE WHEN typeof(time_created)='integer' AND time_created>0 THEN 1 ELSE 0 END) FROM part WHERE message_id=?`, r.NativeKey).Scan(&rowsCount, &bytesCount, &validSortKey); err != nil || !rowsCount.Valid || rowsCount.Int64 > openCodeMetadataCountBudget-int64(count) || bytesCount.Valid && bytesCount.Int64 > openCodeMetadataTotalBudget-int64(total) || rowsCount.Int64 > 0 && (!validSortKey.Valid || validSortKey.Int64 != 1) {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*),sum(coalesce(octet_length(id),0)+coalesce(octet_length(session_id),0)+coalesce(octet_length(data),0)+coalesce(octet_length(time_created),0)),min(CASE WHEN typeof(time_created)='integer' AND time_created>0 THEN 1 ELSE 0 END) FROM part WHERE message_id=?`+filter, r.NativeKey).Scan(&rowsCount, &bytesCount, &validSortKey); err != nil || !rowsCount.Valid || rowsCount.Int64 > openCodeMetadataCountBudget-int64(count) || bytesCount.Valid && bytesCount.Int64 > openCodeMetadataTotalBudget-int64(total) || rowsCount.Int64 > 0 && (!validSortKey.Valid || validSortKey.Int64 != 1) {
 			return nil, errors.New("OpenCode selected part preflight failed")
 		}
-		rows, err := tx.QueryContext(ctx, openCodeSelectedPartQuery, openCodeMetadataRowBudget, openCodeMetadataRowBudget, openCodeTextPartLimit, openCodeMetadataRowBudget, openCodeMetadataRowBudget, r.NativeKey)
+		rows, err := tx.QueryContext(ctx, selectedQuery, openCodeMetadataRowBudget, openCodeMetadataRowBudget, openCodeTextPartLimit, openCodeMetadataRowBudget, openCodeMetadataRowBudget, r.NativeKey)
 		if err != nil {
 			return nil, err
 		}

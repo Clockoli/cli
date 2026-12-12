@@ -354,7 +354,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 			if !ok || entry.Agent != "opencode" || entry.NativeSessionID == "" || entry.SourcePath == "" {
 				return result, fmt.Errorf("OpenCode inventory incomplete")
 			}
-			snapshot, e := attributionopencode.Read(ctx, entry.SourcePath)
+			snapshot, e := attributionopencode.ReadWindow(ctx, entry.SourcePath, c.CohortStartUTC, c.CutoffUTC)
 			if e != nil || attributionopencode.Verify(s.fingerprint, snapshot) != nil || !snapshot.Sessions[entry.NativeSessionID] {
 				return result, fmt.Errorf("OpenCode native source changed")
 			}

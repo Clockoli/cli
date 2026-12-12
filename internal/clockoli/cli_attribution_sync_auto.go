@@ -263,7 +263,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	progressScope := append(automaticMatchingProgressScope(t, c, executable, model), hex.EncodeToString(graphDigest[:]))
 	var progress *automaticProgress
 	if allowed != nil {
-		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 		if err != nil {
 			return partial("source_selection_changed")
 		}
@@ -283,7 +283,7 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 				single.selected = map[string]bool{"hermes": true}
 				single.sqliteEntries = entries
 				scope := map[string]bool{key: true}
-				one, e := newAutomaticProgress(context.Background(), root, progressScope, scope, state, c.prepare.CutoffUTC)
+				one, e := newAutomaticProgress(context.Background(), root, progressScope, scope, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 				if e != nil {
 					return partial("source_selection_changed")
 				}
@@ -392,7 +392,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 	var extra int
 	var err error
 	if inventory == nil {
-		inventory, extra, err = automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, mapLimit, allowed, shift, completed, mapRoot)
+		inventory, extra, err = automaticSelectedSourceMapCursorProgress(ctx, state, mapBudget, selected, mapLimit, allowed, shift, completed, mapRoot, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
 	}
 	if extra < 0 {
 		// The deadline left native SQLite session cardinality unknown.
@@ -455,7 +455,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
@@ -540,7 +540,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 		// OpenCode's SQLite main/WAL may change without moving its collector
 		// cursor. Recheck every selected source's physical and keyed inputs
 		// before starting a provider run, not only after it returns.
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
@@ -572,7 +572,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 			if !automaticFrozenSourceMap(context.Background(), progress, inventory) {
 				return errAutomaticSourceMap
 			}
-			fresh, err := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+			fresh, err := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 			if err != nil || fresh == nil {
 				return errAutomaticSourceMap
 			}
@@ -606,7 +606,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 		if e != nil || !reflect.DeepEqual(again, allowed) {
 			return partial("source_selection_changed")
 		}
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
@@ -661,7 +661,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 		if !automaticFrozenSourceMap(context.Background(), progress, inventory) {
 			return partial("source_map_changed")
 		}
-		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC)
+		fresh, e := newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 		if e != nil || fresh == nil {
 			return partial("source_selection_changed")
 		}
