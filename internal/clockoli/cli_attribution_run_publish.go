@@ -39,6 +39,7 @@ type attributionRunPublication struct {
 	reused         map[string]attributionprovider.BatchDecision
 	reusedBatch    map[string]activitystore.AttributionBatch
 	sourceHashes   map[string]string
+	withheld       int
 	providerSource string
 	model          string
 }
@@ -258,6 +259,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		}
 		byEvidence[ev.ID] = ev
 	}
+	withheld := 0
 	for sourceID := range sourceHashes {
 		prior, err := store.ListCurrentReconciliationPublications(ctx, sourceID, scope, input.AlgorithmVersion, model, portPromptVersion)
 		if err != nil {
@@ -274,16 +276,27 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 			if !mapped || ev.SourceID != sourceID {
 				return fail(errors.New("previously published evidence not in complete mapped cohort"))
 			}
+			unsafe := false
 			for reason, count := range exclusions.Counts {
 				if count > 0 && reason != "insufficient_relevance_for_private_transmission" {
+					unsafe = true
+				}
+			}
+			if unsafe {
+				// A withheld item cannot revoke its previous candidate set.
+				// Keep it out of the write set. Independent verified offers can
+				// still be published, with an explicit incomplete coverage signal.
+				if !c.automatic || len(preview) == 0 {
 					return fail(errors.New("unsafe preflight exclusions prevent empty-set supersession"))
 				}
+				withheld++
+				continue
 			}
 			publications[old.EvidenceID] = activitystore.ReconciliationCandidateSet{ScopeID: scope, EvidenceID: old.EvidenceID, AlgorithmVersion: input.AlgorithmVersion, ModelID: model, PromptVersion: portPromptVersion, ExpectedVersion: old.Version, CandidateSetID: store.ScopedID("port-empty-set-v4", batchContext, old.EvidenceID), ContextID: batchContext, SourceID: sourceID, SourceCursor: ev.Cursor, ScopeRevision: revision}
 		}
 	}
 	input.Results = nil
-	return &attributionRunPublication{live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
+	return &attributionRunPublication{withheld: withheld, live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
 }
 
 // Bind measured usage first, but keep choices pending until the final physical

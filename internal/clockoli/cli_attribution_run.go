@@ -27,6 +27,7 @@ import (
 type attributionRunFlags struct {
 	prepare                                                                     AttributionRunPreparation
 	cacheRoot, provider, codexExecutable, codexModel, reviewedSHA, testResponse string
+	automatic                                                                   bool
 	complete, acknowledge                                                       bool
 }
 
@@ -78,6 +79,9 @@ func parseAttributionRun(args []string) (attributionRunFlags, bool) {
 }
 
 func attributionRunReport(out io.Writer, state string, cases int, fingerprint string, calls, published int) int {
+	return runReportWithCoverage(out, state, cases, fingerprint, calls, published, 0)
+}
+func runReportWithCoverage(out io.Writer, state string, cases int, fingerprint string, calls, published, withheld int) int {
 	var callCount *int
 	if calls >= 0 {
 		callCount = &calls
@@ -88,7 +92,8 @@ func attributionRunReport(out io.Writer, state string, cases int, fingerprint st
 		WireSHA256    string `json:"wire_sha256,omitempty"`
 		ProviderCalls *int   `json:"provider_calls"`
 		Published     int    `json:"published_decisions"`
-	}{state, cases, fingerprint, callCount, published}); err != nil {
+		Withheld      int    `json:"withheld,omitempty"`
+	}{state, cases, fingerprint, callCount, published, withheld}); err != nil {
 		return 1
 	}
 	return 0
@@ -205,6 +210,7 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automatic bool, beforePublish func() error) int {
 	c, ok := parseAttributionRun(args)
 	if automatic {
+		c.automatic = true
 		c.prepare.MatchingPolicy = attributionparity.GeneralLexicalPolicy
 	}
 	if !ok {
@@ -446,7 +452,7 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 			attributionRunReport(out, "partial", 0, fingerprint, 0, 0)
 			return 1
 		}
-		return attributionRunReport(out, "complete", 0, fingerprint, 0, published)
+		return runReportWithCoverage(out, "complete", 0, fingerprint, 0, published, p.withheld)
 	}
 	// A persisted batch with a missing private response must never cause an
 	// automatic second paid call. Exact durable choices suffice for publication.
@@ -478,7 +484,7 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 				var published int
 				published, err = publish(record)
 				if err == nil {
-					return attributionRunReport(out, "complete", len(cases), fingerprint, 0, published)
+					return runReportWithCoverage(out, "complete", len(cases), fingerprint, 0, published, p.withheld)
 				}
 			}
 			fmt.Fprintln(diag, "Persisted choices retained; publication recovery incomplete")
@@ -515,5 +521,5 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 		attributionRunReport(out, "partial", prepared.ProviderCases, fingerprint, calls, published)
 		return 1
 	}
-	return attributionRunReport(out, "complete", prepared.ProviderCases, fingerprint, calls, published)
+	return runReportWithCoverage(out, "complete", prepared.ProviderCases, fingerprint, calls, published, p.withheld)
 }

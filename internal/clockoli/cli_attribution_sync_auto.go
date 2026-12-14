@@ -353,6 +353,14 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 			return attributionRunReport(out, "complete", 0, "", 0, 0)
 		}
 	}
+	if progress != nil && len(selected) == 1 && (selected["claude"] || selected["opencode"]) {
+		// Empty historical inventories must not occupy a batch. Retain every
+		// source for ownership checks if even one new instruction is present.
+		present, absent, e := automaticWindowSourceSchedule(context.Background(), progress, allowed, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
+		if e == nil && len(present) == 0 {
+			return automaticIdleDeferredSyncReport(out, deferred+absent, "sources_deferred_retryable")
+		}
+	}
 	if progress != nil && len(selected) == 1 && selected["codex"] {
 		// Collector completion is not matching completion. Sources without
 		// observations in this activity window stay explicitly deferred; do

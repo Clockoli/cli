@@ -283,3 +283,32 @@ func TestBridgeRequestRejectsMalformedAndUnsafePaths(t *testing.T) {
 		}
 	})
 }
+
+func TestExpiredCompletedRequestReissuesFreshChallenge(t *testing.T) {
+	root, _ := transportFixture(t)
+	base := bridgeTestRoot(t)
+	bridge := filepath.Join(base, "clockoli", "bridge")
+	if e := os.Mkdir(filepath.Dir(bridge), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Chmod(root, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Rename(root, bridge); e != nil {
+		t.Fatal(e)
+	}
+	bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
+	old := time.Now().Add(-time.Hour)
+	if e := os.Chtimes(filepath.Join(bridge, transportNonce+".complete.json"), old, old); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, e := awaitBridgeTransport(ctx, base, time.Millisecond); !errors.Is(e, context.DeadlineExceeded) {
+		t.Fatal("accepted stale completion", e)
+	}
+	body, e := os.ReadFile(filepath.Join(bridge, "request.json"))
+	if e != nil || strings.Contains(string(body), transportNonce) {
+		t.Fatal("missing new nonce", e)
+	}
+}

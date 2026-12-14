@@ -42,16 +42,18 @@ type dailyHealth struct {
 }
 type dailyRun struct {
 	dailyHealth
-	Sources        []collectionHarness `json:"sources,omitempty"`
-	ResponsesReady bool                `json:"codex_refresh_complete"`
-	Reason         string              `json:"reason,omitempty"`
-	Calls          *int                `json:"provider_calls"`
-	Cases          int                 `json:"provider_cases"`
-	Published      int                 `json:"published_decisions"`
-	Deferred       *int                `json:"deferred_sources"`
-	Started        int64               `json:"started_ms"`
-	Finished       int64               `json:"finished_ms"`
-	Retry          bool                `json:"retry"`
+	Groups         map[string]dailyMatch `json:"groups,omitempty"`
+	Sources        []collectionHarness   `json:"sources,omitempty"`
+	Withheld       int                   `json:"withheld,omitempty"`
+	ResponsesReady bool                  `json:"codex_refresh_complete"`
+	Reason         string                `json:"reason,omitempty"`
+	Calls          *int                  `json:"provider_calls"`
+	Cases          int                   `json:"provider_cases"`
+	Published      int                   `json:"published_decisions"`
+	Deferred       *int                  `json:"deferred_sources"`
+	Started        int64                 `json:"started_ms"`
+	Finished       int64                 `json:"finished_ms"`
+	Retry          bool                  `json:"retry"`
 	root           string
 	interval       time.Duration
 }
@@ -286,4 +288,52 @@ func runBackground(args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
+}
+
+type dailyMatch struct {
+	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
+	Cases     int    `json:"provider_cases"`
+	Withheld  int    `json:"withheld,omitempty"`
+	Calls     *int   `json:"provider_calls"`
+	Published int    `json:"published_decisions"`
+	Deferred  *int   `json:"deferred_sources,omitempty"`
+}
+
+// Independent bounded passes stop a busy or unavailable history from
+// starving another. Never retry a failed or uncertain call in this wake.
+func (d *dailyRun) runGroups(selected map[string]bool, missing int, run func(string) (dailyMatch, int)) bool {
+	d.Groups = map[string]dailyMatch{}
+	d.Calls, d.Deferred = new(int), &missing
+	d.Cases, d.Published, d.Withheld = 0, 0, 0
+	d.Partial = missing > 0
+	ok := false
+	for _, agent := range []string{"codex", "hermes", "claude", "opencode"} {
+		if !selected[agent] {
+			continue
+		}
+		pass, code := run(agent)
+		d.Groups[agent] = pass
+		d.Cases += pass.Cases
+		d.Published += pass.Published
+		d.Withheld += pass.Withheld
+		if pass.Calls == nil {
+			d.Calls = nil
+		} else if d.Calls != nil {
+			*d.Calls += *pass.Calls
+		}
+		if pass.Deferred == nil && code != 0 {
+			d.Deferred = nil
+		} else if pass.Deferred != nil && d.Deferred != nil {
+			*d.Deferred += *pass.Deferred
+		}
+		if code == 0 || pass.Reason == "sources_deferred_retryable" {
+			ok = true
+		} else {
+			d.Reason = "group_failed"
+		}
+		d.Partial = d.Partial || code != 0 || pass.Withheld > 0
+		d.stage("matching")
+	}
+	return ok
 }

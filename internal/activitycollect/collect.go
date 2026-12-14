@@ -185,7 +185,9 @@ func CollectDateRange(ctx context.Context, store *activitystore.Store, source ai
 		read.Records = FilterActivityRange(read.Records, start, end)
 		return read, err
 	}
-	return collectWithReaderPolicy(ctx, store, source, filtered, true)
+	// A windowed cursor advances past a timestamp only after it is eligible.
+	// Preserve the same physical proof used by selection and unwindowed reads.
+	return collectVerifiedPolicy(ctx, store, source, filtered, true)
 }
 
 // FilterActivityRange keeps the reader's native offsets and ordinals intact.

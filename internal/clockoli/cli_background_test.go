@@ -115,3 +115,30 @@ func TestBackgroundWaitsForChromeAndKeepsCollection(t *testing.T) {
 		write(i + 1)
 	}
 }
+
+func TestBackgroundGroupsPartitionAllEligibleAgents(t *testing.T) {
+	d := dailyRun{root: t.TempDir()}
+	visits := map[string]int{}
+	ok := d.runGroups(map[string]bool{"codex": true, "hermes": true, "claude": true, "opencode": true}, 3, func(agent string) (dailyMatch, int) {
+		visits[agent]++
+		if agent == "codex" {
+			return dailyMatch{State: "partial"}, 1
+		}
+		if agent == "hermes" {
+			n := 1
+			return dailyMatch{Calls: &n, Cases: 18, Withheld: 1, Published: 17}, 0
+		}
+		return dailyMatch{Calls: new(int)}, 0
+	})
+	if !ok || len(visits) != 4 || d.Calls != nil || d.Deferred != nil || d.Cases != 18 || d.Published != 17 || !d.Partial || d.Withheld != 1 {
+		t.Fatal("partial pass misreported", d)
+	}
+	for _, n := range visits {
+		if n != 1 {
+			t.Fatal("retried")
+		}
+	}
+	if !d.runGroups(map[string]bool{"codex": true}, 0, func(agent string) (dailyMatch, int) { return dailyMatch{Calls: new(int)}, 0 }) || d.Calls == nil || *d.Calls != 0 || d.Cases != 0 || d.Published != 0 || d.Partial {
+		t.Fatal("idle replay")
+	}
+}

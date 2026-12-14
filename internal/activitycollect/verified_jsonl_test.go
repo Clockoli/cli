@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/Clockoli/cli/pkg/ai"
 )
@@ -77,5 +78,26 @@ func TestVerifiedJSONLAppendAndRestart(t *testing.T) {
 	})
 	if err != nil || got.Status != "complete" || calls != 0 {
 		t.Fatalf("unchanged after append: %+v %v reader calls %d", got, err, calls)
+	}
+}
+
+func TestWindowedCollectionAuthenticatesUnchangedJSONL(t *testing.T) {
+	s, _, src := fixture(t)
+	appendLines(t, src.Path, meta, started, complete)
+	ctx := context.Background()
+	if _, e := CollectDateRange(ctx, s, src, time.Unix(0, 0).UTC(), time.Now().UTC().AddDate(10, 0, 0)); e != nil {
+		t.Fatal(e)
+	}
+	id, _ := s.SourceID(src.Harness, src.Type, src.Path)
+	c, ok, e := s.Cursor(ctx, id)
+	if e != nil || !ok {
+		t.Fatal(e)
+	}
+	if valid, e := VerifiedJSONLSource(ctx, s, src, c); e != nil || !valid {
+		t.Fatalf("normal sync lost its cursor proof: %v", e)
+	}
+	appendLines(t, src.Path, complete)
+	if valid, _ := VerifiedJSONLSource(ctx, s, src, c); valid {
+		t.Fatal("append used stale proof")
 	}
 }

@@ -12,6 +12,10 @@ import (
 // version was fully read, published, and bound to this store's complete cursor.
 // A missing/changed marker falls back to the existing prefix-hash reader.
 func collectVerifiedJSONL(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader) (Outcome, error) {
+	return collectVerifiedPolicy(ctx, store, source, reader, false)
+}
+
+func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader, windowed bool) (Outcome, error) {
 	if store == nil || source.Path == "" || reader == nil || source.Type != "jsonl" || source.Harness != "codex" && source.Harness != "claude" {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid local activity source")
 	}
@@ -20,7 +24,7 @@ func collectVerifiedJSONL(ctx context.Context, store *activitystore.Store, sourc
 	}
 	version, supported := fileVersion(store, source.Path)
 	if !supported {
-		return collectWithReader(ctx, store, source, reader)
+		return collectWithReaderPolicy(ctx, store, source, reader, windowed)
 	}
 	id, err := store.SourceID(source.Harness, source.Type, source.Path)
 	if err != nil {
@@ -48,7 +52,7 @@ func collectVerifiedJSONL(ctx context.Context, store *activitystore.Store, sourc
 			}
 		}
 	}
-	out, readErr := collectWithReader(ctx, store, source, reader)
+	out, readErr := collectWithReaderPolicy(ctx, store, source, reader, windowed)
 	if readErr != nil || out.Status != "complete" {
 		return out, readErr
 	}

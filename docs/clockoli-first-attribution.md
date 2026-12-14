@@ -421,3 +421,11 @@ spans. Only one stream contributes to each span. Old transcripts without
 response records retain the guarded counter fallback. The response ID is
 deduplicated, cached reads are included in native input, and reasoning is
 included in output. Hermes parent tokens remain unallocated.
+
+Each daily matching pass offers each available agent its own bounded turn.
+Small Hermes lineages share the existing batch budget. Uncertain exclusions
+cannot clear previous decisions or block independent offered activities.
+The local status includes each selected agent's last matching result.
+A missing call count means the result is uncertain. A completed browser
+reply older than 15 minutes requires a new challenge before matching.
+Calendar freshness is independent of that input check.

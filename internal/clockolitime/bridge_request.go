@@ -14,6 +14,7 @@ import (
 )
 
 var errBridgeRequest = errors.New("Clockoli bridge request unavailable")
+
 // ErrBridgeRetryable means the extension explicitly deferred the exact nonce.
 // The pending request remains intact; this is not a completed time snapshot.
 var ErrBridgeRetryable = errors.New("Clockoli bridge snapshot retryable")
@@ -251,6 +252,16 @@ func awaitBridgeReady(ctx context.Context, bridge *os.Root, bridgePath string, i
 			}
 			if err = bridgeSyncDir(bridge); err != nil {
 				return TransportSnapshot{}, errBridgeRequest
+			}
+			// A browser may have answered a previous wake before the process
+			// exited. Consume its exact validated marker, but do not use a
+			// stale actor or catalog as the basis for a new inference.
+			if age := time.Since(marker.ModTime()); age > 15*time.Minute || age < 0 {
+				nonce, requestInfo, err = bridgePendingRequest(bridge)
+				if err != nil {
+					return TransportSnapshot{}, err
+				}
+				continue
 			}
 			return snapshot, nil
 		}

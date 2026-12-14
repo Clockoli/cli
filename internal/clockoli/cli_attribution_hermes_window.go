@@ -63,11 +63,22 @@ func automaticHermesEntries(ctx context.Context, path string, c AttributionRunPr
 		return a < b
 	})
 	var batches []map[string]attributionsource.Entry
+	out := map[string]attributionsource.Entry{}
+	n := 0
 	for _, root := range roots {
-		out := map[string]attributionsource.Entry{}
 		ids := byRoot[root]
 		sort.Slice(ids, func(i, j int) bool { return inputs.Sessions[ids[i]][0].Row < inputs.Sessions[ids[j]][0].Row })
-		n := 0
+		// Pack complete small lineages together before splitting any
+		// oversize lineage at the existing native session boundary.
+		size := 0
+		for _, id := range ids {
+			size += len(inputs.Sessions[id])
+		}
+		if n > 0 && n+size > 120 {
+			batches = append(batches, out)
+			out = map[string]attributionsource.Entry{}
+			n = 0
+		}
 		for _, id := range ids {
 			if n > 0 && n+len(inputs.Sessions[id]) > 120 {
 				batches = append(batches, out)
@@ -78,9 +89,9 @@ func automaticHermesEntries(ctx context.Context, path string, c AttributionRunPr
 			out[key] = entries[key]
 			n += len(inputs.Sessions[id])
 		}
-		if len(out) > 0 {
-			batches = append(batches, out)
-		}
+	}
+	if len(out) > 0 {
+		batches = append(batches, out)
 	}
 	return batches, len(entries), nil
 }

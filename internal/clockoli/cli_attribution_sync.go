@@ -328,26 +328,22 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		d.Reason = ""
 		d.stage("matching")
-		var buf bytes.Buffer
-		code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, &buf, diag, *session)
-		_, _ = out.Write(buf.Bytes())
-		var pass struct {
-			State     string `json:"state"`
-			Reason    string `json:"reason"`
-			Cases     int    `json:"provider_cases"`
-			Calls     *int   `json:"provider_calls"`
-			Published int    `json:"published_decisions"`
-			Deferred  *int   `json:"deferred_sources"`
-		}
-		if json.Unmarshal(buf.Bytes(), &pass) != nil {
+		ok := d.runGroups(selected, deferred, func(agent string) (dailyMatch, int) {
+			var buf bytes.Buffer
+			// Pass the ordinary automatic selector a complete harness. Never
+			// narrow to a session, a particular task, or a diagnostic inventory.
+			rc := runAutomaticAttributionSyncSelected(transport, path, report, map[string]bool{agent: true}, 0, &buf, diag)
+			var pass dailyMatch
+			if json.Unmarshal(buf.Bytes(), &pass) != nil {
+				return dailyMatch{State: "failed", Reason: "invalid_report"}, 1
+			}
+			return pass, rc
+		})
+		_ = json.NewEncoder(out).Encode(d.Groups)
+		if !ok {
 			return 1
 		}
-		d.Cases, d.Calls, d.Published, d.Deferred = pass.Cases, pass.Calls, pass.Published, pass.Deferred
-		d.Reason = pass.Reason
-		d.Partial = report.State != "complete" || code != 0 || !d.ResponsesReady
-		if code != 0 && pass.Reason != "sources_deferred_retryable" {
-			return code
-		}
+		d.Partial = d.Partial || report.State != "complete" || !d.ResponsesReady
 		now := time.Now()
 		d.Matching = now.UnixMilli()
 		// Never replace a historical export just because an interrupted pass
@@ -364,7 +360,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		if d.Partial {
 			d.Phase = "partial"
 		}
-		return code
+		return 0
 	}
 	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag, *session)
 	// A partial pass can still contain verified tasks. Export only the current
