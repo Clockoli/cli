@@ -376,7 +376,17 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 
 		return automaticCodexPasses(out, matchingAllowed, progress, deferred, func(key string, pending int, output io.Writer) int {
 			scope := map[string]bool{key: true}
-			one := &automaticProgress{root: progress.root, context: progress.context, store: progress.store, sourceInputs: map[string]string{key: progress.sourceInputs[key]}, fingerprints: map[string]string{key: progress.fingerprints[key]}}
+			// An earlier idle pass can import a new catalog before it finds
+			// zero cases. Bind this attempt to the current index and catalog,
+			// while requiring the original collected cursor and file revision.
+			one, e := newAutomaticProgress(context.Background(), root, progressScope, scope, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
+			if e != nil {
+				return automaticIdleDeferredSyncReport(output, -1, "sources_deferred_retryable")
+			}
+			defer one.close()
+			if one.sourceInputs[key] != progress.sourceInputs[key] {
+				return automaticIdleDeferredSyncReport(output, -1, "sources_deferred_retryable")
+			}
 			return batch.run(pending, output, one, scope, key)
 		})
 	}
