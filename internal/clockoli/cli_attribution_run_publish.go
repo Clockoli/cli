@@ -38,6 +38,7 @@ type attributionRunPublication struct {
 	fullCases      []attributionprovider.BatchCase
 	reused         map[string]attributionprovider.BatchDecision
 	reusedBatch    map[string]activitystore.AttributionBatch
+	priorPolicy    map[string]bool
 	sourceHashes   map[string]string
 	withheld       int
 	automatic      bool
@@ -469,6 +470,14 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 			sort.Strings(ids)
 			row.CandidateSetID = p.store.ScopedID("port-set-v4", original.ContextID, alias, strings.Join(ids, "\x00"))
 			row.ID = p.store.ScopedID("port-decision-v4", row.ContextID, row.TaskID, row.CandidateSetID, strconv.FormatInt(row.TaskRevision, 10), strconv.FormatInt(row.ScopeRevision, 10), row.SourceCursor.Fingerprint, row.Outcome, strings.Join(row.Links, "\x00"), row.InvocationID)
+			if p.priorPolicy[alias] {
+				// A prior retrieval policy may still own the original row at this cursor.
+				// Give this publication its own identity without copying the paid invocation.
+				if row.Outcome != "abstained" || len(row.Links) > 0 {
+					return 0, activitystore.ErrConflict
+				}
+				row.ID = p.store.ScopedID("port-replay-abstention", row.AlgorithmVersion, row.ID)
+			}
 			publication := p.publications[row.EvidenceID]
 			publication.ContextID = row.ContextID
 			publication.CandidateSetID = row.CandidateSetID

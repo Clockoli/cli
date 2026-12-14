@@ -294,3 +294,61 @@ func (r *stableReplay) superseded(alias string, key activitystore.Reconciliation
 	}
 	return false
 }
+
+func sameRetrievalPolicy(current, prior string) bool {
+	return current == prior || prior == "" && current == portAlgorithmVersion
+}
+
+// Retrieval versions can change without changing a single provider byte.
+// Only reuse a fully identical negative request after an upgrade. Positive
+// decisions or changed options always stay within their own policy.
+func exactPriorAbstention(current, wireSHA string, ix incrementalIndex) bool {
+	const family = "general-lexical-v"
+	version := func(s string) int {
+		suffix, ok := strings.CutPrefix(s, family)
+		if !ok {
+			return 0
+		}
+		n, err := strconv.Atoi(suffix)
+		if err != nil || n < 1 || strconv.Itoa(n) != suffix {
+			return 0
+		}
+		return n
+	}
+	previous := version(ix.Policy)
+	if previous == 0 || previous >= version(current) || current != generalLexicalAlgorithmVersion || !portDigest(wireSHA) || ix.WireSHA != wireSHA || len(ix.Entries) == 0 {
+		return false
+	}
+	for _, v := range ix.Entries {
+		if len(v.Decision.SelectedTaskIDs) != 0 || v.Decision.ReasonCode != "insufficient" {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *stableReplay) priorAbstentionOwner(ctx context.Context, p *attributionRunPublication, ix incrementalIndex) bool {
+	if r == nil {
+		return false
+	}
+	old, err := readRequestIndex(ctx, ix.Workspace)
+	if err != nil {
+		return false
+	}
+	for alias, v := range ix.Entries {
+		key, ok := p.publications[v.EvidenceID]
+		if !ok || r.conflicts[alias] || r.byEvidence[v.EvidenceID] != alias || r.current[alias].Agent != "codex" || !sameNativeRequest(old, r.current, alias, alias) {
+			return false
+		}
+		if key.ExpectedVersion > 0 {
+			if _, owner, valid := p.store.ReplayOwner(ctx, key); !valid || owner != ix.Batch.ContextID {
+				return false
+			}
+		}
+		key.AlgorithmVersion = ix.Policy
+		if _, owner, valid := p.store.ReplayOwner(ctx, key); !valid || owner != ix.Batch.ContextID {
+			return false
+		}
+	}
+	return true
+}

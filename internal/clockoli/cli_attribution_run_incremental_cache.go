@@ -449,6 +449,8 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 		return nil, err
 	}
 	defer stream.Close()
+	currentWire := sha256.Sum256(wire)
+	wireSHA := hex.EncodeToString(currentWire[:])
 	loadIndex := func(file os.DirEntry) (incrementalIndex, bool) {
 		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
 			return incrementalIndex{}, false
@@ -458,7 +460,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			return incrementalIndex{}, false
 		}
 		var old incrementalIndex
-		if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || old.Policy != p.input.AlgorithmVersion && !(old.Policy == "" && p.input.AlgorithmVersion == portAlgorithmVersion) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
+		if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || !(sameRetrievalPolicy(p.input.AlgorithmVersion, old.Policy) || replay != nil && exactPriorAbstention(p.input.AlgorithmVersion, wireSHA, old)) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
 			return incrementalIndex{}, false
 		}
 		signature := old.Seal
@@ -604,7 +606,14 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			if err != nil || !exists || !incrementalBatchMatches(p, old, indexedCases, stored) {
 				continue
 			}
-			replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget)
+			legacy := !sameRetrievalPolicy(p.input.AlgorithmVersion, old.Policy)
+			if legacy {
+				if !bytes.Equal(priorWire, wire) || !replay.priorAbstentionOwner(context.Background(), p, old) {
+					continue
+				}
+			} else {
+				replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget)
+			}
 			for _, c := range p.fullCases {
 				if prior, ok := picked[c.ID]; ok && file.Name() >= prior {
 					continue
@@ -632,6 +641,14 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					result[c.ID] = entry.Decision
 					batches[c.ID] = old.Batch
 					picked[c.ID] = file.Name()
+					if legacy {
+						if p.priorPolicy == nil {
+							p.priorPolicy = map[string]bool{}
+						}
+						p.priorPolicy[c.ID] = true
+					} else {
+						delete(p.priorPolicy, c.ID)
+					}
 				}
 			}
 		}

@@ -446,3 +446,66 @@ func TestWindowCarriesOnlyVerifiedUnchangedMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowExtendsVerifiedWorkerResourcesWithoutReplacingParent(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	b := batch(source)
+	d := p.Decisions[0]
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	proof := s.ScopedID("request", "same parent")
+	if _, err := s.db.Exec("UPDATE sources SET type='sqlite'; UPDATE observations SET role='user',request_digest=?; UPDATE usage_events SET semantics='cumulative',input_tokens=50,cached_tokens=20,cache_write_tokens=0", proof); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishReconciliationCandidateSet(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	other := p
+	other.ContextID = s.ScopedID("other", "context")
+	if _, _, ok := s.ReplayOwner(ctx, other); ok {
+		t.Fatal("different context could eclipse current owner")
+	}
+	first := NativeExecution{Evidence: d.EvidenceID, Operation: s.ScopedID("op", "A"), Child: b.Sessions[0].ID, Usage: b.Usage[0].ID, DurationMS: ptr(350), CompletedMS: 1100}
+	req := map[string]string{d.EvidenceID: b.Sessions[0].ID}
+	if err := s.SaveExecutions(ctx, source, 1, req, []NativeExecution{first}); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := s.Cursor(ctx, source)
+	b.Source.Type = "sqlite"
+	b.Source.Generation++
+	b.Source.Fingerprint = s.ScopedID("window", "new worker")
+	b.Source.SourceIdentity = s.ScopedID("window", "new cursor")
+	b.Observations[0].Role, b.Observations[0].RequestDigest = "user", proof
+	u := &b.Usage[0]
+	u.Semantics, u.InputTokens, u.CachedTokens, u.CacheWriteTokens = "cumulative", ptr(50), ptr(20), ptr(0)
+	next := *u
+	next.ID, next.SessionID, next.ScopeID, next.TurnID = s.ScopedID("usage", "B"), s.ScopedID("session", "B"), s.ScopedID("scope", "B"), ""
+	b.Sessions = append(b.Sessions, Session{ID: next.SessionID, StartedMS: ptr(100)})
+	b.Usage = append(b.Usage, next)
+	if e := s.RestartStage(ctx, StageBatch{Base: c, Batch: b, EOF: true}); e != nil {
+		t.Fatal(e)
+	}
+	st, ok, e := s.Stage(ctx, source)
+	if !ok || e != nil {
+		t.Fatal(e)
+	}
+	if e = s.PromoteWindow(ctx, st, 0, 1200); e != nil {
+		t.Fatal(e)
+	}
+	second := NativeExecution{Evidence: d.EvidenceID, Operation: s.ScopedID("op", "B"), Child: next.SessionID, Usage: next.ID, DurationMS: ptr(100), CompletedMS: 1150}
+	first.DurationMS = nil
+	for i := 0; i < 2; i++ {
+		if e = s.SaveExecutions(ctx, source, 2, req, []NativeExecution{first, second}); e != nil {
+			t.Fatal(e)
+		}
+		r, e := s.TimeReport(ctx, 900, 1200)
+		if e != nil || r.AIWork == nil {
+			t.Fatal("parent lost", e)
+		}
+		v := r.AIWork.Total
+		if v.Operations != 2 || v.TokenEvents != 2 || v.Duration == nil || *v.Duration != 450 || v.Elapsed == nil || *v.Elapsed != 400 || v.Tokens == nil || *v.Tokens != 150 {
+			t.Fatalf("lost or duplicated resources %+v", v)
+		}
+	}
+}

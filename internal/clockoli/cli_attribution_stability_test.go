@@ -87,3 +87,37 @@ func TestRepeatedHumanIntervalPreservesSemanticTaskRevision(t *testing.T) {
 		}
 	}
 }
+
+func TestPriorRetrievalCanReuseOnlyTheIdenticalInsufficientWire(t *testing.T) {
+	const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	var item incrementalEntry
+	item.Decision.ReasonCode = "insufficient"
+	index := incrementalIndex{Policy: "general-lexical-v3", WireSHA: hash, Entries: map[string]incrementalEntry{"request": item}}
+	valid := func() bool { return exactPriorAbstention(generalLexicalAlgorithmVersion, hash, index) }
+	if !valid() {
+		t.Fatal("same model input unnecessarily charged")
+	}
+	for _, policy := range []string{"", "other-v3", generalLexicalAlgorithmVersion, "general-lexical-v999"} {
+		index.Policy = policy
+		if valid() {
+			t.Fatal("wrong policy", policy)
+		}
+	}
+	index.Policy = "general-lexical-v3"
+	index.WireSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if valid() {
+		t.Fatal("changed request reused")
+	}
+	index.WireSHA = hash
+	item.Decision.SelectedTaskIDs = []string{"task"}
+	index.Entries["other"] = item
+	if valid() {
+		t.Fatal("positive result crossed policy")
+	}
+	item.Decision.SelectedTaskIDs = nil
+	item.Decision.ReasonCode = "unrelated"
+	index.Entries["other"] = item
+	if valid() {
+		t.Fatal("unrelated verdict crossed policy")
+	}
+}
