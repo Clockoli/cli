@@ -377,7 +377,13 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if err = project(store, sourceID, source.Harness, read.Records, &batch); err != nil {
 			return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
 		}
-		e = store.Apply(ctx, batch)
+		if windowed && source.Harness == "codex" && !replace && exists && previous.Status == "complete" &&
+			previous.SourceIdentity != "" && previous.Offset == previous.SourceSize && status == "complete" &&
+			next.Offset == next.SourceSize && next.Offset > previous.Offset {
+			e = store.ApplyVerifiedCodexAppend(ctx, batch)
+		} else {
+			e = store.Apply(ctx, batch)
+		}
 		if errors.Is(e, activitystore.ErrConflict) {
 			continue
 		}

@@ -98,3 +98,31 @@ func TestIncrementalPrefixSharesInvocationBudget(t *testing.T) {
 		t.Fatal("second prefix exceeded invocation budget")
 	}
 }
+
+func TestDailyReplayVerifiesLargeSharedPrefixOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "append.jsonl")
+	data := make([]byte, 9<<20)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := runPreparationHash(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, append(data, 'x'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	budget := int64(len(data))
+	proofs := map[prefixProof]bool{}
+	key := prefixProof{path, int64(len(data)), digest}
+	for i := 0; i < 5; i++ {
+		if !key.verify(proofs, &budget) || budget != 0 {
+			t.Fatal("prefix not shared", i)
+		}
+	}
+	key.hash = strings.Repeat("a", 64)
+	budget = int64(len(data))
+	if key.verify(proofs, &budget) {
+		t.Fatal("wrong prefix accepted")
+	}
+}

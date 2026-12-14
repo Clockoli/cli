@@ -160,7 +160,26 @@ func incrementalSource(p *attributionRunPublication, inventory map[string]attrib
 
 // Append-only reuse is optional. Bound the per-candidate prefix proof, not
 // the supported source size: larger appends simply run normal inference.
-const incrementalPrefixMaxBytes int64 = 8 << 20
+const incrementalPrefixMaxBytes int64 = automaticNativeMappingSourceLimit
+
+// Cases from the same transcript usually share one sealed file revision.
+// Verify it once within the current run. No cross-invocation stat cache.
+type prefixProof struct {
+	path string
+	size int64
+	hash string
+}
+
+func (k prefixProof) verify(proofs map[prefixProof]bool, budget *int64) bool {
+	if ok, found := proofs[k]; found {
+		return ok
+	}
+	ok := incrementalPrefixBudget(k.path, k.size, k.hash, budget)
+	if proofs != nil {
+		proofs[k] = ok
+	}
+	return ok
+}
 
 func incrementalPrefix(path string, size int64, want string) bool {
 	remaining := incrementalPrefixMaxBytes
@@ -188,10 +207,10 @@ func incrementalPrefixBudget(path string, size int64, want string, remaining *in
 
 func incrementalSourceContentStable(path string, entry incrementalEntry, cursor activitystore.CursorState, size int64, sqlite bool) bool {
 	remaining := incrementalPrefixMaxBytes
-	return incrementalSourceContentStableBudget(path, entry, cursor, size, sqlite, &remaining)
+	return incrementalSourceContentStableBudget(path, entry, cursor, size, sqlite, &remaining, nil)
 }
 
-func incrementalSourceContentStableBudget(path string, entry incrementalEntry, cursor activitystore.CursorState, size int64, sqlite bool, remaining *int64) bool {
+func incrementalSourceContentStableBudget(path string, entry incrementalEntry, cursor activitystore.CursorState, size int64, sqlite bool, remaining *int64, proofs map[prefixProof]bool) bool {
 	if cursor.Status != "complete" || cursor.SourceSize != size || cursor.SourceIdentity == "" || entry.SourceIdentity != cursor.SourceIdentity || !portDigest(entry.SourceSHA) {
 		return false
 	}
@@ -209,7 +228,7 @@ func incrementalSourceContentStableBudget(path string, entry incrementalEntry, c
 		// bind the same decision input without assuming byte-prefix stability.
 		return ai.CheckHermesSourceSealed(path) == nil
 	}
-	return incrementalPrefixBudget(path, entry.SourceSize, entry.SourceSHA, remaining)
+	return (prefixProof{path, entry.SourceSize, entry.SourceSHA}).verify(proofs, remaining)
 }
 
 // An owner-private decision index is written only after the store transaction
@@ -352,7 +371,8 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 	result := map[string]attributionprovider.BatchDecision{}
 	batches := map[string]activitystore.AttributionBatch{}
 	picked := map[string]string{} // Preserve ReadDir's former filename-order preference.
-	prefixBudget := incrementalPrefixMaxBytes
+	prefixBudget := 2 * incrementalPrefixMaxBytes
+	proofs := map[prefixProof]bool{}
 	hermesID := ""
 	if hermes != "" {
 		hermesID, err = p.store.SourceID("hermes", "sqlite", hermes)
@@ -495,7 +515,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					continue
 				}
 				path, size, digest, err := incrementalSource(p, inventory, hermes, ev.SourceID)
-				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !(ev.SourceID == hermesID && p.live != nil && ev.Cursor.SourceIdentity == entry.SourceIdentity || incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget)) {
+				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !(ev.SourceID == hermesID && p.live != nil && ev.Cursor.SourceIdentity == entry.SourceIdentity || incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget, proofs)) {
 					continue
 				}
 				match := true

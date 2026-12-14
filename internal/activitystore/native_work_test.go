@@ -332,3 +332,58 @@ func TestCodexResponseUsageReplacesLegacyStreamOnReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestCompletedCodexPublicationSurvivesVerifiedAppendOnly(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	d := p.Decisions[0]
+	identity := s.ScopedID("id", "file")
+	if _, e := s.db.Exec("UPDATE sources SET harness='codex',source_identity=?; UPDATE observations SET role='user'", identity); e != nil {
+		t.Fatal(e)
+	}
+	c, _, _ := s.Cursor(ctx, source)
+	d.SourceCursor = c
+	p.SourceCursor = c
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+		t.Fatal(e)
+	}
+	n := int64(7)
+	span := InstructionSpan{Evidence: d.EvidenceID, Basis: "native-turn", Start: 100, End: 1500, First: 0, Last: c.Offset - 1, Responses: []CodexResponse{{ID: s.ScopedID("r", "1"), Input: &n, Cached: ptr(0), Output: &n}}}
+	if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
+		t.Fatal(e)
+	}
+	for _, i := range []string{"first", "second", "unauthenticated"} {
+		next := c
+		next.Offset += 50
+		next.SourceSize = next.Offset
+		next.Fingerprint = s.ScopedID("new", i)
+		b := Batch{Source: Source{ID: source, Harness: "codex", Type: "jsonl", CursorState: next}, Expected: &c, Outcome: ScanOutcome{Status: "complete"}}
+		apply := s.ApplyVerifiedCodexAppend
+		if i == "unauthenticated" {
+			apply = s.Apply
+		}
+		if e := apply(ctx, b); e != nil {
+			t.Fatal(e)
+		}
+		r, e := s.TimeReport(ctx, 0, 2000)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if i == "unauthenticated" {
+			if r.AIWork != nil {
+				t.Fatal("unverified cursor survived")
+			}
+		} else {
+			if r.AIWork == nil || r.AIWork.Total.TokenEvents != 1 || r.AIWork.Total.Tokens == nil || *r.AIWork.Total.Tokens != 14 {
+				t.Fatal("completed turn lost or duplicated")
+			}
+			var hash string
+			if e := s.db.QueryRow("select source_fingerprint from reconciliation_decisions where id=?", d.ID).Scan(&hash); e != nil || hash != d.SourceCursor.Fingerprint {
+				t.Fatal("invocation provenance changed", e)
+			}
+		}
+		c = next
+	}
+}

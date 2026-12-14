@@ -13,7 +13,7 @@ import (
 
 // A link must still belong to the active publication, source revision and
 // catalog. A timer's interval is never a gate on legitimate agent work.
-const currentWorkLinks = `SELECT DISTINCT d.scope_id,d.source_id,d.source_generation,d.evidence_id,l.task_id,o.session_id,o.turn_id,o.timestamp_ms,s.harness` + linkOwnership + exactLinkSource + linkCatalog
+const currentWorkLinks = `SELECT DISTINCT d.scope_id,d.source_id,d.source_generation,d.evidence_id,l.task_id,o.session_id,o.turn_id,o.timestamp_ms,s.harness` + linkOwnership + verifiedWorkCursor + linkCatalog
 const linkOwnership = `
  FROM reconciliation_links l JOIN reconciliation_decisions d ON d.id=l.decision_id
  JOIN reconciliation_publications p ON p.scope_id=d.scope_id AND p.source_id=d.source_id AND p.evidence_id=d.evidence_id
@@ -22,6 +22,10 @@ const linkOwnership = `
  JOIN sources s ON s.source_id=d.source_id AND s.status='complete' AND s.generation=d.source_generation
  AND s.source_identity=d.source_identity`
 const exactLinkSource = ` AND s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size`
+const verifiedWorkCursor = ` AND ((s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size)
+ OR (s.harness='codex' AND s.type='jsonl' AND s.offset=s.source_size AND s.offset>d.source_offset
+     AND EXISTS (SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
+          AND a.fingerprint=s.fingerprint AND a.size=s.offset)))`
 const linkCatalog = `
  JOIN observations o ON o.id=d.evidence_id AND o.source_id=s.source_id
  JOIN attribution_tasks t ON t.id=l.task_id AND t.revision=l.task_revision
