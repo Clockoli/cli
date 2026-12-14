@@ -115,10 +115,15 @@ type localCodexLine struct {
 	Type      string    `json:"type"`
 	Timestamp time.Time `json:"timestamp"`
 	Payload   struct {
-		Type       string `json:"type"`
-		Role       string `json:"role"`
-		TurnID     string `json:"turn_id"`
-		DurationMS *int64 `json:"duration_ms"`
+		Type       string              `json:"type"`
+		Role       string              `json:"role"`
+		TurnID     string              `json:"turn_id"`
+		ResponseID string              `json:"response_id"`
+		ThreadID   string              `json:"thread_id"`
+		SessionID  string              `json:"session_id"`
+		RootTurn   string              `json:"root_turn_id"`
+		Response   *localCodexCounters `json:"usage"`
+		DurationMS *int64              `json:"duration_ms"`
 		Latest     *struct {
 			Thread *localCodexCounters `json:"thread_token_usage"`
 		} `json:"latest_token_usage_record"`
@@ -178,7 +183,7 @@ func readLocalCodexSourceWithReader(ctx context.Context, source LocalActivitySou
 	return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, reader, defaultClockoliJSONLBudget())
 }
 
-func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error), budget clockoliJSONLBudget) (LocalActivityRead, error) {
+func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, reader func(context.Context, string, ClockoliJSONLCursor, func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error), budget clockoliJSONLBudget, committed ...bool) (LocalActivityRead, error) {
 	var out LocalActivityRead
 	if source.Harness != "codex" || source.Type != "jsonl" || source.Path == "" {
 		return out, errors.New("invalid Codex source")
@@ -270,6 +275,22 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 					record.ContextOnly = codexContextOnly(msg.Payload.Content)
 				}
 			}
+		case event.Type == "token_usage_record" && len(committed) > 0 && committed[0]:
+			// Project response identifiers only in the authenticated measurement
+			// pass, never as additional events in the normal counter stream.
+			p := event.Payload
+			if p.TurnID == "" || session.id == "" || owner != session.id || p.ThreadID != session.id ||
+				(p.SessionID != "" && p.SessionID != session.id) || (p.RootTurn != "" && p.RootTurn != p.TurnID) {
+				return nil
+			}
+			if p.ResponseID == "" || len(p.ResponseID) > 512 || p.Response == nil {
+				return errors.New("incomplete Codex response")
+			}
+			usage, ok := localCodexUsage(p.Response, "delta")
+			if !ok || usage.Input == nil || usage.Output == nil {
+				return errors.New("invalid Codex response")
+			}
+			record.Kind, record.TurnID, record.NativeKey, record.Usage = "token_usage_record", p.TurnID, p.ResponseID, usage
 		case event.Type == "compacted":
 			// A compacted record is a native snapshot, not a replay of its
 			// replacement_history. Preserve it separately so the coordinator
@@ -377,5 +398,5 @@ func ReadCodexCommittedPage(ctx context.Context, source LocalActivitySource, cur
 	b.Bytes = min(b.Bytes, through-cursor.Offset)
 	return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, func(ctx context.Context, path string, prev ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
 		return readClockoliJSONLSourceWithProofCodex(ctx, path, prev, onLine, b, maxTranscriptLineSize, ClockoliJSONLVerification{}, nil, true)
-	}, b)
+	}, b, true)
 }

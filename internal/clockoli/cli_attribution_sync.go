@@ -154,6 +154,9 @@ var codexUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 func validCodexSession(id string) bool { return codexUUID.MatchString(id) }
 func runAttributionSync(args []string, out, diag io.Writer) int {
+	return runSyncPass(args, out, diag, nil)
+}
+func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	consent := flags.Bool("consent-history", false, "allow collection of Codex, Claude, Hermes and OpenCode history and inference with the authenticated Codex CLI")
@@ -211,9 +214,40 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	if !allowed {
 		return attributionResult(out, diag, attributionSyncReport("consent_required", "run_once_with_consent_history"), 0)
 	}
+	lock, err := lockSync(filepath.Dir(path))
+	if err != nil {
+		return attributionResult(out, diag, attributionSyncReport("partial", "sync_busy"), 1)
+	}
+	defer lock.Close()
+	matchNow := true
+	if d != nil {
+		if d.read() != nil {
+			fmt.Fprintln(diag, "Invalid background state")
+			return 1
+		}
+		now := time.Now()
+		matchNow = d.due(now)
+		d.Started = now.UnixMilli()
+		d.Finished = 0
+		d.Retry = matchNow
+		d.stage("collecting")
+		defer func() {
+			if d.Phase == "collecting" || d.Phase == "matching" {
+				d.Phase = "failed"
+				d.Partial = true
+			}
+			d.Finished = time.Now().UnixMilli()
+			if d.persist() != nil {
+				result = 1
+			}
+		}()
+	}
 	if err := attributionPrivateDefaults(path); err != nil {
 		fmt.Fprintln(diag, "Unable to initialize private attribution state")
 		return 1
+	}
+	if d != nil && !d.ResponsesReady {
+		d.ResponsesReady = refreshLinkedResponses(context.Background())
 	}
 	if len(backfillDates) != 0 {
 		// Until every selected reader can reconcile this bounded native range,
@@ -234,6 +268,21 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	var report collectionReport
 	if json.Unmarshal(collected.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" && report.State != "partial" {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
+	}
+	if d != nil {
+		d.Sources = report.Harnesses
+		d.Collection = time.Now().UnixMilli()
+		d.Partial = d.Partial || report.State != "complete"
+		if !matchNow {
+			d.Phase = "collected"
+			_, err = out.Write(collected.Bytes())
+			if err != nil {
+				return 1
+			}
+			return 0
+		}
+		d.Reason = "bridge_pending"
+		d.stage("waiting")
 	}
 	selected, deferred, err := automaticSyncSelectionForAgents(report, *codexOnly)
 	if err != nil {
@@ -271,6 +320,51 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	}
 	if _, err := automaticSyncScope(transport); err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_scope_ambiguous"), 1)
+	}
+	if d != nil {
+		repo := transport.Repository
+		if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
+			d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
+		}
+		d.Reason = ""
+		d.stage("matching")
+		var buf bytes.Buffer
+		code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, &buf, diag, *session)
+		_, _ = out.Write(buf.Bytes())
+		var pass struct {
+			State     string `json:"state"`
+			Reason    string `json:"reason"`
+			Cases     int    `json:"provider_cases"`
+			Calls     *int   `json:"provider_calls"`
+			Published int    `json:"published_decisions"`
+			Deferred  *int   `json:"deferred_sources"`
+		}
+		if json.Unmarshal(buf.Bytes(), &pass) != nil {
+			return 1
+		}
+		d.Cases, d.Calls, d.Published, d.Deferred = pass.Cases, pass.Calls, pass.Published, pass.Deferred
+		d.Reason = pass.Reason
+		d.Partial = report.State != "complete" || code != 0 || !d.ResponsesReady
+		if code != 0 && pass.Reason != "sources_deferred_retryable" {
+			return code
+		}
+		now := time.Now()
+		d.Matching = now.UnixMilli()
+		// Never replace a historical export just because an interrupted pass
+		// has not revalidated its sources yet.
+		if _, e := publishCalendarAt(transport, now, d.Partial); e != nil {
+			d.Reason = "export_unavailable"
+			d.Phase = "partial"
+			d.Partial = true
+			return 1
+		}
+		d.Publication = now.UnixMilli()
+		d.Retry = false
+		d.Phase = "ready"
+		if d.Partial {
+			d.Phase = "partial"
+		}
+		return code
 	}
 	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag, *session)
 	// A partial pass can still contain verified tasks. Export only the current

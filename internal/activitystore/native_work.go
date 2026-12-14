@@ -129,7 +129,13 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 
 // An interval belongs to an observation, not a session. Only Codex has
 // offset-bounded per-instruction counters. Parent summaries never own usage.
+type CodexResponse struct {
+	ID                                      string
+	Input, Cached, Write, Output, Reasoning *int64
+}
+
 type InstructionSpan struct {
+	Responses               []CodexResponse
 	Evidence, Basis         string
 	Start, End, First, Last int64
 }
@@ -173,6 +179,14 @@ func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor Curs
 		}
 		if n, err := r.RowsAffected(); err != nil || n != 1 {
 			return ErrConflict
+		}
+		for _, u := range v.Responses {
+			if harness != "codex" || !digest(u.ID) {
+				return ErrConflict
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO codex_responses VALUES(?,?,?,?,?,?,?,?)`, id, op, u.ID, u.Input, u.Cached, u.Write, u.Output, u.Reasoning); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -249,8 +263,10 @@ const taskWorkQuery = `WITH linked AS (` + currentWorkLinks + ` AND (?3='' OR d.
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
  UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0 FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
  SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,w.basis,
- u.id,u.semantics,u.input_tokens,u.cached_tokens,u.cache_write_tokens,u.output_tokens,u.reasoning_tokens
- FROM work w LEFT JOIN usage_events u ON u.source_id=w.source_id AND u.session_id=w.child_session_id
+ coalesce(r.response_id,u.id),u.semantics,coalesce(r.input_tokens,u.input_tokens),coalesce(r.cached_tokens,u.cached_tokens),
+ coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens)
+ FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
+ LEFT JOIN usage_events u ON r.response_id IS NULL AND u.source_id=w.source_id AND u.session_id=w.child_session_id
  AND ((w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
  OR (w.harness='codex' AND ((w.last_offset>0 AND u.ordinal>w.first_offset AND u.ordinal<w.last_offset)
  OR (w.last_offset=0 AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished))

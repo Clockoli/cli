@@ -117,6 +117,9 @@ func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot
 }
 
 func publishTaskCalendar(t clockolitime.TransportSnapshot) (int, error) {
+	return publishCalendarAt(t, time.Now(), false)
+}
+func publishCalendarAt(t clockolitime.TransportSnapshot, now time.Time, partial bool) (int, error) {
 	path, e := attributionConsentPath()
 	if e != nil || !attributionRunHasConsent() {
 		return 0, errors.New("history consent unavailable")
@@ -127,9 +130,12 @@ func publishTaskCalendar(t clockolitime.TransportSnapshot) (int, error) {
 		return 0, e
 	}
 	defer s.Close()
-	calendar, e := calendarProjection(s, t, time.Now())
+	calendar, e := calendarProjection(s, t, now)
 	if e != nil {
 		return 0, e
+	}
+	if partial && len(calendar.Work) == 0 {
+		return 0, errors.New("partial sync has no current work")
 	}
 	b, e := json.Marshal(calendar)
 	if e != nil {

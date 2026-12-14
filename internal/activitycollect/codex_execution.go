@@ -9,6 +9,7 @@ import (
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/pkg/ai"
 	"math"
+	"reflect"
 	"strconv"
 )
 
@@ -33,7 +34,7 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 		return activitystore.ErrConflict
 	}
 	var prev ai.ClockoliJSONLCursor
-	var records []ai.LocalActivityRecord
+	var records, responses []ai.LocalActivityRecord
 	for prev.Offset < cursor.Offset {
 		page, err := ai.ReadCodexCommittedPage(ctx, source, prev, cursor.Offset)
 		if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
@@ -44,7 +45,9 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 		}
 		prev = page.Cursor
 		for _, r := range page.Records {
-			if r.Role == "user" || r.TurnID != "" {
+			if r.Kind == "token_usage_record" {
+				responses = append(responses, r)
+			} else if r.Role == "user" || r.TurnID != "" {
 				records = append(records, r)
 			}
 		}
@@ -52,7 +55,11 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 	if prev.PrefixSHA256 != cursor.Fingerprint {
 		return activitystore.ErrConflict
 	}
-	return store.SaveInstructionSpans(ctx, id, cursor, codexSpans(store, id, linked, records))
+	spans := codexSpans(store, id, linked, records)
+	if err := bindResponses(store, spans, records, responses); err != nil {
+		return err
+	}
+	return store.SaveInstructionSpans(ctx, id, cursor, spans)
 }
 func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) []activitystore.InstructionSpan {
 	var events []activitysegment.Event
@@ -107,4 +114,38 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 		out = append(out, activitystore.InstructionSpan{Evidence: a.evidence, Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
 	}
 	return out
+}
+
+// A response must be physically inside its own completed turn. Never
+// infer ownership from adjacent timestamps or combine parallel streams.
+func bindResponses(store *activitystore.Store, spans []activitystore.InstructionSpan, records, responses []ai.LocalActivityRecord) error {
+	starts := map[int64]ai.LocalActivityRecord{}
+	for _, r := range records {
+		if r.Kind == "task_started" {
+			starts[r.Offset] = r
+		}
+	}
+	byTurn := map[string]*activitystore.InstructionSpan{}
+	for i := range spans {
+		s := &spans[i]
+		r := starts[s.First]
+		byTurn[r.TurnID] = s
+	}
+	seen := map[string]ai.LocalActivityRecord{}
+	for _, r := range responses {
+		span := byTurn[r.TurnID]
+		if span == nil || r.Offset <= span.First || r.Offset >= span.Last || r.SessionID != starts[span.First].SessionID {
+			continue
+		}
+		if prev, ok := seen[r.NativeKey]; ok {
+			if prev.TurnID != r.TurnID || !reflect.DeepEqual(prev.Usage, r.Usage) {
+				return activitystore.ErrConflict
+			}
+			continue
+		}
+		seen[r.NativeKey] = r
+		u := r.Usage
+		span.Responses = append(span.Responses, activitystore.CodexResponse{ID: store.ScopedID("codex-response", r.NativeKey), Input: u.Input, Cached: u.CachedInput, Write: u.CacheWrite, Output: u.Output, Reasoning: u.Reasoning})
+	}
+	return nil
 }

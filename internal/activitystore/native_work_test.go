@@ -304,3 +304,31 @@ func TestNoLiveHumanAggregateAcrossScopes(t *testing.T) {
 		t.Fatal("replaced legacy projection")
 	}
 }
+
+func TestCodexResponseUsageReplacesLegacyStreamOnReplay(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	d := p.Decisions[0]
+	if _, e := s.db.Exec("UPDATE sources SET harness='codex'; UPDATE observations SET role='user'; UPDATE turns SET status='completed',ended_ms=1500"); e != nil {
+		t.Fatal(e)
+	}
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+		t.Fatal(e)
+	}
+	c, _, _ := s.Cursor(ctx, source)
+	n := int64(3)
+	span := InstructionSpan{Evidence: d.EvidenceID, Basis: "native-turn", Start: 100, End: 1500, First: 0, Last: c.Offset - 1, Responses: []CodexResponse{
+		{ID: s.ScopedID("r", "1"), Input: &n, Cached: &n, Output: &n, Reasoning: &n},
+		{ID: s.ScopedID("r", "2"), Input: &n, Cached: &n, Output: &n, Reasoning: &n}}}
+	for i := 0; i < 2; i++ {
+		if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
+			t.Fatal(e)
+		}
+		r, e := s.TimeReport(ctx, 0, 2000)
+		if e != nil || r.AIWork == nil || r.AIWork.Total.TokenEvents != 2 || r.AIWork.Total.Timed != 1 || *r.AIWork.Total.Tokens != 18 || *r.AIWork.Total.Reasoning != 6 {
+			t.Fatalf("report: %+v %v", r.AIWork, e)
+		}
+	}
+}

@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 19
+const schemaVersion = 20
 
 type Options struct {
 	ConfigDir string
@@ -1122,6 +1122,18 @@ func (s *Store) migrate(ctx context.Context) error {
  CREATE INDEX IF NOT EXISTS idx_instruction_spans ON instruction_spans(evidence_id);
  PRAGMA user_version=19`); e != nil {
 			return errors.New("activitystore: instruction interval migration failed")
+		}
+	}
+	if v < 20 {
+		// Response records are an alternative to legacy counters. Keep the
+		// normalized usage ledger intact so upgrades never replay observations.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS codex_responses(
+     source_id TEXT NOT NULL, operation_id TEXT NOT NULL, response_id TEXT NOT NULL,
+     input_tokens INTEGER, cached_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+     PRIMARY KEY(source_id,operation_id,response_id),
+     FOREIGN KEY(source_id,operation_id) REFERENCES instruction_spans(source_id,operation_id) ON DELETE CASCADE);
+     PRAGMA user_version=20`); e != nil {
+			return errors.New("activitystore: response migration failed")
 		}
 	}
 	var verifier string

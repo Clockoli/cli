@@ -347,3 +347,25 @@ func TestDesktopScreenshotAndCommittedPrefix(t *testing.T) {
 		t.Fatal("read beyond committed newline", page.Cursor.Offset, e)
 	}
 }
+
+func TestCodexCommittedResponseUsageDoesNotDuplicateCollectedStream(t *testing.T) {
+	src := localCodexFixture(t,
+		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"thread"}}`,
+		`{"timestamp":"2026-01-01T00:00:01Z","type":"token_usage_record","payload":{"thread_id":"thread","turn_id":"t","response_id":"first","usage":{"input_tokens":10,"cached_input_tokens":6,"output_tokens":5,"reasoning_output_tokens":3}}}`,
+		`{"timestamp":"2026-01-01T00:00:02Z","type":"token_usage_record","payload":{"thread_id":"thread","turn_id":"t","response_id":"second","usage":{"input_tokens":40,"cached_input_tokens":10,"output_tokens":7}}}`,
+		`{"timestamp":"2026-01-01T00:00:03Z","type":"compacted","payload":{"latest_token_usage_record":{"thread_token_usage":{"input_tokens":50,"cached_input_tokens":16,"output_tokens":12}}}}`,
+		`{"timestamp":"2026-01-01T00:00:04Z","type":"token_usage_record","payload":{"thread_id":"other","turn_id":"t","response_id":"foreign","usage":{"input_tokens":1,"output_tokens":2}}}`)
+	ctx := context.Background()
+	collected, e := ReadLocalCodexSource(ctx, src, ClockoliJSONLCursor{})
+	if e != nil || len(collected.Records) != 1 {
+		t.Fatalf("overlapping streams in ledger: %v", e)
+	}
+	page, e := ReadCodexCommittedPage(ctx, src, ClockoliJSONLCursor{}, collected.Cursor.Offset)
+	if e != nil || len(page.Records) != 3 {
+		t.Fatal("response projection", e, len(page.Records))
+	}
+	u := page.Records[0].Usage
+	if page.Records[0].NativeKey != "first" || *u.Input != 4 || *u.CachedInput != 6 || *u.Output != 5 || *u.Reasoning != 3 || page.Records[1].NativeKey != "second" {
+		t.Fatal("lost first or pre-compaction response")
+	}
+}

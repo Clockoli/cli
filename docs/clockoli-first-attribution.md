@@ -392,3 +392,32 @@ diagnostic payloads, unrelated activities or matching usage in the work rows.
 The UI clips time per local day and counts tokens on completion. Only the
 owner-readable local projection is replaced. Files with no current links
 contain no work. The extension requires the same destination and actor.
+
+## Daily operation on macOS
+
+First grant history and authenticated Codex inference consent with
+`clockoli attribution sync --consent-history` and connect the matching
+private bridge folder in the extension. Enable a per-user login job with
+`clockoli attribution background enable`. This uses the installed executable
+and Codex on the current PATH. It does not store credentials. The job runs
+at login and wakes every five minutes. Each wake collects all four histories.
+Every fifteen minutes it also requests a complete browser snapshot, runs the
+existing bounded incremental matcher and refreshes the local calendar.
+Unavailable Chrome leaves the request pending. Bring Chrome back and restore
+folder access if requested. The next wake can resume the request. An OS file
+lock excludes concurrent sync passes. Partial means coverage can be incomplete.
+
+Use `clockoli attribution background status` for last stage timestamps (Unix
+milliseconds), provider calls and deferrals, or open the AI status in Activity.
+Use `clockoli attribution background disable` between passes to stop scheduling.
+To change cadence, disable and re-enable with e.g. `--collect-every 3m
+--match-every 15m`. The job requires a logged-in user and a persistent local
+bridge folder. Reconnect it if a temporary location is cleared after reboot.
+A delay does not expire the saved calendar. Revoking folder access or changing
+the account, repository or branch still removes it from the view.
+
+Schema 20 binds keyed Codex response counters to verified completed instruction
+spans. Only one stream contributes to each span. Old transcripts without
+response records retain the guarded counter fallback. The response ID is
+deduplicated, cached reads are included in native input, and reasoning is
+included in output. Hermes parent tokens remain unallocated.

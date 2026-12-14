@@ -85,12 +85,21 @@ func WriteCalendar(t TransportSnapshot, data []byte) error {
 	if len(data) == 0 || len(data) > 2<<20 || !transportNonceRE.MatchString(filepath.Base(t.Directory)) {
 		return errBridgeRequest
 	}
-	dir, e := calendarRoot(filepath.Dir(t.Directory))
+	return writeProjection(filepath.Dir(t.Directory), CalendarFile, data)
+}
+func WriteCalendarHealth(path string, data []byte) error {
+	if len(data) == 0 || len(data) > 1024 {
+		return errBridgeRequest
+	}
+	return writeProjection(path, "task-work.status.json", data)
+}
+func writeProjection(path, name string, data []byte) error {
+	dir, e := calendarRoot(path)
 	if e != nil {
 		return e
 	}
 	defer dir.Close()
-	if info, e := dir.Lstat(CalendarFile); e == nil && (!info.Mode().IsRegular() || info.Mode().Perm() != 0600) || e != nil && !errors.Is(e, os.ErrNotExist) {
+	if info, e := dir.Lstat(name); e == nil && (!info.Mode().IsRegular() || info.Mode().Perm() != 0600) || e != nil && !errors.Is(e, os.ErrNotExist) {
 		return errBridgeRequest
 	}
 	var salt [16]byte
@@ -107,7 +116,7 @@ func WriteCalendar(t TransportSnapshot, data []byte) error {
 	if e == nil {
 		e = f.Sync()
 	}
-	if closeErr := f.Close(); e != nil || closeErr != nil || dir.Rename(tmp, CalendarFile) != nil {
+	if closeErr := f.Close(); e != nil || closeErr != nil || dir.Rename(tmp, name) != nil {
 		return errBridgeRequest
 	}
 	return bridgeSyncDir(dir)
