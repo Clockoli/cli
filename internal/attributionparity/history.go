@@ -56,12 +56,13 @@ type conversation struct {
 	anchor, last, subject activity
 	task                  string
 	steps                 int
+	resumed               bool
 }
 
 func (c conversation) related(r activity, url string) bool {
 	s := directText(r)
 	gap := parseTime(r.UTC).Sub(parseTime(c.last.UTC))
-	if c.task == "" || gap <= 0 || gap > 24*time.Hour || c.steps >= 8 || parseTime(r.UTC).Sub(parseTime(c.anchor.UTC)) > 48*time.Hour || changeSubject.MatchString(s) {
+	if c.task == "" || gap <= 0 || c.steps >= 8 || parseTime(r.UTC).Sub(parseTime(c.anchor.UTC)) > 48*time.Hour || changeSubject.MatchString(s) {
 		return false
 	}
 	if r.Repository.Valid && c.last.Repository.Valid && r.Repository != c.last.Repository || r.Branch.Valid && c.last.Branch.Valid && r.Branch != c.last.Branch {
@@ -79,6 +80,21 @@ func (c conversation) related(r activity, url string) bool {
 		if !strings.HasSuffix(url, "/"+ref[1]) {
 			return false
 		}
+	}
+	if c.resumed {
+		// Long checklists often share boilerplate across unrelated projects.
+		chunks := stringsJSON(r.Chunks)
+		if privateAside.MatchString(s) {
+			return false
+		}
+		if len(chunks) > 0 && strings.HasPrefix(chunks[0], "# ") {
+			if m := namedProject.FindStringSubmatch(chunks[0]); m != nil && !projectMatches(m[1], url) {
+				return false
+			}
+		}
+	}
+	if gap > 24*time.Hour {
+		return c.resumeHeading(r, url) != ""
 	}
 	if resumeOnly.MatchString(s) || progressQuestion.MatchString(directText(c.last)) && timedFeedback.MatchString(s) && utf8.RuneCountInString(s) < 180 {
 		return true
@@ -196,9 +212,6 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 			}
 			state = recent
 		}
-		if confirmed == task {
-			fallback[key] = conversation{anchor: r, last: r, subject: r, task: task}
-		}
 		terms := words(info["title"].(string))
 		prior := continuationClause(directText(state.anchor), terms, 155)
 		if state.last.Alias != state.anchor.Alias && utf8.RuneCountInString(s) < 120 {
@@ -213,9 +226,18 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 		if salient, _ := salientGeneral(stringsJSON(r.Chunks), words(info["title"].(string)), 210); len(salient) > 0 && intersection(words(salient[0]), words(info["title"].(string))) >= 2 {
 			current = salient[0]
 		}
+		if parseTime(r.UTC).Sub(parseTime(state.last.UTC)) > 24*time.Hour && !handover {
+			current = state.resumeHeading(r, info["canonical_url"].(string))
+			state.resumed = true
+		} else if state.resumed {
+			current = resumedExcerpt(r, current)
+		}
 		if handover {
 			current = handoffTitle(s)
 			state.subject = r
+		}
+		if confirmed == task {
+			fallback[key] = conversation{anchor: r, last: r, subject: r, task: task, resumed: state.resumed}
 		}
 		state.steps++
 		state.last = r
@@ -243,15 +265,22 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 // an unambiguous recent task supported by the same named project and topic.
 var pastedHeading = regexp.MustCompile(`(?:^| )## "# ([^"\n]{8,180})"`)
 
-func handoffTitle(s string) string {
+func visibleHeading(s string) string {
 	if !strings.HasPrefix(s, "# Files pasted by the user:") {
 		return ""
 	}
 	match := pastedHeading.FindAllStringSubmatch(s, 2)
-	if len(match) != 1 || !resumeClause.MatchString(match[0][1]) || scrubGeneral(match[0][1]) != match[0][1] || strings.Contains(match[0][1], " omitted]") {
+	if len(match) != 1 || scrubGeneral(match[0][1]) != match[0][1] || strings.Contains(match[0][1], " omitted]") {
 		return ""
 	}
 	return match[0][1]
+}
+func handoffTitle(s string) string {
+	title := visibleHeading(s)
+	if !resumeClause.MatchString(title) {
+		return ""
+	}
+	return title
 }
 func handoff(r activity, rows map[string]activity, anchors map[string]string, tasks map[string]any) (conversation, bool) {
 	heading := handoffTitle(directText(r))
