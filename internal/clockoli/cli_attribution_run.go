@@ -517,7 +517,7 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 		if c.provider == "codex" {
 			uncertainCalls = -1 // An incomplete invocation cannot establish whether Codex ran.
 		}
-		attributionRunReport(out, "partial", prepared.ProviderCases, fingerprint, uncertainCalls, 0)
+		attributionRunReport(out, "partial", len(cases), fingerprint, uncertainCalls, 0)
 		return 1
 	}
 	// The existing store records usage once for this batch; exact retries are
@@ -525,8 +525,8 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 	published, err := publish(record)
 	if err != nil {
 		fmt.Fprintln(diag, "Batch selection retained; publication incomplete")
-		attributionRunReport(out, "partial", prepared.ProviderCases, fingerprint, calls, published)
+		attributionRunReport(out, "partial", len(cases), fingerprint, calls, published)
 		return 1
 	}
-	return runReportWithCoverage(out, "complete", prepared.ProviderCases, fingerprint, calls, published, p.withheld)
+	return runReportWithCoverage(out, "complete", len(cases), fingerprint, calls, published, p.withheld)
 }

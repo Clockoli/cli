@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -32,6 +33,7 @@ type incrementalEntry struct {
 type incrementalIndex struct {
 	Workspace, WireSHA, ScopeID, Model, Prompt, DB, ProviderSource string
 	Policy                                                         string `json:",omitempty"`
+	SemanticRevision                                               bool   `json:",omitempty"`
 	Entries                                                        map[string]incrementalEntry
 	// The exact original invocation, including its measured usage and every
 	// offered choice, is required before any entry may be reused.
@@ -41,7 +43,6 @@ type incrementalIndex struct {
 
 func incrementalBatchMatches(p *attributionRunPublication, index incrementalIndex, cases []attributionprovider.BatchCase, stored activitystore.AttributionBatch) bool {
 	if stored.ID != index.Batch.ID || stored.ContextID != index.Batch.ContextID || stored.ModelID != index.Model || stored.PromptVersion != index.Prompt || stored.InputTokens != index.Batch.InputTokens || stored.OutputTokens != index.Batch.OutputTokens || len(stored.Cases) != len(index.Entries) || len(index.Batch.Cases) != len(stored.Cases) {
-
 		return false
 	}
 	byID := make(map[string]attributionprovider.BatchCase, len(cases))
@@ -69,7 +70,6 @@ func incrementalBatchMatches(p *attributionRunPublication, index incrementalInde
 			}
 		}
 		if !found || len(c.TaskOptions) != len(actual.Offers) {
-
 			return false
 		}
 		selected := map[string]bool{}
@@ -85,7 +85,6 @@ func incrementalBatchMatches(p *attributionRunPublication, index incrementalInde
 				task.TaskID = original.Offers[j].TaskID
 			}
 			if actual.Offers[j].TaskID != task.TaskID || actual.Offers[j].TaskRevision != entry.TaskRevisions[alias] || actual.Offers[j].TaskID != original.Offers[j].TaskID || actual.Offers[j].TaskRevision != original.Offers[j].TaskRevision || actual.Offers[j].ChoiceID != original.Offers[j].ChoiceID {
-
 				return false
 			}
 			choice := p.store.ScopedID("python-port-abstain-v4", stored.ContextID, actual.ID, task.TaskID)
@@ -93,7 +92,6 @@ func incrementalBatchMatches(p *attributionRunPublication, index incrementalInde
 				choice = task.TaskID
 			}
 			if actual.Offers[j].ChoiceID != choice {
-
 				return false
 			}
 		}
@@ -187,6 +185,47 @@ func (k prefixProof) verify(proofs map[prefixProof]bool, budget *int64) bool {
 	return ok
 }
 
+// Authenticate only the exact SHA of each signed prefix. A proof for a
+// larger prefix never implicitly validates an earlier one.
+func verifyPrefixes(pending, proofs map[prefixProof]bool, remaining *int64) {
+	groups := map[string][]prefixProof{}
+	for k := range pending {
+		groups[k.path] = append(groups[k.path], k)
+	}
+	paths := make([]string, 0, len(groups))
+	for path := range groups {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		group := groups[path]
+		sort.Slice(group, func(i, j int) bool { return group[i].size < group[j].size })
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+			f.Close()
+			continue
+		}
+		h := sha256.New()
+		var offset int64
+		for _, k := range group {
+			n := k.size - offset
+			if k.size <= 0 || k.size > incrementalPrefixMaxBytes || n > *remaining {
+				break
+			}
+			*remaining -= n
+			if _, err := io.CopyN(h, f, n); err != nil {
+				break
+			}
+			proofs[k] = hex.EncodeToString(h.Sum(nil)) == k.hash
+			offset = k.size
+		}
+		f.Close()
+	}
+}
+
 func incrementalPrefix(path string, size int64, want string) bool {
 	remaining := incrementalPrefixMaxBytes
 	return incrementalPrefixBudget(path, size, want, &remaining)
@@ -248,7 +287,7 @@ func incrementalSave(root string, p *attributionRunPublication, prepared Attribu
 	if err != nil {
 		return err
 	}
-	index := incrementalIndex{Workspace: prepared.Workspace, ScopeID: p.input.ScopeID, Model: p.model, Prompt: portPromptVersion, Policy: p.input.AlgorithmVersion, DB: prepared.DB, ProviderSource: p.providerSource, Entries: map[string]incrementalEntry{}}
+	index := incrementalIndex{SemanticRevision: true, Workspace: prepared.Workspace, ScopeID: p.input.ScopeID, Model: p.model, Prompt: portPromptVersion, Policy: p.input.AlgorithmVersion, DB: prepared.DB, ProviderSource: p.providerSource, Entries: map[string]incrementalEntry{}}
 	stored, ok, err := p.store.ReadAttributionBatch(context.Background(), p.query)
 	if err != nil || !ok {
 		return errors.New("original incremental invocation unavailable")
@@ -341,6 +380,8 @@ func incrementalSave(root string, p *attributionRunPublication, prepared Attribu
 						prior.Entries[id] = old
 					}
 					if valid {
+						// Retain the original signed format on an exact legacy recovery.
+						prior.SemanticRevision = index.SemanticRevision
 						adjusted, e := json.Marshal(prior)
 						if e == nil && bytes.Equal(adjusted, unsigned) {
 							return nil
@@ -408,6 +449,70 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 		return nil, err
 	}
 	defer stream.Close()
+	loadIndex := func(file os.DirEntry) (incrementalIndex, bool) {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+			return incrementalIndex{}, false
+		}
+		raw, err := runPrivateJSON(filepath.Join(dir, file.Name()))
+		if err != nil {
+			return incrementalIndex{}, false
+		}
+		var old incrementalIndex
+		if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || old.Policy != p.input.AlgorithmVersion && !(old.Policy == "" && p.input.AlgorithmVersion == portAlgorithmVersion) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
+			return incrementalIndex{}, false
+		}
+		signature := old.Seal
+		old.Seal = ""
+		unsigned, err := json.Marshal(old)
+		if err != nil || !portDigest(signature) || subtle.ConstantTimeCompare([]byte(signature), []byte(p.store.ScopedID("incremental-index-v1", string(unsigned)))) != 1 {
+			return incrementalIndex{}, false
+		}
+
+		return old, true
+	}
+	// One transcript may have many authenticated historical sizes. Check them
+	// together so unrelated appends cannot spend the byte budget repeatedly.
+	if replay != nil {
+		paths := map[string]bool{}
+		for _, e := range inventory {
+			if e.Agent == "codex" {
+				paths[e.SourcePath] = true
+			}
+		}
+		if len(paths) > 0 {
+			pending := map[prefixProof]bool{}
+			for len(pending) < 8192 {
+				page, e := stream.ReadDir(128)
+				if e != nil && !errors.Is(e, io.EOF) {
+					return nil, e
+				}
+				for _, file := range page {
+					index, ok := loadIndex(file)
+					if !ok {
+						continue
+					}
+					for _, v := range index.Entries {
+						if len(pending) >= 8192 {
+							break
+						}
+						alias := replay.byEvidence[v.EvidenceID]
+						ev, found := p.input.Evidence[alias]
+						if found && ev.SourceID == v.SourceID && v.SourceIdentity != "" && v.SourceIdentity == ev.Cursor.SourceIdentity && paths[v.SourcePath] && v.SourceSize > 0 && v.SourceSize <= ev.Cursor.Offset && v.SourceSize <= incrementalPrefixMaxBytes && portDigest(v.SourceSHA) {
+							pending[prefixProof{v.SourcePath, v.SourceSize, v.SourceSHA}] = true
+						}
+					}
+				}
+				if errors.Is(e, io.EOF) {
+					break
+				}
+			}
+			if _, e := stream.Seek(0, io.SeekStart); e != nil {
+				return nil, e
+			}
+			verifyPrefixes(pending, proofs, &prefixBudget)
+		}
+	}
+
 	// Scan historical indexes in bounded pages. Never delete sealed workspaces
 	// or pending batches to satisfy an arbitrary index count; all recoverable
 	// decisions remain eligible even when the directory grows past 1024.
@@ -417,21 +522,8 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			return nil, readErr
 		}
 		for _, file := range files {
-			if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
-				continue
-			}
-			raw, err := runPrivateJSON(filepath.Join(dir, file.Name()))
-			if err != nil {
-				continue
-			}
-			var old incrementalIndex
-			if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || old.Policy != p.input.AlgorithmVersion && !(old.Policy == "" && p.input.AlgorithmVersion == portAlgorithmVersion) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
-				continue
-			}
-			signature := old.Seal
-			old.Seal = ""
-			unsigned, err := json.Marshal(old)
-			if err != nil || !portDigest(signature) || subtle.ConstantTimeCompare([]byte(signature), []byte(p.store.ScopedID("incremental-index-v1", string(unsigned)))) != 1 {
+			old, ok := loadIndex(file)
+			if !ok {
 				continue
 			}
 			if info, err := os.Lstat(old.Workspace); err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
@@ -509,7 +601,6 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 				}
 			}
 			stored, exists, err := p.store.ReadOriginalInvocation(context.Background(), query)
-
 			if err != nil || !exists || !incrementalBatchMatches(p, old, indexedCases, stored) {
 				continue
 			}

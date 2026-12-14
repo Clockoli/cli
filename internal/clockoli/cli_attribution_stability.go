@@ -251,7 +251,7 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 		key.CandidateSetID = p.store.ScopedID("port-set-v4", key.ContextID, c.ID, strings.Join(ids, "\x00"))
 		for _, id := range ids {
 			task, found := p.input.Tasks[id]
-			if !found || entry.TaskRevisions[id] != task.Revision && (entry.TaskRevisions[id]+1 != task.Revision || !intervalExtension(catalog, r.tasks, id)) {
+			if !found || entry.TaskRevisions[id] != task.Revision && (ix.SemanticRevision || entry.TaskRevisions[id]+1 != task.Revision || !intervalExtension(catalog, r.tasks, id)) {
 				valid = false
 				break
 			}

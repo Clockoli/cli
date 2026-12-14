@@ -126,3 +126,35 @@ func TestDailyReplayVerifiesLargeSharedPrefixOnce(t *testing.T) {
 		t.Fatal("wrong prefix accepted")
 	}
 }
+
+func TestAppendReplaySharesBudgetAcrossDifferentSignedSizes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "growing.jsonl")
+	var keys []prefixProof
+	for _, text := range []string{"one", "one two", "one two three", "one two three four"} {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		digest, err := runPreparationHash(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, prefixProof{path, int64(len(text)), digest})
+	}
+	bad := keys[1]
+	bad.hash = keys[2].hash
+	pending := map[prefixProof]bool{bad: true}
+	for _, key := range keys {
+		pending[key] = true
+	}
+	remaining := keys[len(keys)-1].size
+	proofs := map[prefixProof]bool{}
+	verifyPrefixes(pending, proofs, &remaining)
+	if remaining != 0 || bad.verify(proofs, &remaining) {
+		t.Fatal("unverified or over budget")
+	}
+	for _, key := range keys {
+		if !key.verify(proofs, &remaining) {
+			t.Fatal("missed valid prefix", key.size)
+		}
+	}
+}

@@ -1179,7 +1179,11 @@ func (s *Store) ReplayOwner(ctx context.Context, k ReconciliationCandidateSet) (
  JOIN observations o ON o.id=p.evidence_id AND o.source_id=p.source_id AND o.role='user'
  WHERE p.evidence_id=? AND p.source_id=? AND p.scope_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=?
  AND p.retired=0 AND p.row_count>0
+ AND (p.context_id=? OR NOT EXISTS(
+   SELECT 1 FROM reconciliation_decisions d JOIN reconciliation_links l ON l.decision_id=d.id
+   WHERE d.evidence_id=p.evidence_id AND d.source_id=p.source_id AND d.scope_id=p.scope_id
+   AND d.context_id=p.context_id AND d.candidate_set_id=p.candidate_set_id))
  AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=p.evidence_id)
- AND NOT EXISTS(SELECT 1 FROM attribution_overrides a WHERE a.context_id=?)`, k.EvidenceID, k.SourceID, k.ScopeID, k.AlgorithmVersion, k.ModelID, k.PromptVersion, s.ScopedID("port-override-v4", k.ScopeID, k.EvidenceID)).Scan(&v, &original)
+ AND NOT EXISTS(SELECT 1 FROM attribution_overrides a WHERE a.context_id=?)`, k.EvidenceID, k.SourceID, k.ScopeID, k.AlgorithmVersion, k.ModelID, k.PromptVersion, k.ContextID, s.ScopedID("port-override-v4", k.ScopeID, k.EvidenceID)).Scan(&v, &original)
 	return v, original, err == nil
 }
