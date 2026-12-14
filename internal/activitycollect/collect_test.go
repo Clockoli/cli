@@ -946,3 +946,53 @@ func assertMessageOwner(t *testing.T, path string) {
 		t.Fatalf("message owner %d %d %v", n, input, e)
 	}
 }
+
+func TestInterruptedWindowKeepsOnlyReauthenticatedCodexPrefix(t *testing.T) {
+	for _, kind := range []string{"append", "incomplete", "rewrite", "deleted"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			store, _, src := fixture(t)
+			appendLines(t, src.Path, meta, started, complete)
+			if out, err := Collect(ctx, store, src); err != nil || out.Status != "complete" {
+				t.Fatal(err)
+			}
+			id, _ := store.SourceID(src.Harness, src.Type, src.Path)
+			before, _, _ := store.Cursor(ctx, id)
+			if before.SourceIdentity == "" {
+				t.Skip("filesystem identity unavailable")
+			}
+			switch kind {
+			case "append":
+				appendLines(t, src.Path, usage)
+			case "incomplete":
+				f, err := os.OpenFile(src.Path, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = f.WriteString(usage); err != nil {
+					t.Fatal(err)
+				}
+				f.Close()
+			case "rewrite":
+				if err := os.WriteFile(src.Path, []byte(strings.Replace(meta, "private", "changed", 1)+"\n"+started+"\n"+complete+"\n"+usage+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "deleted":
+				if err := os.Remove(src.Path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader := func(context.Context, ai.LocalActivitySource, ai.ClockoliJSONLCursor) (ai.LocalActivityRead, error) {
+				return ai.LocalActivityRead{}, errors.New("source changed during read")
+			}
+			out, err := collectWithReaderPolicy(ctx, store, src, reader, true)
+			after, _, _ := store.Cursor(ctx, id)
+			if err == nil || out.Status != "partial" {
+				t.Fatal("failed scan hidden")
+			}
+			if want := kind == "append" || kind == "incomplete"; (before == after) != want {
+				t.Fatalf("cursor %s want intact=%t", after.Status, want)
+			}
+		})
+	}
+}

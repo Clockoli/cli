@@ -1340,10 +1340,13 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 
 // ApplyVerifiedCodexAppend requires the reader to have checked the entire
 // previous SHA-256 prefix and file identity, with no reset or skipped bytes.
+// Older collectors could mark a committed EOF partial after an interrupted
+// read. A successful reread still proves that exact prefix. Only completed
+// original decisions can receive an append proof in apply.
 func (s *Store) ApplyVerifiedCodexAppend(ctx context.Context, b Batch) error {
 	c := b.Expected
 	if c == nil || b.Replace || b.Source.Harness != "codex" || b.Source.Type != "jsonl" ||
-		c.Status != "complete" || c.Offset != c.SourceSize || c.SourceIdentity == "" ||
+		(c.Status != "complete" && c.Status != "partial") || c.Offset != c.SourceSize || c.SourceIdentity == "" ||
 		b.Source.Status != "complete" || b.Source.Generation != c.Generation ||
 		b.Source.Offset <= c.Offset || b.Source.Offset != b.Source.SourceSize {
 		return ErrConflict

@@ -264,6 +264,17 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 			if staged {
 				return Outcome{Status: "partial", ErrorCode: failureCode(readErr)}, readErr
 			}
+			// A concurrent write can invalidate the attempted read even when every
+			// committed byte remains intact. Retry once, then independently authenticate
+			// the old EOF before keeping it visible. Never trust a failed reader's cursor.
+			if windowed && exists && source.Harness == "codex" && failureCode(readErr) == "io" && previous.Status == "complete" && previous.Offset > 0 && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" {
+				if attempt == 0 && ctx.Err() == nil {
+					continue
+				}
+				if codexPrefixIntact(ctx, source.Path, prior) {
+					return deferredCodexAppend(ctx, store, sourceID, previous, "io", readErr)
+				}
+			}
 			if exists {
 				out, applyErr := markPartial(ctx, store, sourceID, source, previous, failureCode(readErr))
 				if errors.Is(applyErr, activitystore.ErrConflict) {
@@ -377,7 +388,12 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if err = project(store, sourceID, source.Harness, read.Records, &batch); err != nil {
 			return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
 		}
-		if windowed && source.Harness == "codex" && !replace && exists && previous.Status == "complete" &&
+		// A partial last line adds no evidence. Keep the prior complete cursor,
+		// record the failed scan independently and retry this suffix on the next wake.
+		if windowed && source.Harness == "codex" && exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
+			return deferredCodexAppend(ctx, store, sourceID, previous, code, readErr)
+		}
+		if windowed && source.Harness == "codex" && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
 			previous.SourceIdentity != "" && previous.Offset == previous.SourceSize && status == "complete" &&
 			next.Offset == next.SourceSize && next.Offset > previous.Offset {
 			e = store.ApplyVerifiedCodexAppend(ctx, batch)
@@ -433,6 +449,26 @@ func stableStageEOF(ctx context.Context, source ai.LocalActivitySource, reader s
 	}
 	check, err := reader(ctx, source, cursor)
 	return err == nil && !check.Reset && !check.Partial && len(check.Records) == 0 && check.Cursor == cursor
+}
+
+func codexPrefixIntact(ctx context.Context, path string, prior ai.ClockoliJSONLCursor) bool {
+	// The ordinary JSONL reader validates physical identity, checks SHA-256,
+	// then checks the handle, current path and observed bytes again on exit.
+	// Stop before accepting even the first new line.
+	if prior.SourceID == "" || prior.Offset <= 0 || prior.Offset != prior.SourceSize || prior.Offset > 64<<20 {
+		return false
+	}
+	result, err := ai.ReadClockoliJSONLSource(ctx, path, prior, func(int64, bool, []byte) error { return ai.ErrClockoliJSONLBudget })
+	return (err == nil || errors.Is(err, ai.ErrClockoliJSONLBudget)) && !result.Reset && result.Cursor.SourceID == prior.SourceID && result.Cursor.Offset == prior.Offset && result.Cursor.PrefixSHA256 == prior.PrefixSHA256 && result.Cursor.SourceSize >= prior.Offset
+}
+
+func deferredCodexAppend(ctx context.Context, store *activitystore.Store, id string, previous activitystore.CursorState, code string, readErr error) (Outcome, error) {
+	out := Outcome{Status: "partial", ErrorCode: code}
+	err := store.Apply(ctx, activitystore.Batch{Source: activitystore.Source{ID: id, Harness: "codex", Type: "jsonl", CursorState: previous}, Expected: &previous, Outcome: activitystore.ScanOutcome{Status: "partial", ErrorCount: 1, ErrorCode: partialCode(code)}})
+	if err != nil {
+		return out, err
+	}
+	return out, readErr
 }
 
 func markPartial(ctx context.Context, store *activitystore.Store, id string, source ai.LocalActivitySource, previous activitystore.CursorState, code string) (Outcome, error) {

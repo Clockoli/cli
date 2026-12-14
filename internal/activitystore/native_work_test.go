@@ -354,8 +354,17 @@ func TestCompletedCodexPublicationSurvivesVerifiedAppendOnly(t *testing.T) {
 	if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
 		t.Fatal(e)
 	}
-	for _, i := range []string{"first", "second", "unauthenticated"} {
+	for _, i := range []string{"first", "second", "io-recovery", "unauthenticated"} {
+		if i == "io-recovery" {
+			interrupted := c
+			interrupted.Status = "partial"
+			if err := s.Apply(ctx, Batch{Source: Source{ID: source, Harness: "codex", Type: "jsonl", CursorState: interrupted}, Expected: &c, Outcome: ScanOutcome{Status: "partial", ErrorCount: 1, ErrorCode: "io"}}); err != nil {
+				t.Fatal(err)
+			}
+			c = interrupted
+		}
 		next := c
+		next.Status = "complete"
 		next.Offset += 50
 		next.SourceSize = next.Offset
 		next.Fingerprint = s.ScopedID("new", i)
