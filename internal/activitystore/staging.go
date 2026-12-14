@@ -200,8 +200,11 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 	// retaining the insert-first rule for cross-session UID copies.
 	hermesParents := make(map[string]struct{})
 	for _, v := range b.Batch.Observations {
+		if v.RequestDigest != "" && (!digest(v.RequestDigest) || v.Role != "user") {
+			return ErrConflict
+		}
 		if hermesCopiedMessage(b.Batch.Source, v) {
-			r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO NOTHING`, id, v.ID, v.SessionID, nil, v.Kind, v.Role, v.TimestampMS)
+			r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO NOTHING`, id, v.ID, v.SessionID, nil, v.Kind, v.Role, v.TimestampMS, nullID(v.RequestDigest))
 			if writeErr != nil {
 				return errors.New("activitystore: stage observation failed")
 			}
@@ -228,7 +231,7 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 			}
 			continue
 		}
-		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE stage_observations.session_id=excluded.session_id AND stage_observations.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS)
+		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET request_digest=excluded.request_digest,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE stage_observations.session_id=excluded.session_id AND stage_observations.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS, nullID(v.RequestDigest))
 		if writeErr != nil {
 			return errors.New("activitystore: stage observation failed")
 		}
@@ -484,6 +487,9 @@ func (s *Store) promoteStage(ctx context.Context, st StagedReplacement, lo, hi i
 		return errors.New("activitystore: promotion time snapshot failed")
 	}
 	if hi != 0 {
+		if err = retainWindowDecisions(ctx, tx, id, lo, hi, st); err != nil {
+			return err
+		}
 		// Remove superseded keyed rows as well as absent in-range rows. An
 		// observation can move into the window without changing native identity.
 		for _, q := range []string{
@@ -522,7 +528,7 @@ func (s *Store) promoteStage(ctx context.Context, st StagedReplacement, lo, hi i
 		`INSERT OR IGNORE INTO turns(id,session_id,started_ms,ended_ms,status) SELECT id,session_id,NULL,NULL,'unknown' FROM stage_turns WHERE source_id=?`,
 		`INSERT INTO source_sessions(source_id,session_id,started_ms,ended_ms,status) SELECT source_id,id,started_ms,ended_ms,status FROM stage_sessions WHERE source_id=?`,
 		`INSERT INTO source_turns(source_id,turn_id,started_ms,ended_ms,status) SELECT source_id,id,started_ms,ended_ms,status FROM stage_turns WHERE source_id=?`,
-		`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms) SELECT id,source_id,session_id,turn_id,kind,role,timestamp_ms FROM stage_observations WHERE source_id=?`,
+		`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,request_digest) SELECT id,source_id,session_id,turn_id,kind,role,timestamp_ms,request_digest FROM stage_observations WHERE source_id=?`,
 		`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens) SELECT id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens FROM stage_usage WHERE source_id=?`,
 	)
 	for _, q := range queries {
@@ -546,6 +552,11 @@ func (s *Store) promoteStage(ctx context.Context, st StagedReplacement, lo, hi i
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE sources SET generation=?,offset=?,fingerprint=?,status=?,source_size=?,source_identity=? WHERE source_id=?`, st.Cursor.Generation, st.Cursor.Offset, st.Cursor.Fingerprint, st.Cursor.Status, st.Cursor.SourceSize, st.Cursor.SourceIdentity, id); err != nil {
 		return errors.New("activitystore: promotion cursor failed")
+	}
+	if hi != 0 {
+		if err = restoreWindowDecisions(ctx, tx, id, lo, hi, st); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO scan_outcomes(source_id,generation,status,error_count,error_code) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,status=excluded.status,error_count=excluded.error_count,error_code=excluded.error_code`, id, st.Cursor.Generation, st.Outcome.Status, st.Outcome.ErrorCount, st.Outcome.ErrorCode); err != nil {
 		return errors.New("activitystore: promotion outcome failed")

@@ -34,6 +34,7 @@ type PortActivityEvidence struct {
 // The caller must obtain those from durable candidate-scoped manual decisions.
 // This pure translator does not write, look up overrides, or invoke a provider.
 type PortDecisionTranslation struct {
+	retained                                                 map[string]activitystore.ReconciliationCandidateSet
 	Draft, Trace                                             []byte
 	Results                                                  []attributionprovider.BatchDecision
 	Tasks                                                    map[string]PortTaskEvidence
@@ -90,7 +91,7 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			Kind     string `json:"kind"`
 		} `json:"deterministic"`
 	}
-	if json.Unmarshal(in.Draft, &draft) != nil || json.Unmarshal(in.Trace, &trace) != nil || draft.Version != 4 || trace.Version != 4 || len(draft.TaskCatalog) == 0 && (len(draft.Cases) != 0 || len(trace.Offers) != 0) || trace.Offers == nil || len(trace.Offers) > 8192 || len(draft.Cases) != len(in.Results) {
+	if json.Unmarshal(in.Draft, &draft) != nil || json.Unmarshal(in.Trace, &trace) != nil || draft.Version != 4 || trace.Version != 4 || len(draft.TaskCatalog) == 0 && (len(draft.Cases) != 0 || len(trace.Offers) != 0) || trace.Offers == nil || len(trace.Offers) > 8192 {
 		return nil, portTranslationError()
 	}
 	catalog := map[string]bool{}
@@ -122,7 +123,12 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			offered[id] = true
 		}
 		caseOptions[c.ID] = offered
-		cases = append(cases, attributionprovider.BatchCase{ID: c.ID, TaskOptions: c.Options})
+		if _, retain := in.retained[c.ID]; !retain {
+			cases = append(cases, attributionprovider.BatchCase{ID: c.ID, TaskOptions: c.Options})
+		}
+	}
+	if len(cases) != len(in.Results) {
+		return nil, portTranslationError()
 	}
 	// Re-run the public response validator; typed values alone do not prove
 	// option membership, confidence, uniqueness or abstention consistency.
@@ -191,6 +197,12 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 		if caseOptions[alias] != nil && len(caseOptions[alias])+len(deterministic[alias]) != len(ids) || caseOptions[alias] == nil && len(deterministic[alias]) != len(ids) {
 			return nil, portTranslationError()
 		}
+		if key, ok := in.retained[alias]; ok {
+			if key.EvidenceID != evidence.ID || len(in.Overrides[alias]) != 0 || len(deterministic[alias]) != 0 {
+				return nil, portTranslationError()
+			}
+			continue
+		}
 		sort.Strings(ids)
 		for _, id := range ids {
 			task := in.Tasks[id]
@@ -227,7 +239,7 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			rows = append(rows, row)
 		}
 	}
-	if len(rows) > 8192 || len(rows) == 0 && len(trace.Offers) != 0 {
+	if len(rows) > 8192 || len(rows) == 0 && len(trace.Offers) != 0 && len(in.retained) == 0 {
 		return nil, portTranslationError()
 	}
 	return rows, nil

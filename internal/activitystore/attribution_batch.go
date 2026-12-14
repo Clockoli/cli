@@ -129,7 +129,7 @@ func (s *Store) SaveAttributionBatch(ctx context.Context, batch AttributionBatch
 			return ErrConflict
 		}
 		if old.ContextID == batch.ContextID {
-			if err = compareBatchRows(ctx, tx, s, batch, keys, true); err != nil {
+			if err = compareBatchRows(ctx, tx, s, batch, keys, true, true); err != nil {
 				return err
 			}
 			if err = tx.Commit(); err != nil {
@@ -178,6 +178,16 @@ func (s *Store) SaveAttributionBatch(ctx context.Context, batch AttributionBatch
 // The request names the invocation, context, model, prompt and every case/offer
 // with its revision; ChoiceID must be empty. No partial match is returned.
 func (s *Store) ReadAttributionBatch(ctx context.Context, query AttributionBatch) (AttributionBatch, bool, error) {
+	return s.readAttributionBatch(ctx, query, true)
+}
+
+// ReadOriginalInvocation verifies every recorded choice and usage field
+// against its original revision. It cannot authorize a new publication.
+// Each reused case must independently validate current task dependencies.
+func (s *Store) ReadOriginalInvocation(ctx context.Context, query AttributionBatch) (AttributionBatch, bool, error) {
+	return s.readAttributionBatch(ctx, query, false)
+}
+func (s *Store) readAttributionBatch(ctx context.Context, query AttributionBatch, requireCurrent bool) (AttributionBatch, bool, error) {
 	keys, err := s.batchKeys(query, false)
 	if err != nil {
 		return AttributionBatch{}, false, err
@@ -211,7 +221,7 @@ func (s *Store) ReadAttributionBatch(ctx context.Context, query AttributionBatch
 	for i, c := range query.Cases {
 		result.Cases[i] = AttributionBatchCase{ID: c.ID, Offers: append([]AttributionBatchOffer(nil), c.Offers...)}
 	}
-	if err = compareBatchRows(ctx, tx, s, result, keys, false); err != nil {
+	if err = compareBatchRows(ctx, tx, s, result, keys, false, requireCurrent); err != nil {
 		return AttributionBatch{}, false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -220,7 +230,7 @@ func (s *Store) ReadAttributionBatch(ctx context.Context, query AttributionBatch
 	return result, true, nil
 }
 
-func compareBatchRows(ctx context.Context, tx *sql.Tx, s *Store, batch AttributionBatch, keys map[string][2]int, replay bool) error {
+func compareBatchRows(ctx context.Context, tx *sql.Tx, s *Store, batch AttributionBatch, keys map[string][2]int, replay, requireCurrent bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT p.context_id,p.candidate_id,p.task_revision,p.choice_id,p.model_id,p.prompt_version,t.revision FROM attribution_predictions p LEFT JOIN attribution_tasks t ON t.id=p.candidate_id WHERE p.invocation_id=?`, batch.ID)
 	if err != nil {
 		return errors.New("activitystore: batch predictions read failed")
@@ -236,7 +246,7 @@ func compareBatchRows(ctx context.Context, tx *sql.Tx, s *Store, batch Attributi
 		}
 		key := contextID + id
 		at, ok := keys[key]
-		if !ok || seen[key] || model != batch.ModelID || prompt != batch.PromptVersion || !current.Valid || current.Int64 != revision || batch.Cases[at[0]].Offers[at[1]].TaskRevision != revision || !digest(choice) {
+		if !ok || seen[key] || model != batch.ModelID || prompt != batch.PromptVersion || (requireCurrent && (!current.Valid || current.Int64 != revision)) || batch.Cases[at[0]].Offers[at[1]].TaskRevision != revision || !digest(choice) {
 			conflict = true
 			break
 		}

@@ -1,0 +1,296 @@
+package clockoli
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionprovider"
+	"github.com/Clockoli/cli/pkg/ai"
+)
+
+// A provider excerpt and the ranking of competing tasks are projections.
+// Compare the complete native instruction projection and its own preceding
+// events before reusing a paid decision across retrieval changes.
+type projectedRequest struct {
+	Agent, Logical, UTC, Start, End, Status, Turn, Title, Repo, Branch, Chunks, Refs string
+	Partial                                                                          int
+	Prior                                                                            string
+}
+type requestIndex map[string]projectedRequest
+
+func readRequestIndex(ctx context.Context, root string) (requestIndex, error) {
+	path := filepath.Join(root, "port", "activity.sqlite")
+	if err := ai.CheckHermesSourceSealed(path); err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "immutable=1&mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT activity_alias,agent,logical_alias,utc,ifnull(native_start,''),ifnull(native_end,''),native_status,ifnull(native_turn_alias,''),ifnull(title,''),ifnull(repository,''),ifnull(branch,''),chunks_json,typed_refs_json,partial,prior_events_json FROM activities LIMIT 8193`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := requestIndex{}
+	for rows.Next() {
+		var alias string
+		var v projectedRequest
+		if err = rows.Scan(&alias, &v.Agent, &v.Logical, &v.UTC, &v.Start, &v.End, &v.Status, &v.Turn, &v.Title, &v.Repo, &v.Branch, &v.Chunks, &v.Refs, &v.Partial, &v.Prior); err != nil {
+			return nil, err
+		}
+		if _, dup := out[alias]; dup || len(out) >= 8192 {
+			return nil, activitystore.ErrConflict
+		}
+		out[alias] = v
+	}
+	return out, rows.Err()
+}
+func sameNativeRequest(a, b requestIndex, left, right string) bool {
+	x, ok := a[left]
+	y, found := b[right]
+	if !ok || !found || x.Agent != y.Agent || x.Agent != "codex" && x.Agent != "hermes" {
+		return false
+	}
+	var old, now []string
+	if json.Unmarshal([]byte(x.Prior), &old) != nil || json.Unmarshal([]byte(y.Prior), &now) != nil || len(old) != len(now) {
+		return false
+	}
+	x.Prior = ""
+	y.Prior = ""
+	if x != y {
+		return false
+	}
+	for i, id := range old {
+		p, present := a[id]
+		q, there := b[now[i]]
+		p.Prior = ""
+		q.Prior = ""
+		if !present || !there || p != q {
+			return false
+		}
+	}
+	return true
+}
+
+type taskManifest struct {
+	Tasks map[string]struct {
+		URL       string
+		Titles    []string
+		Intervals []struct{ Start, End string }
+	}
+}
+type taskProjectionProof struct {
+	taskManifest
+	Graph string `json:"graph_sha256"`
+}
+
+func readTaskProof(root string) (p taskProjectionProof) {
+	raw, err := runPrivateJSON(filepath.Join(root, "manifest.json"))
+	if err != nil || json.Unmarshal(raw, &p.taskManifest) != nil {
+		return taskProjectionProof{}
+	}
+	// The sealed ranking file may be tens of MiB. Its graph digest is
+	// in the header, before the large task list.
+	path := filepath.Join(root, "port", "batch", "retrieval-frozen-v2.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return taskProjectionProof{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return taskProjectionProof{}
+	}
+	defer f.Close()
+	dec := json.NewDecoder(io.LimitReader(f, 8192))
+	if tok, e := dec.Token(); e != nil || tok != json.Delim('{') {
+		return taskProjectionProof{}
+	}
+	for dec.More() {
+		key, e := dec.Token()
+		if e != nil {
+			break
+		}
+		if key == "graph_sha256" {
+			if dec.Decode(&p.Graph) != nil {
+				return taskProjectionProof{}
+			}
+			return p
+		}
+		var discard json.RawMessage
+		if dec.Decode(&discard) != nil {
+			break
+		}
+	}
+	return taskProjectionProof{}
+}
+
+// For pre-upgrade receipts a new time entry could change a task revision.
+// Only accept a strict interval extension with the same task and graph.
+// An edit, removal, new title or different graph needs current inference.
+func intervalExtension(old, now taskProjectionProof, alias string) bool {
+	a, ok := old.Tasks[alias]
+	b, found := now.Tasks[alias]
+	if !ok || !found || !portDigest(old.Graph) || old.Graph != now.Graph || a.URL == "" || a.URL != b.URL || !slices.Equal(a.Titles, b.Titles) || len(a.Intervals) >= len(b.Intervals) {
+		return false
+	}
+	for _, v := range a.Intervals {
+		if !slices.Contains(b.Intervals, v) {
+			return false
+		}
+	}
+	return true
+}
+
+type stableReplay struct {
+	current      requestIndex
+	tasks        taskProjectionProof
+	byEvidence   map[string]string
+	decisions    map[string]activitystore.ReconciliationCandidateSet
+	conflicts    map[string]bool
+	currentOwner map[string]bool
+	rejected     map[string]map[string]bool
+}
+
+func (p *attributionRunPublication) newReplay(ctx context.Context, prepared AttributionRunPrepared) *stableReplay {
+	if !p.automatic || p.input.AlgorithmVersion != generalLexicalAlgorithmVersion || p.model == "synthetic-test" {
+		return nil
+	}
+	current, err := readRequestIndex(ctx, prepared.Workspace)
+	if err != nil {
+		return nil
+	}
+	r := &stableReplay{current: current, tasks: readTaskProof(prepared.Workspace), byEvidence: map[string]string{}, decisions: map[string]activitystore.ReconciliationCandidateSet{}, conflicts: map[string]bool{}, currentOwner: map[string]bool{}, rejected: map[string]map[string]bool{}}
+	for alias, ev := range p.input.Evidence {
+		r.byEvidence[ev.ID] = alias
+	}
+	var trace struct {
+		Deterministic []struct {
+			Alias string `json:"activity_alias"`
+		}
+	}
+	if json.Unmarshal(p.input.Trace, &trace) != nil {
+		return nil
+	}
+	for _, v := range trace.Deterministic {
+		r.conflicts[v.Alias] = true
+	}
+	return r
+}
+
+func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublication, ix incrementalIndex, cases []attributionprovider.BatchCase, proofs map[prefixProof]bool, budget *int64) {
+	if r == nil {
+		return
+	}
+	var prior requestIndex
+	var catalog taskProjectionProof
+	for _, c := range cases {
+		entry := ix.Entries[c.ID]
+		decision := entry.Decision
+		alias := r.byEvidence[entry.EvidenceID]
+		ev, ok := p.input.Evidence[alias]
+		if !ok || ev.SourceID != entry.SourceID || alias == "" || r.conflicts[alias] || ev.Cursor.Status != "complete" {
+			continue
+		}
+		if prior == nil {
+			var err error
+			prior, err = readRequestIndex(ctx, ix.Workspace)
+			if err != nil {
+				return
+			}
+			catalog = readTaskProof(ix.Workspace)
+		}
+		if !sameNativeRequest(prior, r.current, c.ID, alias) {
+			continue
+		}
+		switch r.current[alias].Agent {
+		case "codex":
+			if entry.SourceIdentity == "" || entry.SourceIdentity != ev.Cursor.SourceIdentity || entry.SourceSize <= 0 || entry.SourceSize > ev.Cursor.Offset || !(prefixProof{entry.SourcePath, entry.SourceSize, entry.SourceSHA}).verify(proofs, budget) {
+				continue
+			}
+		case "hermes":
+			if p.live == nil || entry.SourcePath != p.selection.HermesState {
+				continue
+			}
+		default:
+			continue
+		}
+		key := activitystore.ReconciliationCandidateSet{ScopeID: p.input.ScopeID, ScopeRevision: p.input.ScopeRevision, ModelID: p.model, PromptVersion: p.input.PromptVersion, AlgorithmVersion: p.input.AlgorithmVersion, SourceID: ev.SourceID, SourceCursor: ev.Cursor, EvidenceID: ev.ID, ContextID: ix.Batch.ContextID}
+		version, owner, valid := p.store.ReplayOwner(ctx, key)
+		if !valid {
+			continue
+		}
+		key.ExpectedVersion = version
+		// Abstentions are reusable for the exact case via incrementalReuse. An
+		// unrelated shortlist is not a rejection of an unoffered historical link.
+		if len(decision.SelectedTaskIDs) == 0 {
+			// A current, explicit unrelated verdict for a task is contrary
+			// evidence. Insufficient context is not a negative assertion.
+			if owner == key.ContextID && decision.ReasonCode == "unrelated" {
+				r.rejected[alias] = map[string]bool{}
+				for _, id := range c.TaskOptions {
+					r.rejected[alias][p.input.Tasks[id].TaskID] = true
+				}
+			}
+			continue
+		}
+		ids := slices.Clone(c.TaskOptions)
+		sort.Strings(ids)
+		key.CandidateSetID = p.store.ScopedID("port-set-v4", key.ContextID, c.ID, strings.Join(ids, "\x00"))
+		for _, id := range ids {
+			task, found := p.input.Tasks[id]
+			if !found || entry.TaskRevisions[id] != task.Revision && (entry.TaskRevisions[id]+1 != task.Revision || !intervalExtension(catalog, r.tasks, id)) {
+				valid = false
+				break
+			}
+			row := activitystore.ReconciliationDecision{ContextID: key.ContextID, CandidateSetID: key.CandidateSetID, SourceID: ev.SourceID, SourceCursor: ev.Cursor, EvidenceID: ev.ID, TaskID: task.TaskID, TaskRevision: task.Revision, CandidateID: p.store.ScopedID("port-candidate-v4", ev.ID, task.TaskID), ModelID: p.model, AlgorithmVersion: key.AlgorithmVersion, PromptVersion: key.PromptVersion, ScopeID: key.ScopeID, ScopeRevision: key.ScopeRevision, InvocationID: ix.Batch.ID, Category: "semantic", Outcome: "abstained", OverrideContextID: p.store.ScopedID("port-override-v4", key.ScopeID, ev.ID)}
+			if slices.Contains(decision.SelectedTaskIDs, id) {
+				row.Links = []string{task.TaskID}
+				row.Outcome = "linked"
+			}
+			row.ID = p.store.ScopedID("port-decision-v4", row.ContextID, row.TaskID, row.CandidateSetID, strconv.FormatInt(row.TaskRevision, 10), strconv.FormatInt(row.ScopeRevision, 10), ev.Cursor.Fingerprint, row.Outcome, strings.Join(row.Links, "\x00"), row.InvocationID)
+			key.Decisions = append(key.Decisions, row)
+		}
+		if !valid {
+			continue
+		}
+		priorSet, exists := r.decisions[alias]
+		if exists && !r.currentOwner[alias] && owner != key.ContextID && !slices.Equal(replayTargets(priorSet), replayTargets(key)) {
+			r.conflicts[alias] = true
+			continue
+		}
+		if !exists || owner == key.ContextID || !r.currentOwner[alias] && key.ContextID < priorSet.ContextID {
+			r.decisions[alias] = key
+			r.currentOwner[alias] = owner == key.ContextID
+		}
+	}
+}
+func replayTargets(k activitystore.ReconciliationCandidateSet) []string {
+	var a []string
+	for _, d := range k.Decisions {
+		a = append(a, d.Links...)
+	}
+	sort.Strings(a)
+	return a
+}
+
+func (r *stableReplay) superseded(alias string, key activitystore.ReconciliationCandidateSet) bool {
+	for _, task := range replayTargets(key) {
+		if r.rejected[alias][task] {
+			return true
+		}
+	}
+	return false
+}

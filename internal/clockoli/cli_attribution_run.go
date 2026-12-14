@@ -380,7 +380,7 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 	defer p.store.Close()
 	beforePublish = attributionRunSourceGate(ctx, p, inventory, automatic, beforePublish)
 	inferPort := prepared.Port
-	if len(cases) != 0 {
+	if len(cases) != 0 || automatic && len(p.input.Evidence) > 0 {
 		var planErr error
 		cases, fingerprint, inferPort, planErr = incrementalPlan(c, prepared, p, inventory, wire, cases, fingerprint)
 		if planErr != nil {

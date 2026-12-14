@@ -48,16 +48,31 @@ func incrementalPlan(c attributionRunFlags, prepared AttributionRunPrepared, p *
 			}
 		}
 	}
-	if len(reused) == 0 {
+	if len(reused) == 0 && len(p.retained) == 0 {
 		return cases, fingerprint, prepared.Port, nil
 	}
 	p.reused = reused
 	fresh := make([]attributionprovider.BatchCase, 0, len(cases))
 	needed := map[string]bool{}
 	for _, candidate := range cases {
+		if _, ok := p.retained[candidate.ID]; ok {
+			continue
+		}
 		if _, ok := reused[candidate.ID]; !ok {
 			fresh = append(fresh, candidate)
 			needed[candidate.ID] = true
+		}
+	}
+	if len(p.retained) > 0 {
+		all, original := p.fullCases, p.query.Cases
+		p.fullCases = nil
+		p.query.Cases = nil
+		for i, c := range all {
+			if _, keep := p.retained[c.ID]; keep {
+				continue
+			}
+			p.fullCases = append(p.fullCases, c)
+			p.query.Cases = append(p.query.Cases, original[i])
 		}
 	}
 	if len(fresh) == 0 {

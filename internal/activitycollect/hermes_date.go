@@ -49,8 +49,12 @@ func CollectHermesDateRange(ctx context.Context, store *activitystore.Store, sou
 				} else {
 					oid = store.ScopedID("observation", id, row.SessionID, native)
 				}
+				var proof string
+				if role == "user" && row.ContentDigest != "" {
+					proof = store.ScopedID("hermes-direct-v1", oid, row.ContentDigest, fmt.Sprint(row.DisplayKind, row.CompressedSummary))
+				}
 				if !seen[oid] {
-					batch.Observations = append(batch.Observations, activitystore.Observation{ID: oid, SessionID: sid, Kind: "message", Role: role, TimestampMS: row.Timestamp.UnixMilli()})
+					batch.Observations = append(batch.Observations, activitystore.Observation{ID: oid, RequestDigest: proof, SessionID: sid, Kind: "message", Role: role, TimestampMS: row.Timestamp.UnixMilli()})
 					seen[oid] = true
 				}
 				fmt.Fprintf(fingerprint, "m:%d:%s:%s:%s:%d:%s;", row.ID, oid, sid, role, row.Timestamp.UnixMilli(), store.ScopedID("hermes-request", row.ContentDigest, fmt.Sprint(row.DisplayKind, row.CompressedSummary)))

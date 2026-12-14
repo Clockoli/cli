@@ -95,7 +95,14 @@ func stageSQLiteWindow(ctx context.Context, store *activitystore.Store, source a
 		restart = false
 		return nil
 	}
-	probe := exists && !staged && old.Status == "complete" && old.SourceIdentity == scope
+	seed := false
+	if source.Harness == "hermes" && exists && old.Status == "complete" && old.SourceIdentity == scope {
+		seed, err = store.NeedsWindowProofs(ctx, id, start.UnixMilli(), end.UnixMilli())
+		if err != nil {
+			return promotionFailure(err), err
+		}
+	}
+	probe := !seed && exists && !staged && old.Status == "complete" && old.SourceIdentity == scope
 	read := func() error {
 		return stream(fingerprint, func(batch activitystore.Batch, n int) error {
 			offset += int64(n)
@@ -128,7 +135,7 @@ func stageSQLiteWindow(ctx context.Context, store *activitystore.Store, source a
 		return promotionFailure(err), err
 	}
 	stage := *expected
-	if old.Generation > 0 && old.SourceIdentity == scope && old.Fingerprint == stage.Cursor.Fingerprint && old.SourceSize == stage.Cursor.SourceSize {
+	if !seed && old.Generation > 0 && old.SourceIdentity == scope && old.Fingerprint == stage.Cursor.Fingerprint && old.SourceSize == stage.Cursor.SourceSize {
 		if err = store.ConfirmUnchangedStage(ctx, stage); err != nil {
 			return promotionFailure(err), err
 		}

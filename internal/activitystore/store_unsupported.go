@@ -61,12 +61,13 @@ type Turn struct {
 	Status    string
 }
 type Observation struct {
-	ID          string
-	SessionID   string
-	TurnID      string
-	Kind        string
-	Role        string
-	TimestampMS int64
+	RequestDigest string // Optional keyed native instruction proof for window reconciliation.
+	ID            string
+	SessionID     string
+	TurnID        string
+	Kind          string
+	Role          string
+	TimestampMS   int64
 }
 type UsageEvent struct {
 	ID               string
@@ -421,4 +422,18 @@ func (*Store) DiscardStage(context.Context, StagedReplacement) error          { 
 
 func (*Store) PromoteWindow(context.Context, StagedReplacement, int64, int64) error {
 	return errUnsupported
+}
+
+func (*Store) NeedsWindowProofs(context.Context, string, int64, int64) (bool, error) {
+	return false, errUnsupported
+}
+func (*Store) ApplyVerifiedCodexAppend(context.Context, Batch) error { return errUnsupported }
+func (*Store) ReadOriginalInvocation(context.Context, AttributionBatch) (AttributionBatch, bool, error) {
+	return AttributionBatch{}, false, errUnsupported
+}
+func (*Store) NormalizeRepeatedTask(context.Context, string, int64, string, string) error {
+	return errUnsupported
+}
+func (*Store) ReplayOwner(context.Context, ReconciliationCandidateSet) (int64, string, bool) {
+	return 0, "", false
 }

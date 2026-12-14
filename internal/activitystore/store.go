@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 21
+const schemaVersion = 22
 
 type Options struct {
 	ConfigDir string
@@ -79,12 +79,13 @@ type Turn struct {
 	Status    string
 }
 type Observation struct {
-	ID          string
-	SessionID   string
-	TurnID      string
-	Kind        string
-	Role        string // Empty when unknown; never persist native role text.
-	TimestampMS int64
+	RequestDigest string // Optional keyed native instruction proof for window reconciliation.
+	ID            string
+	SessionID     string
+	TurnID        string
+	Kind          string
+	Role          string // Empty when unknown; never persist native role text.
+	TimestampMS   int64
 }
 type UsageEvent struct {
 	ID               string
@@ -1154,6 +1155,22 @@ func (s *Store) migrate(ctx context.Context) error {
         END;
         PRAGMA user_version=21`); e != nil {
 			return errors.New("activitystore: append proof migration failed")
+		}
+	}
+	if v < 22 {
+		for _, table := range []string{"observations", "stage_observations"} {
+			var found int
+			if e = tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('"+table+"') WHERE name='request_digest'").Scan(&found); e != nil {
+				return e
+			}
+			if found == 0 {
+				if _, e = tx.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN request_digest TEXT"); e != nil {
+					return errors.New("activitystore: message proof migration failed")
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=22`); e != nil {
+			return e
 		}
 	}
 	var verifier string

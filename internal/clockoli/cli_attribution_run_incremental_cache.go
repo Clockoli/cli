@@ -78,7 +78,13 @@ func incrementalBatchMatches(p *attributionRunPublication, index incrementalInde
 		}
 		for j, alias := range c.TaskOptions {
 			task, ok := p.input.Tasks[alias]
-			if !ok || actual.Offers[j].TaskID != task.TaskID || actual.Offers[j].TaskRevision != task.Revision || actual.Offers[j].TaskID != original.Offers[j].TaskID || actual.Offers[j].TaskRevision != original.Offers[j].TaskRevision || actual.Offers[j].ChoiceID != original.Offers[j].ChoiceID {
+			// An unrelated retired task in another case does not invalidate
+			// the original receipt. Reuse below still requires the complete
+			// current scope and every task of the individual case.
+			if !ok {
+				task.TaskID = original.Offers[j].TaskID
+			}
+			if actual.Offers[j].TaskID != task.TaskID || actual.Offers[j].TaskRevision != entry.TaskRevisions[alias] || actual.Offers[j].TaskID != original.Offers[j].TaskID || actual.Offers[j].TaskRevision != original.Offers[j].TaskRevision || actual.Offers[j].ChoiceID != original.Offers[j].ChoiceID {
 
 				return false
 			}
@@ -364,13 +370,18 @@ func incrementalSave(root string, p *attributionRunPublication, prepared Attribu
 }
 
 func incrementalReuse(root string, p *attributionRunPublication, prepared AttributionRunPrepared, wire []byte, inventory map[string]attributionsource.Entry, hermes string) (map[string]attributionprovider.BatchDecision, error) {
-	keys, err := incrementalCaseKeys(wire)
-	if err != nil {
-		return nil, err
+	var keys map[string]string
+	var err error
+	if len(p.fullCases) != 0 {
+		keys, err = incrementalCaseKeys(wire)
+		if err != nil {
+			return nil, err
+		}
 	}
 	result := map[string]attributionprovider.BatchDecision{}
 	batches := map[string]activitystore.AttributionBatch{}
 	picked := map[string]string{} // Preserve ReadDir's former filename-order preference.
+	replay := p.newReplay(context.Background(), prepared)
 	prefixBudget := 2 * incrementalPrefixMaxBytes
 	proofs := map[prefixProof]bool{}
 	hermesID := ""
@@ -497,11 +508,12 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					query.Cases[i].Offers[j].ChoiceID = ""
 				}
 			}
-			stored, exists, err := p.store.ReadAttributionBatch(context.Background(), query)
+			stored, exists, err := p.store.ReadOriginalInvocation(context.Background(), query)
 
 			if err != nil || !exists || !incrementalBatchMatches(p, old, indexedCases, stored) {
 				continue
 			}
+			replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget)
 			for _, c := range p.fullCases {
 				if prior, ok := picked[c.ID]; ok && file.Name() >= prior {
 					continue
@@ -534,6 +546,19 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
+		}
+	}
+	if replay != nil {
+		for alias, key := range replay.decisions {
+			if replay.conflicts[alias] || replay.superseded(alias, key) {
+				continue
+			}
+			if len(p.retained) == 0 {
+				p.retained = map[string]activitystore.ReconciliationCandidateSet{}
+			}
+			p.retained[alias] = key
+			delete(result, alias)
+			delete(batches, alias)
 		}
 	}
 	p.reusedBatch = batches

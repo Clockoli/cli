@@ -145,6 +145,15 @@ type InstructionSpan struct {
 }
 
 func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan) error {
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil)
+}
+func (s *Store) SaveWindowSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string) error {
+	if requests == nil {
+		return ErrConflict
+	}
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests)
+}
+func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string) error {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -155,11 +164,20 @@ func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor Curs
 		return ErrConflict
 	}
 	// One verified pass covers all current links for this source.
-	if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=?", id); e != nil {
+	if requests != nil {
+		if harness != "hermes" {
+			return ErrConflict
+		}
+		for ev := range requests {
+			if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND evidence_id=?", id, ev); e != nil {
+				return e
+			}
+		}
+	} else if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=?", id); e != nil {
 		return e
 	}
 	for _, v := range spans {
-		if !digest(v.Evidence) || v.Start <= 0 || v.End < v.Start {
+		if requests != nil && requests[v.Evidence] == "" || !digest(v.Evidence) || v.Start <= 0 || v.End < v.Start {
 			return ErrConflict
 		}
 		switch harness {

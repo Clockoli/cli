@@ -40,6 +40,8 @@ type attributionRunPublication struct {
 	reusedBatch    map[string]activitystore.AttributionBatch
 	sourceHashes   map[string]string
 	withheld       int
+	automatic      bool
+	retained       map[string]activitystore.ReconciliationCandidateSet
 	providerSource string
 	model          string
 }
@@ -286,7 +288,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 				// A withheld item cannot revoke its previous candidate set.
 				// Keep it out of the write set. Independent verified offers can
 				// still be published, with an explicit incomplete coverage signal.
-				if !c.automatic || len(preview) == 0 {
+				if !c.automatic {
 					return fail(errors.New("unsafe preflight exclusions prevent empty-set supersession"))
 				}
 				withheld++
@@ -296,7 +298,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		}
 	}
 	input.Results = nil
-	return &attributionRunPublication{withheld: withheld, live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
+	return &attributionRunPublication{automatic: c.automatic, withheld: withheld, live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
 }
 
 // Bind measured usage first, but keep choices pending until the final physical
@@ -421,6 +423,7 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 			input.Overrides[alias][taskAlias] = choice == task.TaskID
 		}
 	}
+	input.retained = p.retained
 	rows, err := TranslatePortDecisions(p.store, input)
 	if err != nil {
 		return 0, err
@@ -471,6 +474,13 @@ func (p *attributionRunPublication) publish(ctx context.Context, record portBatc
 			publication.CandidateSetID = row.CandidateSetID
 			p.publications[row.EvidenceID] = publication
 		}
+	}
+	// A retained selection belongs to its original invocation. It never
+	// enters a new provider response or borrows the new candidate list.
+	for _, key := range p.retained {
+		rows = append(rows, key.Decisions...)
+		key.Decisions = nil
+		p.publications[key.EvidenceID] = key
 	}
 	for _, row := range rows {
 		publication, ok := p.publications[row.EvidenceID]

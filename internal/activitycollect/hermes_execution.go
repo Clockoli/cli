@@ -69,7 +69,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 			spans = append(spans, activitystore.InstructionSpan{Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis})
 		}
 	}
-	return store.SaveInstructionSpans(ctx, id, cursor, spans)
+	return store.SaveWindowSpans(ctx, id, cursor, spans, requests)
 }
 
 // Worker durations remain cumulative across distinct parallel agents.

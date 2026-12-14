@@ -1168,3 +1168,18 @@ func (s *Store) AdvanceReconciliationCursor(ctx context.Context, expected *Recon
 	}
 	return nil
 }
+
+// ReplayOwner returns the publication which owns an automatic request.
+// A stored response alone has no authority to resurrect a retired request,
+// override a human choice or replace independent work on another task.
+func (s *Store) ReplayOwner(ctx context.Context, k ReconciliationCandidateSet) (int64, string, bool) {
+	var v int64
+	var original string
+	err := s.db.QueryRowContext(ctx, `SELECT p.version,p.context_id FROM reconciliation_publications p
+ JOIN observations o ON o.id=p.evidence_id AND o.source_id=p.source_id AND o.role='user'
+ WHERE p.evidence_id=? AND p.source_id=? AND p.scope_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=?
+ AND p.retired=0 AND p.row_count>0
+ AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=p.evidence_id)
+ AND NOT EXISTS(SELECT 1 FROM attribution_overrides a WHERE a.context_id=?)`, k.EvidenceID, k.SourceID, k.ScopeID, k.AlgorithmVersion, k.ModelID, k.PromptVersion, s.ScopedID("port-override-v4", k.ScopeID, k.EvidenceID)).Scan(&v, &original)
+	return v, original, err == nil
+}

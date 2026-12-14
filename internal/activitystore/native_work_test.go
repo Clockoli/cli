@@ -387,3 +387,62 @@ func TestCompletedCodexPublicationSurvivesVerifiedAppendOnly(t *testing.T) {
 		c = next
 	}
 }
+
+func TestWindowCarriesOnlyVerifiedUnchangedMessages(t *testing.T) {
+	for _, tc := range []string{"unchanged", "otherWindow", "changed", "deleted", "owner"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, source, p, _ := reviewCandidateSetFixture(t)
+			d := p.Decisions[0]
+			stamp := s.ScopedID("request", "first")
+			if _, err := s.db.Exec("UPDATE sources SET type='sqlite';UPDATE observations SET role='user',request_digest=?", stamp); err != nil {
+				t.Fatal(err)
+			}
+			d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+			p.Decisions = []ReconciliationDecision{d}
+			if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+				t.Fatal(e)
+			}
+			c, _, _ := s.Cursor(ctx, source)
+			b := batch(source)
+			b.Source.Type = "sqlite"
+			b.Source.Generation++
+			b.Source.Fingerprint = s.ScopedID("window", "more work")
+			b.Source.SourceIdentity = s.ScopedID("window", "next")
+			b.Observations[0].RequestDigest = stamp
+			b.Observations[0].Role = "user"
+			lo := int64(0)
+			switch tc {
+			case "otherWindow":
+				lo = 102
+				b.Observations = nil
+			case "changed":
+				b.Observations[0].RequestDigest = s.ScopedID("request", "changed")
+			case "deleted":
+				b.Observations = nil
+			case "owner":
+				sid := s.ScopedID("session", "other")
+				b.Sessions = append(b.Sessions, Session{ID: sid, StartedMS: ptr(100)})
+				b.Observations[0].SessionID = sid
+				b.Observations[0].TurnID = ""
+			}
+			if e := s.RestartStage(ctx, StageBatch{Base: c, Batch: b, EOF: true}); e != nil {
+				t.Fatal(e)
+			}
+			st, ok, e := s.Stage(ctx, source)
+			if !ok || e != nil {
+				t.Fatal(e)
+			}
+			if e = s.PromoteWindow(ctx, st, lo, 200); e != nil {
+				t.Fatal(e)
+			}
+			m, e := s.LinkedRequests(ctx, source, b.Source.Generation, 0, 500)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if want := tc == "unchanged" || tc == "otherWindow"; (len(m) == 1) != want {
+				t.Fatalf("links %d want linked=%t", len(m), want)
+			}
+		})
+	}
+}

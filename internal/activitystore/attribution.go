@@ -856,3 +856,13 @@ func (s *Store) AttributionUsageTotal(ctx context.Context) (int64, error) {
 	}
 	return n, nil
 }
+
+// NormalizeRepeatedTask keeps the task revision when migrating a legacy digest
+// calculated from a multiset to the digest of those same distinct values.
+func (s *Store) NormalizeRepeatedTask(ctx context.Context, id string, rev int64, legacy, canonical string) error {
+	if !digest(id) || rev < 1 || !validIndexText(legacy) || !validIndexText(canonical) {
+		return ErrConflict
+	}
+	_, e := s.db.ExecContext(ctx, "UPDATE attribution_tasks SET text=? WHERE id=? AND revision=? AND text=?", s.ScopedID("attribution-text-v1", canonical), id, rev, s.ScopedID("attribution-text-v1", legacy))
+	return e
+}

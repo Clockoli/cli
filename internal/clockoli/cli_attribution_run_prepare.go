@@ -390,6 +390,15 @@ func runPreparationTasks(ctx context.Context, store *activitystore.Store, c Attr
 		sort.Strings(texts[id])
 		sort.Strings(metadata[id])
 		hash := sha256.New()
+		distinct := sha256.New()
+		for _, list := range [][]string{metadata[id], texts[id]} {
+			for i, value := range list {
+				if i == 0 || value != list[i-1] {
+					io.WriteString(distinct, value)
+					io.WriteString(distinct, "\x00")
+				}
+			}
+		}
 		for _, value := range metadata[id] {
 			io.WriteString(hash, value)
 			io.WriteString(hash, "\x00")
@@ -407,7 +416,7 @@ func runPreparationTasks(ctx context.Context, store *activitystore.Store, c Attr
 			previousText = value
 		}
 		// Preserve a bounded searchable excerpt and a digest of *all* task
-		// metadata, including repeated intervals and descriptions outside it.
+		// distinct metadata, including descriptions beyond the excerpt.
 		// The graph is retrospective context, not a global task revision.
 		// Only nodes and incident edges of this task revise its metadata;
 		// changed offers/relationships remain guarded by exact case keys.
@@ -430,7 +439,15 @@ func runPreparationTasks(ctx context.Context, store *activitystore.Store, c Attr
 		if err != nil {
 			return err
 		}
-		if _, err := store.UpsertAttributionTask(ctx, activitystore.AttributionTask{ID: id, Text: text}, previous); err != nil {
+		// Adding human time with identical metadata changes no task dependency.
+		// Convert the old repeated digest only when it still matches exactly.
+		canonical := strings.Join(excerpts, " ") + " " + hex.EncodeToString(distinct.Sum(nil)) + " " + store.ScopedID("port-task-graph-context-v1", graphParts...)
+		if previous > 0 && canonical != text {
+			if err := store.NormalizeRepeatedTask(ctx, id, previous, text, canonical); err != nil {
+				return err
+			}
+		}
+		if _, err := store.UpsertAttributionTask(ctx, activitystore.AttributionTask{ID: id, Text: canonical}, previous); err != nil {
 			return err
 		}
 	}

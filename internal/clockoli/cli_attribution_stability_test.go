@@ -1,0 +1,89 @@
+package clockoli
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/clockolitime"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestReplayRequiresOwnNativeDependencyChain(t *testing.T) {
+	prev := projectedRequest{Agent: "codex", Chunks: "instruction", Turn: "A", Logical: "chat", Prior: "[]"}
+	msg := projectedRequest{Agent: "codex", Chunks: "continue", Turn: "B", Logical: "chat", Prior: `["a"]`}
+	old := requestIndex{"a": prev, "b": msg}
+	msg.Prior = `["renamed"]`
+	current := requestIndex{"renamed": prev, "more": msg, "other": prev}
+	if !sameNativeRequest(old, current, "b", "more") {
+		t.Fatal("append changed aliases")
+	}
+	for _, key := range []string{"renamed", "more"} {
+		v := current[key]
+		changed := v
+		changed.Chunks = "different"
+		current[key] = changed
+		if sameNativeRequest(old, current, "b", "more") {
+			t.Fatal("changed native projection reused")
+		}
+		delete(current, key)
+		if sameNativeRequest(old, current, "b", "more") {
+			t.Fatal("missing native row reused")
+		}
+		current[key] = v
+	}
+}
+func TestReplayRequiresIdenticalTaskAndGraphOnTimerAppend(t *testing.T) {
+	var a, b taskProjectionProof
+	for i, raw := range []string{`{"tasks":{"t":{"url":"same","titles":["task"],"intervals":[{"start":"a","end":"b"}]}}}`, `{"tasks":{"t":{"url":"same","titles":["task"],"intervals":[{"start":"a","end":"b"},{"start":"c","end":"d"}]}}}`} {
+		if e := json.Unmarshal([]byte(raw), []*taskProjectionProof{&a, &b}[i]); e != nil {
+			t.Fatal(e)
+		}
+	}
+	a.Graph = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	b.Graph = a.Graph
+	if !intervalExtension(a, b, "t") || intervalExtension(b, a, "t") {
+		t.Fatal("timer-only extension")
+	}
+	b.Graph = ""
+	if intervalExtension(a, b, "t") {
+		t.Fatal("unverified graph")
+	}
+	b.Graph = a.Graph
+	b.Tasks["t"].Titles[0] = "changed"
+	if intervalExtension(a, b, "t") {
+		t.Fatal("changed title")
+	}
+}
+func TestRepeatedHumanIntervalPreservesSemanticTaskRevision(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "private")
+	if e := os.Mkdir(root, 0700); e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	s, e := activitystore.Open(ctx, attributionOptions(filepath.Join(root, "activity.sqlite")))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	c := AttributionRunPreparation{Graph: filepath.Join(root, "graph.json"), Destination: "local:fixture", StorageLogin: "dev", ActorKind: "human", ActorID: "github:8"}
+	if e = os.WriteFile(c.Graph, []byte(`{"nodes":[],"edges":[]}`), 0600); e != nil {
+		t.Fatal(e)
+	}
+	r := clockolitime.Record{TaskKind: "github_issue", TaskID: "url:https://github.com/acme/foo/issues/2", Title: "fix"}
+	id := s.ScopedID("clockoli-time-task", s.ScopedID("clockoli-time-scope", c.Destination, c.StorageLogin, c.ActorKind, c.ActorID), r.TaskKind, r.TaskID)
+	var snap clockolitime.AttributionSnapshot
+	for i, want := range []int64{1, 1, 2} {
+		if i == 2 {
+			r.Description = "different"
+		}
+		snap.Records = append(snap.Records, r)
+		if e = runPreparationTasks(ctx, s, c, snap); e != nil {
+			t.Fatal(e)
+		}
+		if n, _, err := s.AttributionTaskRevision(ctx, id); err != nil || n != want {
+			t.Fatalf("revision %d wanted %d", n, want)
+		}
+	}
+}
