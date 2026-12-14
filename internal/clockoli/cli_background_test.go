@@ -80,9 +80,12 @@ func TestBackgroundWaitsForChromeAndKeepsCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(dir, "local.jsonl")
+	// Model an append even when the two ticks straddle a second boundary.
+	// Reformatting the first record with a new timestamp rewrites its prefix.
+	stamp := time.Now().UTC().Add(-time.Second).Format(time.RFC3339)
 	write := func(n int) {
 		text := "{\"type\":\"session_meta\",\"payload\":{\"id\":\"test\"}}\n"
-		text += strings.Repeat("{\"type\":\"response_item\",\"timestamp\":\""+time.Now().UTC().Format(time.RFC3339)+"\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n", n)
+		text += strings.Repeat("{\"type\":\"response_item\",\"timestamp\":\""+stamp+"\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n", n)
 		if e := os.WriteFile(file, []byte(text), 0600); e != nil {
 			t.Fatal(e)
 		}

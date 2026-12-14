@@ -133,19 +133,29 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		}
 		return modified[a] > modified[b]
 	})
+	recent := recentCodexPeers(p.root, sources, modified, time.Now())
 	for attempt := 0; len(sources) > 0 && attempt < maxAttempts && time.Now().Before(deadline); attempt++ {
-		// Spend at most one slot on a newly changed source before resuming
-		// the durable rotation. A busy file must not reset the backlog cursor.
-		rotated := sources
-		var err error
-		if attempt != 0 || !takeRecentSlot(p.root, modified[sources[0].Path]) {
-			rotated, err = automaticMapSingleCodexRotation(p.root, sources)
+		// Advance only the attempted source. A provider stop must leave
+		// other changed peers eligible ahead of the older rotation.
+		var source ai.LocalActivitySource
+		if attempt < len(recent) {
+			source = recent[attempt]
+			if !takeRecentSlot(p.root, source.Path, modified[source.Path]) {
+				return automaticIdleDeferredSyncReport(out, len(sources)+deferred, "source_selection_changed")
+			}
+			for i, candidate := range sources {
+				if candidate.Path == source.Path {
+					sources = append(sources[:i], sources[i+1:]...)
+					break
+				}
+			}
+		} else {
+			rotated, err := automaticMapSingleCodexRotation(p.root, sources)
+			if err != nil {
+				return automaticIdleDeferredSyncReport(out, len(sources)+deferred, "source_selection_changed")
+			}
+			source, sources = rotated[0], rotated[1:]
 		}
-		if err != nil {
-			return automaticIdleDeferredSyncReport(out, len(sources)+deferred, "source_selection_changed")
-		}
-		source := rotated[0]
-		sources = rotated[1:]
 		var result bytes.Buffer
 		code := run("codex\x00"+source.Path, deferred+len(sources), &result)
 		var report struct {
@@ -175,13 +185,41 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 	return attributionRunReport(out, "complete", 0, "", 0, 0)
 }
 
+// Schedule a bounded share of a pass for newly changed peers. Prefer
+// sources that have waited across a provider stop over a second append
+// to the busiest source. Equal positions keep the newest-first order.
+// These markers are scheduling hints only, never evidence of completion.
+func recentCodexPeers(root string, sources []ai.LocalActivitySource, modified map[string]int64, now time.Time) []ai.LocalActivitySource {
+	const limit = 4
+	if automaticMapRoot(root) != nil {
+		return nil
+	}
+	cutoff := now.Add(-24 * time.Hour).UnixNano()
+	last := map[string]int64{}
+	var peers []ai.LocalActivitySource
+	for _, source := range sources {
+		mtime := modified[source.Path]
+		if mtime < cutoff {
+			break
+		}
+		var position automaticCodexPosition
+		if automaticMapLoad(automaticMapStatePath(root, "codex-recent-slot\x00"+source.Path), &position) != nil || mtime <= position.LastModTimeNS {
+			continue
+		}
+		last[source.Path] = position.LastModTimeNS
+		peers = append(peers, source)
+	}
+	sort.SliceStable(peers, func(i, j int) bool { return last[peers[i].Path] < last[peers[j].Path] })
+	return peers[:min(len(peers), limit)]
+}
+
 // A recent arrival gets one early attempt per physical revision. The regular
 // rotation keeps its own position when this attempt consumes the pass.
-func takeRecentSlot(root string, mtime int64) bool {
+func takeRecentSlot(root, source string, mtime int64) bool {
 	if mtime <= 0 || automaticMapRoot(root) != nil {
 		return false
 	}
-	path := automaticMapStatePath(root, "codex-recent-slot")
+	path := automaticMapStatePath(root, "codex-recent-slot\x00"+source)
 	var last automaticCodexPosition
 	if automaticMapLoad(path, &last) != nil || mtime <= last.LastModTimeNS {
 		return false
