@@ -134,7 +134,13 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		return modified[a] > modified[b]
 	})
 	for attempt := 0; len(sources) > 0 && attempt < maxAttempts && time.Now().Before(deadline); attempt++ {
-		rotated, err := automaticMapSingleCodexRotation(p.root, sources)
+		// Spend at most one slot on a newly changed source before resuming
+		// the durable rotation. A busy file must not reset the backlog cursor.
+		rotated := sources
+		var err error
+		if attempt != 0 || !takeRecentSlot(p.root, modified[sources[0].Path]) {
+			rotated, err = automaticMapSingleCodexRotation(p.root, sources)
+		}
 		if err != nil {
 			return automaticIdleDeferredSyncReport(out, len(sources)+deferred, "source_selection_changed")
 		}
@@ -150,7 +156,12 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 			Calls     *int   `json:"provider_calls"`
 			Published int    `json:"published_decisions"`
 		}
-		if json.Unmarshal(result.Bytes(), &report) != nil || report.Calls == nil || *report.Calls != 0 || report.Cases != 0 || report.Published != 0 || report.State != "partial" || report.Reason != "sources_deferred_retryable" {
+		decodeErr := json.Unmarshal(result.Bytes(), &report)
+		if decodeErr == nil && report.State == "partial" && report.Reason == "source_preparation_incomplete" && report.Calls != nil && *report.Calls == 0 && report.Cases == 0 && report.Published == 0 {
+			deferred++
+			continue
+		}
+		if decodeErr != nil || report.Calls == nil || *report.Calls != 0 || report.Cases != 0 || report.Published != 0 || report.State != "partial" || report.Reason != "sources_deferred_retryable" {
 			_, _ = out.Write(result.Bytes())
 			return code
 		}
@@ -162,4 +173,18 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		return automaticIdleDeferredSyncReport(out, len(sources)+deferred, "sources_deferred_retryable")
 	}
 	return attributionRunReport(out, "complete", 0, "", 0, 0)
+}
+
+// A recent arrival gets one early attempt per physical revision. The regular
+// rotation keeps its own position when this attempt consumes the pass.
+func takeRecentSlot(root string, mtime int64) bool {
+	if mtime <= 0 || automaticMapRoot(root) != nil {
+		return false
+	}
+	path := automaticMapStatePath(root, "codex-recent-slot")
+	var last automaticCodexPosition
+	if automaticMapLoad(path, &last) != nil || mtime <= last.LastModTimeNS {
+		return false
+	}
+	return automaticMapSave(root, path, automaticCodexPosition{LastModTimeNS: mtime}) == nil
 }

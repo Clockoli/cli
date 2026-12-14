@@ -330,6 +330,13 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 	}
 	if err != nil {
 		fmt.Fprintln(diag, "Integrated preparation incomplete; private evidence retained for inspection")
+		if automatic && len(inventory) == 1 {
+			for _, entry := range inventory {
+				if entry.Agent == "codex" {
+					return automaticIdleDeferredSyncReport(out, 1, "source_preparation_incomplete")
+				}
+			}
+		}
 		attributionRunReport(out, "partial", 0, "", 0, 0)
 		return 1
 	}

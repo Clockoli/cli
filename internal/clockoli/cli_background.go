@@ -104,7 +104,7 @@ func lockSync(dir string) (*flock.Flock, error) {
 
 func (d *dailyRun) due(now time.Time) bool {
 	last := time.UnixMilli(d.Matching)
-	return d.Retry || d.Phase == "waiting" || d.Matching == 0 || now.Before(last) || now.Sub(last) >= d.interval
+	return d.Retry || d.Phase == "paused" || d.Phase == "waiting" || d.Matching == 0 || now.Before(last) || now.Sub(last) >= d.interval
 }
 
 func (d *dailyRun) read() error {

@@ -51,3 +51,40 @@ func TestCodexPassesSkipDelegationAndStopAtFirstProviderBatch(t *testing.T) {
 		t.Fatalf("attempts=%d code=%d output=%s", attempts, code, out.String())
 	}
 }
+
+func TestPreparationFailureNeverPinsOrRetriesUncertainCalls(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := &automaticProgress{root: root, fingerprints: map[string]string{}}
+	eligible := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		path := filepath.Join(root, fmt.Sprint(i))
+		if e := os.WriteFile(path, []byte("{}\n"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		eligible["codex\x00"+path] = true
+		p.fingerprints["codex\x00"+path] = "test"
+	}
+	n := 0
+	var output bytes.Buffer
+	automaticCodexPasses(&output, eligible, p, 0, func(_ string, _ int, out io.Writer) int {
+		n++
+		if n == 1 {
+			return automaticIdleDeferredSyncReport(out, 1, "source_preparation_incomplete")
+		}
+		fmt.Fprint(out, `{"state":"partial","reason":"source_preparation_incomplete","provider_calls":null,"provider_cases":0,"published_decisions":0}`)
+		return 1
+	})
+	if n != 2 || !strings.Contains(output.String(), "null") {
+		t.Fatal(n, output.String())
+	}
+}
+
+func TestRecentSlotRequiresANewRevisionAcrossRestarts(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "progress")
+	if !takeRecentSlot(dir, 10) || takeRecentSlot(dir, 10) || takeRecentSlot(dir, 9) || !takeRecentSlot(dir, 12) {
+		t.Fatal("replayed or missed recent slot")
+	}
+}
