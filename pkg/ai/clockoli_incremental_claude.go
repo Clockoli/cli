@@ -149,10 +149,12 @@ type localClaudeLine struct {
 	SessionID  *string              `json:"sessionId"`
 	Usage      *localClaudeCounters `json:"usage"`
 	Message    *struct {
-		ID      string                  `json:"id"`
-		Role    string                  `json:"role"`
-		Content localClaudeContentTypes `json:"content"`
-		Usage   *localClaudeCounters    `json:"usage"`
+		Model      optionalModel           `json:"model"`
+		StopReason string                  `json:"stop_reason"`
+		ID         string                  `json:"id"`
+		Role       string                  `json:"role"`
+		Content    localClaudeContentTypes `json:"content"`
+		Usage      *localClaudeCounters    `json:"usage"`
 	} `json:"message"`
 }
 
@@ -509,19 +511,26 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 			Offset: start, SessionID: sessionID, Timestamp: event.Timestamp,
 			Kind: "message", Role: role,
 		}
-		// The native parent edge is useful even without a duration. Only
-		// direct replies to the same user UUID can match in the ledger.
+		// Keep the parent edge through tools, including across collector pages.
+		// Never traverse a fresh user instruction, metadata or sidechain.
 		if !event.IsMeta && !event.Sidechain && !mixedUserTool {
 			if role == "user" && len(event.UUID) <= 256 {
 				record.TurnID = event.UUID
 			}
-			if role == "assistant" && len(event.ParentUUID) <= 256 {
+			if (role == "assistant" || role == "tool") && len(event.ParentUUID) <= 256 {
+				if len(event.UUID) <= 256 {
+					record.NodeID = event.UUID
+				}
+				if role == "assistant" && event.Message != nil && (event.Message.StopReason == "end_turn" || event.Message.StopReason == "stop_sequence") {
+					record.CompletedMS = event.Timestamp.UnixMilli()
+				}
 				record.TurnID = event.ParentUUID
 			}
 		}
 		if role == "assistant" && event.Message != nil {
 			if event.Message.ID != "" {
 				record.NativeKey = event.Message.ID
+				record.Model = string(event.Message.Model)
 			}
 			if event.Message.Usage != nil {
 				usage, valid := localClaudeUsage(event.Message.Usage.Input, event.Message.Usage.CacheCreation,
@@ -575,12 +584,10 @@ func localClaudeUsage(input, creation, cached, output, total *int64) (*LocalActi
 			return nil, false
 		}
 	}
-	usage := &LocalActivityUsage{Semantics: "cumulative", CachedInput: cached, Output: output}
-	if input != nil || creation != nil {
-		var n int64
-		if input != nil {
-			n = *input
-		}
+	usage := &LocalActivityUsage{Semantics: "cumulative", CachedInput: cached, CacheWrite: creation, Output: output}
+	// A write count alone is not a complete input count.
+	if input != nil {
+		n := *input
 		if creation != nil {
 			if *creation > math.MaxInt64-n {
 				return nil, false

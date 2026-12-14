@@ -101,6 +101,9 @@ func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot
 			continue
 		}
 		w := calendarWork{m.Basis, m.Request, m.Agent, nil, m.At, m.End, m.Duration, m.Input, m.Cached, m.CacheWrite, m.Output, m.Reasoning, m.Tokens}
+		if m.Basis == "derived-parent" && m.TokenEvents == 1 && m.TokenTotals == 1 {
+			w.Basis = "derived-owned-parent"
+		}
 		if m.TokenTotals != m.TokenEvents {
 			w.Tokens = nil
 		}

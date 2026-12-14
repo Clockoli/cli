@@ -77,7 +77,7 @@ func downgradeUsageToV6(t *testing.T, s *Store) {
 		`DROP TABLE usage_events`, `ALTER TABLE usage_v6 RENAME TO usage_events`,
 		`CREATE INDEX idx_usage_scope ON usage_events(scope_kind,scope_id,timestamp_ms,ordinal)`,
 		`CREATE TABLE stage_usage_v6 (source_id TEXT NOT NULL REFERENCES replacement_stages(source_id) ON DELETE CASCADE,id TEXT NOT NULL,session_id TEXT NOT NULL,turn_id TEXT,timestamp_ms INTEGER NOT NULL,semantics TEXT NOT NULL,scope_id TEXT NOT NULL,scope_kind TEXT NOT NULL,ordinal INTEGER NOT NULL,input_tokens INTEGER,cached_tokens INTEGER,cache_write_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,PRIMARY KEY(source_id,id))`,
-		`INSERT INTO stage_usage_v6 SELECT * FROM stage_usage`,
+		`INSERT INTO stage_usage_v6 SELECT source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens FROM stage_usage`,
 		`DROP TABLE stage_usage`, `ALTER TABLE stage_usage_v6 RENAME TO stage_usage`,
 		`PRAGMA user_version=6`,
 	} {

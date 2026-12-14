@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 22
+const schemaVersion = 23
 
 type Options struct {
 	ConfigDir string
@@ -79,6 +79,8 @@ type Turn struct {
 	Status    string
 }
 type Observation struct {
+	NodeID        string `json:"node_id,omitempty"`
+	CompletedMS   int64  `json:"completed_ms,omitempty"`
 	RequestDigest string // Optional keyed native instruction proof for window reconciliation.
 	ID            string
 	SessionID     string
@@ -88,6 +90,8 @@ type Observation struct {
 	TimestampMS   int64
 }
 type UsageEvent struct {
+	Model            string `json:"model,omitempty"`
+	NativeTotal      *int64 `json:"native_total,omitempty"`
 	ID               string
 	SessionID        string
 	TurnID           string
@@ -1173,6 +1177,30 @@ func (s *Store) migrate(ctx context.Context) error {
 			return e
 		}
 	}
+	if v < 23 {
+		// Additive metadata only. Existing observations and decisions must never
+		// be rewritten by this migration (updates retire published decisions).
+		for _, change := range [][3]string{
+			{"observations", "node_id", "TEXT"}, {"observations", "completed_ms", "INTEGER"},
+			{"stage_observations", "node_id", "TEXT"}, {"stage_observations", "completed_ms", "INTEGER"},
+			{"usage_events", "model", "TEXT"}, {"usage_events", "native_total", "INTEGER"},
+			{"stage_usage", "model", "TEXT"}, {"stage_usage", "native_total", "INTEGER"},
+			{"codex_responses", "model", "TEXT"}, {"instruction_spans", "usage_id", "TEXT"},
+		} {
+			var exists int
+			if e = tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info(?) WHERE name=?", change[0], change[1]).Scan(&exists); e != nil {
+				return e
+			}
+			if exists == 0 {
+				if _, e = tx.ExecContext(ctx, "ALTER TABLE "+change[0]+" ADD COLUMN "+change[1]+" "+change[2]); e != nil {
+					return e
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS idx_observation_edges ON observations(source_id,session_id,turn_id) WHERE turn_id IS NOT NULL; CREATE INDEX IF NOT EXISTS idx_usage_turn ON usage_events(session_id,source_id,turn_id); PRAGMA user_version=23"); e != nil {
+			return e
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1300,7 +1328,7 @@ func validate(b Batch) error {
 		turns[v.ID] = true
 	}
 	for _, v := range b.Observations {
-		if !digest(v.ID) || ids[v.ID] || !digest(v.SessionID) || (v.TurnID != "" && !digest(v.TurnID)) || !oneOf(v.Kind, "message", "tool_call", "tool_result", "turn_start", "turn_end", "turn_completed", "turn_aborted", "session_start", "session_end", "usage", "compacted", "other") || !oneOf(v.Role, "", "user", "assistant", "tool") {
+		if !digest(v.ID) || ids[v.ID] || !digest(v.SessionID) || (v.TurnID != "" && !digest(v.TurnID)) || (v.NodeID != "" && !digest(v.NodeID)) || v.CompletedMS < 0 || v.CompletedMS > 0 && (v.Role != "assistant" || v.CompletedMS < v.TimestampMS) || !oneOf(v.Kind, "message", "tool_call", "tool_result", "turn_start", "turn_end", "turn_completed", "turn_aborted", "session_start", "session_end", "usage", "compacted", "other") || !oneOf(v.Role, "", "user", "assistant", "tool") {
 			return errors.New("activitystore: invalid observation")
 		}
 		ids[v.ID] = true
@@ -1523,8 +1551,8 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 		{`INSERT INTO sources(source_id,harness,type,generation,offset,fingerprint,status,source_size,source_identity) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,fingerprint=excluded.fingerprint,status=excluded.status,source_size=excluded.source_size,source_identity=excluded.source_identity`, [][]any{{b.Source.ID, b.Source.Harness, b.Source.Type, b.Source.Generation, b.Source.Offset, b.Source.Fingerprint, b.Source.Status, b.Source.SourceSize, b.Source.SourceIdentity}}},
 		{`INSERT INTO sessions(id,started_ms,ended_ms,status) VALUES(?,NULL,NULL,'unknown') ON CONFLICT(id) DO UPDATE SET id=excluded.id`, nil},
 		{`INSERT INTO turns(id,session_id,started_ms,ended_ms,status) VALUES(?,?,NULL,NULL,'unknown') ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id WHERE turns.session_id=excluded.session_id`, nil},
-		{`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,turn_id=excluded.turn_id,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE observations.source_id=excluded.source_id`, nil},
-		{`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,turn_id=excluded.turn_id,timestamp_ms=excluded.timestamp_ms,semantics=excluded.semantics,scope_id=excluded.scope_id,scope_kind=excluded.scope_kind,ordinal=excluded.ordinal,input_tokens=excluded.input_tokens,cached_tokens=excluded.cached_tokens,cache_write_tokens=excluded.cache_write_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens WHERE usage_events.source_id=excluded.source_id`, nil},
+		{`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,node_id,completed_ms) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,turn_id=excluded.turn_id,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms,node_id=excluded.node_id,completed_ms=excluded.completed_ms WHERE observations.source_id=excluded.source_id`, nil},
+		{`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens,model,native_total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,turn_id=excluded.turn_id,timestamp_ms=excluded.timestamp_ms,semantics=excluded.semantics,scope_id=excluded.scope_id,scope_kind=excluded.scope_kind,ordinal=excluded.ordinal,input_tokens=excluded.input_tokens,cached_tokens=excluded.cached_tokens,cache_write_tokens=excluded.cache_write_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,model=excluded.model,native_total=excluded.native_total WHERE usage_events.source_id=excluded.source_id`, nil},
 		{`INSERT INTO scan_outcomes(source_id,generation,status,error_count,error_code) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,status=excluded.status,error_count=excluded.error_count,error_code=excluded.error_code`, [][]any{{b.Source.ID, b.Source.Generation, b.Outcome.Status, b.Outcome.ErrorCount, b.Outcome.ErrorCode}}},
 	}
 	for _, v := range b.Sessions {
@@ -1534,10 +1562,10 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 		statements[2].rows = append(statements[2].rows, []any{v.ID, v.SessionID})
 	}
 	for _, v := range b.Observations {
-		statements[3].rows = append(statements[3].rows, []any{v.ID, b.Source.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS})
+		statements[3].rows = append(statements[3].rows, []any{v.ID, b.Source.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS, nullID(v.NodeID), nullableUsageTimestamp(v.CompletedMS)})
 	}
 	for _, v := range b.Usage {
-		statements[4].rows = append(statements[4].rows, []any{v.ID, b.Source.ID, v.SessionID, nullID(v.TurnID), nullableUsageTimestamp(v.TimestampMS), v.Semantics, v.ScopeID, v.ScopeKind, v.Ordinal, v.InputTokens, v.CachedTokens, v.CacheWriteTokens, v.OutputTokens, v.ReasoningTokens})
+		statements[4].rows = append(statements[4].rows, []any{v.ID, b.Source.ID, v.SessionID, nullID(v.TurnID), nullableUsageTimestamp(v.TimestampMS), v.Semantics, v.ScopeID, v.ScopeKind, v.Ordinal, v.InputTokens, v.CachedTokens, v.CacheWriteTokens, v.OutputTokens, v.ReasoningTokens, modelName(v.Model), v.NativeTotal})
 	}
 	for i, statement := range statements {
 		for _, row := range statement.rows {

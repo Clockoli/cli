@@ -251,3 +251,41 @@ func TestCompressedTerminalReceiptMustBelongToParent(t *testing.T) {
 		}
 	}
 }
+
+func TestHermesClosedParentRequiresExclusiveAndReconciledUsage(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, e := db.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	exec := func(q string) {
+		if _, e := tx.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY,parent_session_id TEXT,rewind_count,started_at,ended_at,end_reason,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens);
+    CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,timestamp,role,finish_reason,display_kind,_compressed_summary,compacted);
+    CREATE TABLE session_model_usage(session_id,model,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens);
+    INSERT INTO sessions VALUES('s',NULL,0,1,9,'closed',2,6,10,3,9,4);
+    INSERT INTO messages VALUES(1,'s',2,'user',NULL,NULL,0,0),(2,'s',8,'assistant','stop',NULL,0,0);
+    INSERT INTO session_model_usage VALUES('s','gpt-5',2,6,10,3,9,4)`)
+	read := func() *HermesOwnedUsage {
+		return hermesOwnedUsage(context.Background(), tx, "s", &LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1}}, time.Unix(10, 0))
+	}
+	if v := read(); v == nil || v.Model != "gpt-5" || v.Counters[3] != 9 {
+		t.Fatalf("isolated parent %v", v)
+	}
+	for _, q := range []string{"UPDATE sessions SET ended_at=NULL", "UPDATE sessions SET rewind_count=1", "UPDATE session_model_usage SET input_tokens=100", "UPDATE sessions SET parent_session_id='p'", "UPDATE messages SET compacted=1", "INSERT INTO messages VALUES(3,'s',3,'user',NULL,NULL,0,0)"} {
+		exec("SAVEPOINT changed")
+		exec(q)
+		if read() != nil {
+			t.Fatalf("ambiguous usage after %s", q)
+		}
+		exec("ROLLBACK TO changed;RELEASE changed")
+	}
+}

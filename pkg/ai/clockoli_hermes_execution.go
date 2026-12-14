@@ -82,6 +82,7 @@ func hermesDuration(home, delegation string, index int, reported string) *int64 
 }
 
 type HermesExecution struct {
+	Usage                       *HermesOwnedUsage
 	Evidence, Delegation, Child string
 	Index                       int
 	CompletedMS                 int64
@@ -95,6 +96,7 @@ func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time
 }
 
 type HermesInterval struct {
+	Usage      *HermesOwnedUsage
 	Evidence   string
 	Start, End int64
 	Partial    bool
@@ -130,6 +132,12 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 				return err
 			}
 			ops = append(ops, additional...)
+			for i := range ops {
+				ops[i].Usage = hermesOwnedUsage(ctx, tx, ops[i].Child, nil, end)
+			}
+			if len(spans) == 1 && !spans[0].Partial && len(resumed) == 0 {
+				spans[0].Usage = hermesOwnedUsage(ctx, tx, m.SessionID, &m, end)
+			}
 			for _, span := range append(spans, resumed...) {
 				span.Evidence = ev
 				*parents = append(*parents, span)
@@ -214,7 +222,7 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 		if duration != nil && float64(*duration) > math.Ceil((ended.Float64-started.Float64)*1000)+1000 {
 			duration = nil
 		}
-		out = append(out, HermesExecution{ev, did.String, child.String, index, completion.UnixMilli(), duration})
+		out = append(out, HermesExecution{Evidence: ev, Delegation: did.String, Child: child.String, Index: index, CompletedMS: completion.UnixMilli(), DurationMS: duration})
 	}
 	return out, rows.Err()
 }
@@ -487,4 +495,45 @@ func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage
 	t, e := localHermesPageTime(stamp)
 	out.LocalHermesRow = LocalHermesRow{ID: id, SessionID: next, Timestamp: t}
 	return out, e == nil, e
+}
+
+// Session totals are never divided among turns. Only an isolated, closed
+// request can own a parent total. Reconcile the separate billing ledger
+// against every native counter, including the number of calls. Optional
+// schema or incomplete evidence leaves usage unallocated.
+type HermesOwnedUsage struct {
+	Model    string
+	Counters [5]int64 // input, read, write, output, reasoning
+}
+
+func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *LocalHermesDateMessage, end time.Time) *HermesOwnedUsage {
+	if parent != nil {
+		var ok int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions s JOIN messages u ON u.id=?2 AND u.session_id=s.id
+        WHERE s.id=?1 AND s.parent_session_id IS NULL AND s.rewind_count=0
+        AND s.started_at<=u.timestamp AND s.ended_at>=u.timestamp AND s.ended_at<?3
+        AND coalesce(s.end_reason,'') NOT LIKE '%compress%'
+        AND u.role='user' AND u.display_kind IS NULL AND coalesce(u._compressed_summary,0)=0
+        AND NOT EXISTS(SELECT 1 FROM messages z WHERE z.session_id=s.id AND
+        ((z.role='user' AND z.id<>u.id) OR z.compacted=1 OR z._compressed_summary=1
+        OR z.timestamp>s.ended_at OR (z.role IN ('assistant','tool') AND (z.id<u.id OR z.timestamp<u.timestamp))))
+        AND (SELECT count(*) FROM messages z WHERE z.session_id=s.id AND z.role='assistant' AND z.finish_reason='stop')=1
+        AND (SELECT z.finish_reason FROM messages z WHERE z.session_id=s.id AND z.role IN ('assistant','tool') ORDER BY z.timestamp DESC,z.id DESC LIMIT 1)='stop'`, session, parent.ID, float64(end.UnixMilli())/1000).Scan(&ok)
+		if err != nil || ok != 1 {
+			return nil
+		}
+	}
+	var v HermesOwnedUsage
+	n := &v.Counters
+	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN count(DISTINCT b.model)=1 AND max(octet_length(b.model))<=128 THEN min(b.model) ELSE '' END,
+        s.input_tokens,s.cache_read_tokens,s.cache_write_tokens,s.output_tokens,s.reasoning_tokens
+        FROM sessions s JOIN session_model_usage b ON b.session_id=s.id WHERE s.id=?1
+        GROUP BY s.id HAVING sum(b.api_call_count)=s.api_call_count AND s.api_call_count>0
+        AND sum(b.input_tokens)=s.input_tokens AND sum(b.output_tokens)=s.output_tokens
+        AND sum(b.cache_read_tokens)=s.cache_read_tokens AND sum(b.cache_write_tokens)=s.cache_write_tokens
+        AND sum(b.reasoning_tokens)=s.reasoning_tokens`, session).Scan(&v.Model, &n[0], &n[1], &n[2], &n[3], &n[4])
+	if err != nil {
+		return nil
+	}
+	return &v
 }

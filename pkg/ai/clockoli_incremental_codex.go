@@ -118,6 +118,7 @@ type localCodexLine struct {
 		Type       string              `json:"type"`
 		Role       string              `json:"role"`
 		TurnID     string              `json:"turn_id"`
+		Model      optionalModel       `json:"model"`
 		ResponseID string              `json:"response_id"`
 		ThreadID   string              `json:"thread_id"`
 		SessionID  string              `json:"session_id"`
@@ -290,6 +291,7 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 			if !ok || usage.Input == nil || usage.Output == nil {
 				return errors.New("invalid Codex response")
 			}
+			record.Model = string(p.Model)
 			record.Kind, record.TurnID, record.NativeKey, record.Usage = "token_usage_record", p.TurnID, p.ResponseID, usage
 		case event.Type == "compacted":
 			// A compacted record is a native snapshot, not a replay of its

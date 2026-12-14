@@ -138,14 +138,14 @@ func bindResponses(store *activitystore.Store, spans []activitystore.Instruction
 			continue
 		}
 		if prev, ok := seen[r.NativeKey]; ok {
-			if prev.TurnID != r.TurnID || !reflect.DeepEqual(prev.Usage, r.Usage) {
+			if prev.TurnID != r.TurnID || prev.Model != r.Model || !reflect.DeepEqual(prev.Usage, r.Usage) {
 				return activitystore.ErrConflict
 			}
 			continue
 		}
 		seen[r.NativeKey] = r
 		u := r.Usage
-		span.Responses = append(span.Responses, activitystore.CodexResponse{ID: store.ScopedID("codex-response", r.NativeKey), Input: u.Input, Cached: u.CachedInput, Write: u.CacheWrite, Output: u.Output, Reasoning: u.Reasoning})
+		span.Responses = append(span.Responses, activitystore.CodexResponse{Model: r.Model, ID: store.ScopedID("codex-response", r.NativeKey), Input: u.Input, Cached: u.CachedInput, Write: u.CacheWrite, Output: u.Output, Reasoning: u.Reasoning})
 	}
 	return nil
 }

@@ -61,6 +61,8 @@ type Turn struct {
 	Status    string
 }
 type Observation struct {
+	NodeID        string `json:"node_id,omitempty"`
+	CompletedMS   int64  `json:"completed_ms,omitempty"`
 	RequestDigest string // Optional keyed native instruction proof for window reconciliation.
 	ID            string
 	SessionID     string
@@ -70,6 +72,8 @@ type Observation struct {
 	TimestampMS   int64
 }
 type UsageEvent struct {
+	Model            string `json:"model,omitempty"`
+	NativeTotal      *int64 `json:"native_total,omitempty"`
 	ID               string
 	SessionID        string
 	TurnID           string

@@ -1,6 +1,22 @@
 package ai
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
+
+// Some logs also use "model" for configuration objects. Optional metadata
+// must not prevent collection of the remaining events in the source.
+type optionalModel string
+
+func (m *optionalModel) UnmarshalJSON(data []byte) error {
+	*m = ""
+	var name string
+	if len(data) <= 256 && json.Unmarshal(data, &name) == nil {
+		*m = optionalModel(name)
+	}
+	return nil
+}
 
 // LocalActivitySource is a transient read target. Path is deliberately omitted
 // from JSON: the caller must resolve a local source again, not persist a path
@@ -33,6 +49,10 @@ type LocalActivityUsage struct {
 // detect conflicts across records. Fork/owner usage dedup across files is NOT
 // solved by this adapter: do not sum parent and fork counters blindly.
 type LocalActivityRecord struct {
+	NodeID      string              `json:"-"`
+	CompletedMS int64               `json:"-"`
+	Model       string              `json:"-"`
+	NativeTotal *int64              `json:"-"`
 	DurationMS  *int64              `json:"-"`
 	ContextOnly bool                `json:"-"`
 	Offset      int64               `json:"offset"`

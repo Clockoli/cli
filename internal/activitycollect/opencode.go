@@ -244,14 +244,14 @@ func projectOpenCode(store *activitystore.Store, sourceID string, records []ai.L
 			}
 		}
 		sessions[sid] = true
-		b.Observations = append(b.Observations, activitystore.Observation{ID: store.ScopedID("observation", sourceID, key), SessionID: sid, TurnID: tid, Kind: "message", Role: r.Role, TimestampMS: r.Timestamp.UnixMilli()})
+		b.Observations = append(b.Observations, activitystore.Observation{CompletedMS: r.CompletedMS, ID: store.ScopedID("observation", sourceID, key), SessionID: sid, TurnID: tid, Kind: "message", Role: r.Role, TimestampMS: r.Timestamp.UnixMilli()})
 		if u := r.Usage; u != nil {
 			for _, counter := range []*int64{u.Input, u.CachedInput, u.CacheWrite, u.Output, u.Reasoning} {
 				if counter != nil && *counter < 0 {
 					return errors.New("invalid OpenCode counter")
 				}
 			}
-			b.Usage = append(b.Usage, activitystore.UsageEvent{ID: store.ScopedID("usage-message", sourceID, key), SessionID: sid, TurnID: tid, TimestampMS: r.Timestamp.UnixMilli(), Semantics: u.Semantics, ScopeID: store.ScopedID("usage-scope", "opencode", "message", r.SessionID, r.NativeKey), ScopeKind: "message", Ordinal: r.Offset, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning})
+			b.Usage = append(b.Usage, activitystore.UsageEvent{Model: r.Model, NativeTotal: r.NativeTotal, ID: store.ScopedID("usage-message", sourceID, key), SessionID: sid, TurnID: tid, TimestampMS: r.Timestamp.UnixMilli(), Semantics: u.Semantics, ScopeID: store.ScopedID("usage-scope", "opencode", "message", r.SessionID, r.NativeKey), ScopeKind: "message", Ordinal: r.Offset, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning})
 		}
 	}
 	for sid := range sessions {

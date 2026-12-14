@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 )
@@ -36,7 +38,43 @@ const linkCatalog = `
  AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=o.id AND
  ((m.action='reject' AND m.task_id=l.task_id) OR (m.action='confirm' AND m.task_id<>l.task_id)))`
 
+// Only public model families cross the metadata boundary. Custom endpoints,
+// aliases, paths and user-controlled free text stay out of the work report.
+var publicModel = regexp.MustCompile(`^(?:(?:openai|anthropic|google|deepseek|xai|mistralai|meta-llama|qwen)/)?((?:gpt-[0-9]o?|o[134]|claude|gemini|deepseek|grok|qwen[0-9]|llama|mistral)(?:[.-](?:[0-9]{1,8}|[rv][0-9]{1,2}|opus|sonnet|haiku|mini|nano|pro|flash|lite|turbo|astra|codex|chat|latest|preview|fast|thinking|reasoner|large|small|instruct)){0,8})$`)
+
+func modelName(raw string) string {
+	if m := publicModel.FindStringSubmatch(raw); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+type HermesProof struct {
+	Model    string
+	Counters [5]int64
+}
+
+// Compare the execution reader's snapshot with the exact row already
+// collected. A concurrent counter change leaves the proof unusable.
+func bindHermesUsage(ctx context.Context, tx *sql.Tx, id, session string, p *HermesProof) (string, error) {
+	if p == nil {
+		return "", nil
+	}
+	var usage string
+	n := p.Counters
+	err := tx.QueryRowContext(ctx, `UPDATE usage_events SET model=? WHERE source_id=? AND session_id=?
+    AND scope_kind='session' AND semantics='cumulative'
+    AND input_tokens=? AND cached_tokens=? AND cache_write_tokens=? AND output_tokens=? AND reasoning_tokens=?
+    AND (SELECT count(*) FROM usage_events WHERE source_id=? AND session_id=? AND scope_kind='session')=1 RETURNING id`,
+		modelName(p.Model), id, session, n[0], n[1], n[2], n[3], n[4], id, session).Scan(&usage)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return usage, err
+}
+
 type NativeExecution struct {
+	Proof                             *HermesProof
 	Evidence, Operation, Child, Usage string
 	CompletedMS                       int64
 	DurationMS                        *int64
@@ -115,6 +153,9 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 		if !digest(op.Evidence) || !digest(op.Operation) || !digest(op.Child) || !digest(op.Usage) || op.CompletedMS <= 0 || op.DurationMS != nil && *op.DurationMS < 0 {
 			return ErrConflict
 		}
+		if _, e = bindHermesUsage(ctx, tx, id, op.Child, op.Proof); e != nil {
+			return e
+		}
 		r, e := tx.ExecContext(ctx, `INSERT INTO native_executions(source_id,source_generation,evidence_id,operation_id,child_session_id,usage_id,completed_ms,duration_ms)
  SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user')
  ON CONFLICT(source_id,operation_id) DO UPDATE SET source_generation=excluded.source_generation,
@@ -132,13 +173,15 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 }
 
 // An interval belongs to an observation, not a session. Only Codex has
-// offset-bounded per-instruction counters. Parent summaries never own usage.
+// offset-bounded per-instruction counters. Only a verified single owner may claim a Hermes session counter.
 type CodexResponse struct {
+	Model                                   string
 	ID                                      string
 	Input, Cached, Write, Output, Reasoning *int64
 }
 
 type InstructionSpan struct {
+	Proof                   *HermesProof
 	Responses               []CodexResponse
 	Evidence, Basis         string
 	Start, End, First, Last int64
@@ -193,9 +236,19 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 			return ErrConflict
 		}
 		op := s.ScopedID("instruction", id, v.Evidence, strconv.FormatInt(v.Start, 10))
-		r, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(
+		var usage string
+		if v.Proof != nil {
+			if harness != "hermes" || v.Basis != "derived-parent" || requests[v.Evidence] == "" {
+				return ErrConflict
+			}
+			usage, e = bindHermesUsage(ctx, tx, id, requests[v.Evidence], v.Proof)
+			if e != nil {
+				return e
+			}
+		}
+		r, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(
   SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user' AND timestamp_ms<=?)`,
-			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, v.Evidence, id, v.End)
+			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, nullID(usage), v.Evidence, id, v.End)
 		if err != nil {
 			return err
 		}
@@ -206,7 +259,7 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 			if harness != "codex" || !digest(u.ID) {
 				return ErrConflict
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO codex_responses VALUES(?,?,?,?,?,?,?,?)`, id, op, u.ID, u.Input, u.Cached, u.Write, u.Output, u.Reasoning); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO codex_responses VALUES(?,?,?,?,?,?,?,?,?)`, id, op, u.ID, u.Input, u.Cached, u.Write, u.Output, u.Reasoning, modelName(u.Model)); err != nil {
 				return err
 			}
 		}
@@ -214,25 +267,63 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 	return tx.Commit()
 }
 
-type NativeWork struct {
-	HumanSource string `json:"human_source,omitempty"`
-	Derived     int    `json:"derived_intervals,omitempty"`
-	Human       *int64 `json:"human_ms,omitempty"`
-	Elapsed     *int64 `json:"elapsed_ms"`
+// Model totals live only in the local work report. Per-response tokens
+// stay split even when an operation has no single model time owner.
+type ModelWork struct {
+	Duration *int64 `json:"execution_ms"`
+	tokenCounters
+}
+type tokenCounters struct {
 	Tokens      *int64 `json:"total_tokens"`
 	TokenTotals int    `json:"totalled_events"`
-	Unknown     int    `json:"requests_without_time"`
-	Shared      int    `json:"shared_operations"`
-	Requests    int    `json:"matched_requests"`
-	Operations  int    `json:"completed_operations"`
-	Timed       int    `json:"timed_operations"`
-	Duration    *int64 `json:"execution_ms"`
 	TokenEvents int    `json:"usage_events"`
 	Input       *int64 `json:"input_tokens"`
 	Cached      *int64 `json:"cached_tokens"`
 	CacheWrite  *int64 `json:"cache_write_tokens"`
 	Output      *int64 `json:"output_tokens"`
 	Reasoning   *int64 `json:"reasoning_tokens"`
+}
+
+func (c *tokenCounters) addTokens(total, in, cached, write, output, reason sql.NullInt64) error {
+	c.TokenEvents++
+	if total.Valid {
+		c.TokenTotals++
+	}
+	for _, item := range []struct {
+		dest  **int64
+		value sql.NullInt64
+	}{{&c.Tokens, total}, {&c.Input, in}, {&c.Cached, cached}, {&c.CacheWrite, write}, {&c.Output, output}, {&c.Reasoning, reason}} {
+		if err := addMeasured(item.dest, item.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (m *NativeWork) model(name string) *ModelWork {
+	if m.Models == nil {
+		m.Models = make(map[string]*ModelWork)
+	}
+	if m.Models[name] == nil {
+		m.Models[name] = &ModelWork{}
+	}
+	return m.Models[name]
+}
+
+type NativeWork struct {
+	Models             map[string]*ModelWork `json:"by_model,omitempty"`
+	SharedUsage        int                   `json:"shared_usage_events,omitempty"`
+	UnallocatedParents int                   `json:"hermes_requests_without_parent_usage,omitempty"`
+	tokenCounters
+	HumanSource string `json:"human_source,omitempty"`
+	Derived     int    `json:"derived_intervals,omitempty"`
+	Human       *int64 `json:"human_ms,omitempty"`
+	Elapsed     *int64 `json:"elapsed_ms"`
+	Unknown     int    `json:"requests_without_time"`
+	Shared      int    `json:"shared_operations"`
+	Requests    int    `json:"matched_requests"`
+	Operations  int    `json:"completed_operations"`
+	Timed       int    `json:"timed_operations"`
+	Duration    *int64 `json:"execution_ms"`
 }
 type TaskWorkReport struct {
 	Samples      []*WorkSample          `json:"-"`
@@ -269,34 +360,72 @@ func addMeasured(dest **int64, n sql.NullInt64) error {
 // Account whole completed operations in the UTC window of their native
 // completion. Parent intervals exclude the union of verified children. Delta
 // events and single-child cumulative counters are intentionally disjoint.
-const taskWorkQuery = `WITH linked AS (` + currentWorkLinks + ` AND (?3='' OR d.scope_id=?3)),
+const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?3='' OR d.scope_id=?3)),
+ -- Walk Claude assistant/tool UUID edges within one file, never through a
+ -- new human message. OpenCode references the original user on every reply.
+ roots AS (
+ SELECT DISTINCT a.evidence_id,a.session_id,a.turn_id,a.timestamp_ms,a.harness,a.source_id,s.type
+ FROM linked a JOIN sources s ON s.source_id=a.source_id
+ WHERE a.harness IN ('claude','opencode') AND a.turn_id IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.turn_id=a.turn_id AND o.role='user' AND o.id<>a.evidence_id)),
+ edges(ev,sid,src,node,at_ms) AS (
+ SELECT evidence_id,session_id,source_id,turn_id,timestamp_ms FROM roots
+ UNION
+ SELECT e.ev,e.sid,e.src,o.node_id,o.timestamp_ms FROM edges e
+ JOIN roots a ON e.ev=a.evidence_id AND a.harness='claude'
+ JOIN observations o ON o.source_id=e.src AND o.session_id=e.sid AND o.turn_id=e.node
+ WHERE o.role IN ('assistant','tool') AND o.node_id IS NOT NULL AND o.timestamp_ms>=e.at_ms
+ AND NOT EXISTS(SELECT 1 FROM observations u WHERE u.session_id=e.sid AND u.role='user'
+ AND u.id<>e.ev AND (u.turn_id=o.node_id OR u.timestamp_ms BETWEEN a.timestamp_ms AND o.timestamp_ms))
+ AND NOT EXISTS(SELECT 1 FROM observations dup WHERE dup.source_id=e.src AND dup.node_id=o.node_id AND dup.id<>o.id)),
+ owners AS (
+ SELECT e.* FROM edges e
+ UNION ALL
+ SELECT a.evidence_id,a.session_id,ss.source_id,a.turn_id,a.timestamp_ms FROM roots a
+ JOIN source_sessions ss ON ss.session_id=a.session_id JOIN sources s ON s.source_id=ss.source_id
+ WHERE a.harness='opencode' AND a.type='json' AND s.harness='opencode' AND s.type='json'
+ AND ss.source_id<>a.source_id AND s.status='complete'),
+ terminal AS (
+ SELECT e.ev,max(o.completed_ms) AS finish FROM owners e
+ JOIN observations o ON o.source_id=e.src AND o.session_id=e.sid AND o.turn_id=e.node
+ WHERE o.role IN ('assistant','tool') AND o.timestamp_ms>=e.at_ms
+ GROUP BY e.ev HAVING count(o.completed_ms)=1 AND max(o.completed_ms)>=max(o.timestamp_ms)),
  work AS (
  SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, '' AS basis,0 AS first_offset,0 AS last_offset
  FROM linked a JOIN native_executions x ON x.evidence_id=a.evidence_id AND x.source_id=a.source_id AND x.source_generation=a.source_generation
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,i.operation_id,i.end_ms-i.start_ms,NULL,a.session_id,i.end_ms,i.basis,i.first_offset,i.last_offset
+ SELECT a.*,i.operation_id,i.end_ms-i.start_ms,i.usage_id,a.session_id,i.end_ms,i.basis,i.first_offset,i.last_offset
  FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
  WHERE i.end_ms>=?1 AND i.end_ms<?2
  UNION ALL
  SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0 FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
  WHERE a.harness='codex' AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
+ UNION ALL
+ SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0
+ FROM linked a JOIN terminal t ON t.ev=a.evidence_id
+ WHERE t.finish>=?1 AND t.finish<?2 AND t.finish>a.timestamp_ms
+ AND NOT EXISTS(SELECT 1 FROM observations z WHERE z.session_id=a.session_id AND z.role='user' AND z.id<>a.evidence_id AND z.timestamp_ms BETWEEN a.timestamp_ms AND t.finish)
  UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0 FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
  SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,w.basis,
  coalesce(r.response_id,u.id),u.semantics,coalesce(r.input_tokens,u.input_tokens),coalesce(r.cached_tokens,u.cached_tokens),
- coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens)
+ coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens),coalesce(r.model,u.model,''),u.native_total
  FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
- LEFT JOIN usage_events u ON r.response_id IS NULL AND u.source_id=w.source_id AND u.session_id=w.child_session_id
+ LEFT JOIN usage_events u ON r.response_id IS NULL AND u.session_id=w.child_session_id
+ AND (u.source_id=w.source_id OR w.harness='opencode')
  AND ((w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
  OR (w.harness='codex' AND ((w.last_offset>0 AND u.ordinal>w.first_offset AND u.ordinal<w.last_offset)
  OR (w.last_offset=0 AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished))
      AND (u.semantics='delta' OR (u.semantics='cumulative' AND u.scope_kind='owner')))
- OR (w.harness IN ('claude','opencode') AND u.turn_id=w.turn_id AND u.scope_kind='message'
+ OR (w.harness IN ('claude','opencode') AND u.scope_kind='message'
      AND u.semantics=CASE w.harness WHEN 'claude' THEN 'cumulative' ELSE 'delta' END
      AND u.timestamp_ms>=w.timestamp_ms AND u.timestamp_ms<?2
-     AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=w.turn_id AND o.role='user' AND o.id<>w.evidence_id)
+     AND ((w.operation_id IS NOT NULL AND u.timestamp_ms<=w.finished) OR
+          (w.operation_id IS NULL AND NOT EXISTS (SELECT 1 FROM terminal t WHERE t.ev=w.evidence_id)))
+     AND EXISTS(SELECT 1 FROM owners p WHERE p.ev=w.evidence_id AND p.src=u.source_id AND p.node=u.turn_id AND p.at_ms<=u.timestamp_ms)
+     AND NOT EXISTS(SELECT 1 FROM observations next WHERE next.session_id=w.session_id AND next.role='user' AND next.id<>w.evidence_id AND next.timestamp_ms BETWEEN w.timestamp_ms AND u.timestamp_ms)
      AND NOT EXISTS (SELECT 1 FROM usage_events other WHERE other.scope_kind='message' AND other.scope_id=u.scope_id AND other.id<>u.id)))
  ORDER BY w.timestamp_ms,w.evidence_id,w.finished,w.operation_id,w.task_id,u.id`
 
@@ -313,12 +442,16 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	samples := map[string]*WorkSample{}
 	owners := map[string]*workAccumulator{}
 	requests := map[string]int{}
+	overrides := map[[3]string]bool{}
+	modelOf := map[*WorkSample]string{}
+	parentUsage := map[int]bool{}
 	for rows.Next() {
-		var scope, ev, task, agent, basis string
+		var scope, ev, task, agent, basis, model string
+		var native sql.NullInt64
 		var finished, at int64
 		var op, usage, semantics sql.NullString
 		var dur, in, cached, write, output, reason sql.NullInt64
-		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason); e != nil {
+		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason, &model, &native); e != nil {
 			return nil, e
 		}
 		if agent == "codex" && semantics.String == "cumulative" {
@@ -330,14 +463,29 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 				usage.Valid = false
 			}
 		}
-		override := s.ScopedID("port-override-v4", scope, ev)
-		var choice string
-		err := tx.QueryRowContext(ctx, "SELECT choice_id FROM attribution_overrides WHERE context_id=? AND candidate_id=?", override, s.ScopedID("port-candidate-v4", ev, task)).Scan(&choice)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+		lookup := [3]string{scope, ev, task}
+		blocked, checked := overrides[lookup]
+		if !checked {
+			var choice string
+			err := tx.QueryRowContext(ctx, "SELECT choice_id FROM attribution_overrides WHERE context_id=? AND candidate_id=?", s.ScopedID("port-override-v4", scope, ev), s.ScopedID("port-candidate-v4", ev, task)).Scan(&choice)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			blocked = err == nil && choice != task
+			overrides[lookup] = blocked
 		}
-		if err == nil && choice != task {
+		if blocked {
 			continue
+		}
+		var tokens sql.NullInt64
+		if usage.Valid {
+			tokens, e = tokenTotal(agent, in, cached, write, &output, reason, native)
+			if e != nil {
+				return nil, e
+			}
+			if model = modelName(model); model == "" {
+				model = "unknown"
+			}
 		}
 		if byTask[task] == nil {
 			out.Tasks[task] = &NativeWork{}
@@ -363,7 +511,17 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			owners[key] = accumulator(&sample.NativeWork)
 			out.Samples = append(out.Samples, sample)
 		}
-		if len(sample.Tasks) == 0 || sample.Tasks[len(sample.Tasks)-1] != task {
+		if usage.Valid {
+			if agent == "hermes" && basis == "derived-parent" {
+				parentUsage[sample.Request] = true
+			}
+			if prev := modelOf[sample]; prev != "" && prev != model {
+				modelOf[sample] = "mixed"
+			} else {
+				modelOf[sample] = model
+			}
+		}
+		if !slices.Contains(sample.Tasks, task) {
 			sample.Tasks = append(sample.Tasks, task)
 		}
 		for _, a := range []*workAccumulator{total, byTask[task], byAgent[agent], owners[key]} {
@@ -393,20 +551,12 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			}
 			if usage.Valid && !a.usage[usage.String] {
 				a.usage[usage.String] = true
-				m.TokenEvents++
-				n, err := tokenTotal(agent, in, cached, write, output)
-				if err != nil {
+				if err := m.addTokens(tokens, in, cached, write, output, reason); err != nil {
 					return nil, err
 				}
-				if n.Valid {
-					m.TokenTotals++
-					if err = addMeasured(&m.Tokens, n); err != nil {
+				if a != owners[key] {
+					if err := m.model(model).addTokens(tokens, in, cached, write, output, reason); err != nil {
 						return nil, err
-					}
-				}
-				for dest, v := range map[**int64]sql.NullInt64{&m.Input: in, &m.Cached: cached, &m.CacheWrite: write, &m.Output: output, &m.Reasoning: reason} {
-					if e = addMeasured(dest, v); e != nil {
-						return nil, e
 					}
 				}
 			}
@@ -431,11 +581,28 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 		a.metrics.Human = &sum
 	}
 	for _, s := range out.Samples {
-		if s.Operation && len(s.Tasks) > 1 {
-			out.Total.Shared++
-			out.Agents[s.Agent].Shared++
-			for _, task := range s.Tasks {
-				out.Tasks[task].Shared++
+		targets := []*NativeWork{&out.Total, out.Agents[s.Agent]}
+		for _, task := range s.Tasks {
+			targets = append(targets, out.Tasks[task])
+		}
+		for _, m := range targets {
+			if !s.Operation && s.Agent == "hermes" && !parentUsage[s.Request] {
+				m.UnallocatedParents++
+			}
+			if len(s.Tasks) > 1 {
+				if s.Operation {
+					m.Shared++
+				}
+				m.SharedUsage += s.TokenEvents
+			}
+			if s.Duration != nil {
+				name := modelOf[s]
+				if name == "" {
+					name = "unknown"
+				}
+				if e = addMeasured(&m.model(name).Duration, sql.NullInt64{Valid: true, Int64: *s.Duration}); e != nil {
+					return nil, e
+				}
 			}
 		}
 	}
@@ -445,13 +612,13 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 // Codex input has already had cached reads removed in localCodexUsage.
 // Claude input includes cache creation. Hermes records reads and writes
 // separately. Reasoning is contained in output. Never add it a second time.
-func tokenTotal(agent string, in, cached, write, output sql.NullInt64) (sql.NullInt64, error) {
+func tokenTotal(agent string, in, cached, write sql.NullInt64, output *sql.NullInt64, reason, native sql.NullInt64) (sql.NullInt64, error) {
 	var empty sql.NullInt64
-	if agent != "hermes" && agent != "codex" && agent != "claude" {
+	if agent != "hermes" && agent != "codex" && agent != "claude" && agent != "opencode" {
 		return empty, nil
 	}
-	fields := []sql.NullInt64{in, cached, output}
-	if agent == "hermes" {
+	fields := []sql.NullInt64{in, cached, *output}
+	if agent == "hermes" || agent == "opencode" {
 		fields = append(fields, write)
 	}
 	var total *int64
@@ -461,6 +628,25 @@ func tokenTotal(agent string, in, cached, write, output sql.NullInt64) (sql.Null
 		}
 		if err := addMeasured(&total, n); err != nil {
 			return empty, err
+		}
+	}
+	// OpenCode providers disagree on whether reasoning is included.
+	// Only normalize to inclusive output if the native total proves the
+	// exclusive form. Don't infer totals from overlapping categories.
+	if agent == "opencode" {
+		if !native.Valid && reason.Valid && reason.Int64 == 0 && cached.Int64 == 0 && write.Int64 == 0 {
+			return sql.NullInt64{Valid: true, Int64: *total}, nil
+		}
+		if !reason.Valid || !native.Valid {
+			return empty, nil
+		}
+		switch {
+		case native.Int64 == *total && reason.Int64 <= output.Int64:
+		case native.Int64 > *total && native.Int64-*total == reason.Int64:
+			output.Int64 += reason.Int64
+			*total = native.Int64
+		default:
+			return empty, nil
 		}
 	}
 	return sql.NullInt64{Valid: true, Int64: *total}, nil

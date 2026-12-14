@@ -1000,3 +1000,29 @@ func TestInterruptedCollectionKeepsOnlyReauthenticatedCodexPrefix(t *testing.T) 
 		})
 	}
 }
+
+func TestClaudeNativeReplyChainAcrossCollections(t *testing.T) {
+	s, path, src := fixture(t)
+	src.Harness = "claude"
+	appendLines(t, src.Path,
+		`{"type":"user","uuid":"u","timestamp":"2026-01-01T00:00:01Z","sessionId":"s","message":{"role":"user","content":"test"}}`,
+		`{"type":"assistant","uuid":"a","parentUuid":"u","timestamp":"2026-01-01T00:00:02Z","sessionId":"s","message":{"id":"msg_1","model":"claude-opus-4","stop_reason":"tool_use","role":"assistant","usage":{"input_tokens":7}}}`)
+	if _, e := Collect(context.Background(), s, src); e != nil {
+		t.Fatal(e)
+	}
+	appendLines(t, src.Path,
+		`{"type":"user","uuid":"t","parentUuid":"a","timestamp":"2026-01-01T00:00:03Z","sessionId":"s","message":{"role":"user","content":[{"type":"tool_result"}]}}`,
+		`{"type":"assistant","uuid":"b","parentUuid":"t","timestamp":"2026-01-01T00:00:04Z","sessionId":"s","message":{"id":"msg_2","model":"claude-opus-4","stop_reason":"end_turn","role":"assistant","usage":{"input_tokens":7,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"output_tokens":5}}}`)
+	if _, e := Collect(context.Background(), s, src); e != nil {
+		t.Fatal(e)
+	}
+	db, e := sql.Open("sqlite", path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	var n int
+	if e = db.QueryRow(`SELECT count(*) FROM observations a JOIN observations t ON t.turn_id=a.node_id JOIN observations b ON b.turn_id=t.node_id JOIN usage_events u ON u.turn_id=b.turn_id WHERE a.completed_ms IS NULL AND t.role='tool' AND b.completed_ms=b.timestamp_ms AND u.input_tokens=10 AND u.cache_write_tokens=3 AND u.model='claude-opus-4'`).Scan(&n); e != nil || n != 1 {
+		t.Fatal("missing reply lineage", e, n)
+	}
+}

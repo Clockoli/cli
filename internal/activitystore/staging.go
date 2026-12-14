@@ -231,7 +231,7 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 			}
 			continue
 		}
-		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET request_digest=excluded.request_digest,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE stage_observations.session_id=excluded.session_id AND stage_observations.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS, nullID(v.RequestDigest))
+		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET node_id=excluded.node_id,completed_ms=excluded.completed_ms,request_digest=excluded.request_digest,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE stage_observations.session_id=excluded.session_id AND stage_observations.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS, nullID(v.RequestDigest), nullID(v.NodeID), nullableUsageTimestamp(v.CompletedMS))
 		if writeErr != nil {
 			return errors.New("activitystore: stage observation failed")
 		}
@@ -240,7 +240,7 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 		}
 	}
 	for _, v := range b.Batch.Usage {
-		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET timestamp_ms=excluded.timestamp_ms,semantics=excluded.semantics,scope_id=excluded.scope_id,scope_kind=excluded.scope_kind,ordinal=excluded.ordinal,input_tokens=excluded.input_tokens,cached_tokens=excluded.cached_tokens,cache_write_tokens=excluded.cache_write_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens WHERE stage_usage.session_id=excluded.session_id AND stage_usage.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), nullableUsageTimestamp(v.TimestampMS), v.Semantics, v.ScopeID, v.ScopeKind, v.Ordinal, v.InputTokens, v.CachedTokens, v.CacheWriteTokens, v.OutputTokens, v.ReasoningTokens)
+		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET timestamp_ms=excluded.timestamp_ms,semantics=excluded.semantics,scope_id=excluded.scope_id,scope_kind=excluded.scope_kind,ordinal=excluded.ordinal,input_tokens=excluded.input_tokens,cached_tokens=excluded.cached_tokens,cache_write_tokens=excluded.cache_write_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,model=excluded.model,native_total=excluded.native_total WHERE stage_usage.session_id=excluded.session_id AND stage_usage.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), nullableUsageTimestamp(v.TimestampMS), v.Semantics, v.ScopeID, v.ScopeKind, v.Ordinal, v.InputTokens, v.CachedTokens, v.CacheWriteTokens, v.OutputTokens, v.ReasoningTokens, modelName(v.Model), v.NativeTotal)
 		if writeErr != nil {
 			return errors.New("activitystore: stage usage failed")
 		}
@@ -423,8 +423,8 @@ func (s *Store) PreserveHermesDateHistory(ctx context.Context, st StagedReplacem
 	for i, q := range []string{
 		`INSERT OR IGNORE INTO stage_sessions(source_id,id,started_ms,ended_ms,status) SELECT source_id,session_id,started_ms,ended_ms,status FROM source_sessions WHERE source_id=?`,
 		`INSERT OR IGNORE INTO stage_turns(source_id,id,session_id,started_ms,ended_ms,status) SELECT st.source_id,st.turn_id,t.session_id,st.started_ms,st.ended_ms,st.status FROM source_turns st JOIN turns t ON t.id=st.turn_id WHERE st.source_id=?`,
-		`INSERT OR IGNORE INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms) SELECT source_id,id,session_id,turn_id,kind,role,timestamp_ms FROM observations WHERE source_id=? AND (timestamp_ms<? OR timestamp_ms>=?)`,
-		`INSERT OR IGNORE INTO stage_usage(source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens) SELECT source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens FROM usage_events WHERE source_id=? AND (timestamp_ms IS NULL OR timestamp_ms<? OR timestamp_ms>=?)`,
+		`INSERT OR IGNORE INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms) SELECT source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms FROM observations WHERE source_id=? AND (timestamp_ms<? OR timestamp_ms>=?)`,
+		`INSERT OR IGNORE INTO stage_usage(source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens,model,native_total) SELECT source_id,id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens,model,native_total FROM usage_events WHERE source_id=? AND (timestamp_ms IS NULL OR timestamp_ms<? OR timestamp_ms>=?)`,
 	} {
 		args := []any{id}
 		if i >= 2 {
@@ -528,8 +528,8 @@ func (s *Store) promoteStage(ctx context.Context, st StagedReplacement, lo, hi i
 		`INSERT OR IGNORE INTO turns(id,session_id,started_ms,ended_ms,status) SELECT id,session_id,NULL,NULL,'unknown' FROM stage_turns WHERE source_id=?`,
 		`INSERT INTO source_sessions(source_id,session_id,started_ms,ended_ms,status) SELECT source_id,id,started_ms,ended_ms,status FROM stage_sessions WHERE source_id=?`,
 		`INSERT INTO source_turns(source_id,turn_id,started_ms,ended_ms,status) SELECT source_id,id,started_ms,ended_ms,status FROM stage_turns WHERE source_id=?`,
-		`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,request_digest) SELECT id,source_id,session_id,turn_id,kind,role,timestamp_ms,request_digest FROM stage_observations WHERE source_id=?`,
-		`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens) SELECT id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens FROM stage_usage WHERE source_id=?`,
+		`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms) SELECT id,source_id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms FROM stage_observations WHERE source_id=?`,
+		`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens,model,native_total) SELECT id,source_id,session_id,turn_id,timestamp_ms,semantics,scope_id,scope_kind,ordinal,input_tokens,cached_tokens,cache_write_tokens,output_tokens,reasoning_tokens,model,native_total FROM stage_usage WHERE source_id=?`,
 	)
 	for _, q := range queries {
 		if _, err = tx.ExecContext(ctx, q, id); err != nil {

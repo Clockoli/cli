@@ -48,7 +48,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		if independent[store.ScopedID("session", "hermes", id, op.Child)] {
 			continue
 		}
-		work = append(work, activitystore.NativeExecution{Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
+		work = append(work, activitystore.NativeExecution{Proof: hermesProof(op.Usage), Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
 	}
 	if e = store.SaveExecutions(ctx, id, cursor.Generation, requests, work); e != nil {
 		return e
@@ -65,8 +65,13 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		if parent.Partial {
 			basis = "derived-prefix"
 		}
-		for _, span := range parentOnly(parent.Start, parent.End, workers[parent.Evidence]) {
-			spans = append(spans, activitystore.InstructionSpan{Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis})
+		parts := parentOnly(parent.Start, parent.End, workers[parent.Evidence])
+		for i, span := range parts {
+			var proof *activitystore.HermesProof
+			if i == len(parts)-1 && span[1] == parent.End && !parent.Partial {
+				proof = hermesProof(parent.Usage)
+			}
+			spans = append(spans, activitystore.InstructionSpan{Proof: proof, Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis})
 		}
 	}
 	return store.SaveWindowSpans(ctx, id, cursor, spans, requests)
@@ -90,4 +95,11 @@ func parentOnly(lo, hi int64, workers [][2]int64) [][2]int64 {
 		result = append(result, [2]int64{lo, hi})
 	}
 	return result
+}
+
+func hermesProof(v *ai.HermesOwnedUsage) *activitystore.HermesProof {
+	if v == nil {
+		return nil
+	}
+	return &activitystore.HermesProof{Model: v.Model, Counters: v.Counters}
 }

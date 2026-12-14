@@ -295,17 +295,21 @@ func localOpenCodeID(id, prefix string) bool {
 }
 
 type localOpenCodeMessage struct {
-	Parent    string `json:"parentID"`
-	ID        string `json:"id"`
-	SessionID string `json:"sessionID"`
-	Role      string `json:"role"`
+	Model     optionalModel `json:"modelID"`
+	Finish    string        `json:"finish"`
+	Parent    string        `json:"parentID"`
+	ID        string        `json:"id"`
+	SessionID string        `json:"sessionID"`
+	Role      string        `json:"role"`
 	Time      struct {
-		Created int64 `json:"created"`
+		Created   int64 `json:"created"`
+		Completed int64 `json:"completed"`
 	} `json:"time"`
 	Tokens *struct {
 		Input     *int64 `json:"input"`
 		Output    *int64 `json:"output"`
 		Reasoning *int64 `json:"reasoning"`
+		Total     *int64 `json:"total"`
 		Cache     struct {
 			Read  *int64 `json:"read"`
 			Write *int64 `json:"write"`
@@ -379,6 +383,10 @@ func readLocalOpenCodeFile(ctx context.Context, source LocalActivitySource, prev
 		record = LocalActivityRecord{Offset: 0, SessionID: msg.SessionID, NativeKey: msg.ID, Kind: "message", Role: msg.Role, Timestamp: time.UnixMilli(msg.Time.Created)}
 		if msg.Role == "assistant" && len(msg.Parent) <= 256 {
 			record.TurnID = msg.Parent
+			record.Model = string(msg.Model)
+			if msg.Finish == "stop" && msg.Time.Completed >= msg.Time.Created && msg.Time.Completed <= 253402300799999 {
+				record.CompletedMS = msg.Time.Completed
+			}
 		}
 		if msg.Tokens != nil {
 			c := msg.Tokens
@@ -393,6 +401,9 @@ func readLocalOpenCodeFile(ctx context.Context, source LocalActivitySource, prev
 				// downstream stats cannot infer a universal total.
 				usage := &LocalActivityUsage{Semantics: "delta", Input: c.Input, CachedInput: c.Cache.Read, CacheWrite: c.Cache.Write, Output: c.Output, Reasoning: c.Reasoning}
 				record.Usage = usage
+				if c.Total != nil && *c.Total >= 0 {
+					record.NativeTotal = c.Total
+				}
 			}
 		}
 	}

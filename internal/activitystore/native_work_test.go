@@ -180,7 +180,7 @@ func TestNativeCodexCumulativeNeedsUniqueOwnerAndPriorSnapshot(t *testing.T) {
 		}
 	}
 	check(0)
-	if _, err := s.db.Exec(`INSERT INTO usage_events SELECT ?,source_id,session_id,NULL,99,semantics,10,20,8,2,scope_id,scope_kind,12,NULL FROM usage_events`, s.ScopedID("previous", "sample")); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,input_tokens,cached_tokens,output_tokens,reasoning_tokens,scope_id,scope_kind,ordinal,cache_write_tokens) SELECT ?,source_id,session_id,NULL,99,semantics,10,20,8,2,scope_id,scope_kind,12,NULL FROM usage_events`, s.ScopedID("previous", "sample")); err != nil {
 		t.Fatal(err)
 	}
 	check(1)
@@ -190,7 +190,7 @@ func TestNativeCodexCumulativeNeedsUniqueOwnerAndPriorSnapshot(t *testing.T) {
 	if err := s.db.QueryRow("SELECT source_id FROM usage_events LIMIT 1").Scan(&source); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO usage_events SELECT ?,source_id,session_id,turn_id,timestamp_ms,semantics,500,300,40,7,scope_id,scope_kind,20,NULL FROM usage_events WHERE ordinal=45`, s.ScopedID("usage", source, "20", "compacted", "")); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO usage_events(id,source_id,session_id,turn_id,timestamp_ms,semantics,input_tokens,cached_tokens,output_tokens,reasoning_tokens,scope_id,scope_kind,ordinal,cache_write_tokens) SELECT ?,source_id,session_id,turn_id,timestamp_ms,semantics,500,300,40,7,scope_id,scope_kind,20,NULL FROM usage_events WHERE ordinal=45`, s.ScopedID("usage", source, "20", "compacted", "")); err != nil {
 		t.Fatal(err)
 	}
 	check(1)
@@ -234,7 +234,7 @@ func TestSharedNativeWorkHasOneOwnerAndTwoTaskViews(t *testing.T) {
 		t.Fatal(e)
 	}
 	a := r.AIWork
-	if a == nil || len(a.Tasks) != 2 || a.Total.Shared != 1 || *a.Total.Duration != 1400 || *a.Total.Output != 5 || *a.Tasks[other].Human != 150 || *a.Tasks[d.TaskID].Human != 100 {
+	if a == nil || len(a.Tasks) != 2 || a.Total.Shared != 1 || a.Total.SharedUsage != 1 || a.Total.TokenEvents != 1 || *a.Total.Duration != 1400 || *a.Total.Output != 5 || *a.Tasks[other].Human != 150 || *a.Tasks[d.TaskID].Human != 100 {
 		t.Fatal("shared task report")
 	}
 	for _, m := range a.Tasks {
@@ -320,8 +320,8 @@ func TestCodexResponseUsageReplacesLegacyStreamOnReplay(t *testing.T) {
 	c, _, _ := s.Cursor(ctx, source)
 	n := int64(3)
 	span := InstructionSpan{Evidence: d.EvidenceID, Basis: "native-turn", Start: 100, End: 1500, First: 0, Last: c.Offset - 1, Responses: []CodexResponse{
-		{ID: s.ScopedID("r", "1"), Input: &n, Cached: &n, Output: &n, Reasoning: &n},
-		{ID: s.ScopedID("r", "2"), Input: &n, Cached: &n, Output: &n, Reasoning: &n}}}
+		{Model: "gpt-5", ID: s.ScopedID("r", "1"), Input: &n, Cached: &n, Output: &n, Reasoning: &n},
+		{Model: "gpt-5-mini", ID: s.ScopedID("r", "2"), Input: &n, Cached: &n, Output: &n, Reasoning: &n}}}
 	for i := 0; i < 2; i++ {
 		if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
 			t.Fatal(e)
@@ -329,6 +329,11 @@ func TestCodexResponseUsageReplacesLegacyStreamOnReplay(t *testing.T) {
 		r, e := s.TimeReport(ctx, 0, 2000)
 		if e != nil || r.AIWork == nil || r.AIWork.Total.TokenEvents != 2 || r.AIWork.Total.Timed != 1 || *r.AIWork.Total.Tokens != 18 || *r.AIWork.Total.Reasoning != 6 {
 			t.Fatalf("report: %+v %v", r.AIWork, e)
+		}
+		for _, m := range []*NativeWork{&r.AIWork.Total, r.AIWork.Tasks[d.TaskID], r.AIWork.Agents["codex"]} {
+			if len(m.Models) != 3 || *m.Models["mixed"].Duration != 1400 || *m.Models["gpt-5"].Tokens != 9 || *m.Models["gpt-5-mini"].Tokens != 9 || m.Models["gpt-5"].Duration != nil {
+				t.Fatalf("model split %+v", m)
+			}
 		}
 	}
 }
@@ -516,5 +521,116 @@ func TestWindowExtendsVerifiedWorkerResourcesWithoutReplacingParent(t *testing.T
 		if v.Operations != 2 || v.TokenEvents != 2 || v.Duration == nil || *v.Duration != 450 || v.Elapsed == nil || *v.Elapsed != 400 || v.Tokens == nil || *v.Tokens != 150 {
 			t.Fatalf("lost or duplicated resources %+v", v)
 		}
+	}
+}
+
+func TestMessageExecutionNeedsFinalAndStopsAtAnotherUser(t *testing.T) {
+	for _, agent := range []string{"claude", "opencode"} {
+		t.Run(agent, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, source, p, _ := reviewCandidateSetFixture(t)
+			b := batch(source)
+			d := p.Decisions[0]
+			d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+			p.Decisions = []ReconciliationDecision{d}
+			exec := func(q string, args ...any) {
+				if _, e := s.db.Exec(q, args...); e != nil {
+					t.Fatal(e)
+				}
+			}
+			exec("UPDATE sources SET harness=?", agent)
+			exec("UPDATE observations SET role='user'")
+			root, sid := b.Turns[0].ID, b.Sessions[0].ID
+			edge := root
+			sem, model := "delta", "gpt-5"
+			if agent == "claude" {
+				sem, model = "cumulative", "claude-opus-4"
+				first := s.ScopedID("uuid", "first")
+				edge = s.ScopedID("uuid", "tool")
+				exec("INSERT INTO turns(id,session_id,status) VALUES(?,?,'unknown'),(?,?,'unknown')", first, sid, edge, sid)
+				exec("INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,node_id) VALUES(?,?,?,?,'message','assistant',201,?),(?,?,?,?,'message','tool',211,?)", s.ScopedID("assistant", "1"), source, sid, root, first, s.ScopedID("tool", "1"), source, sid, first, edge)
+			}
+			exec("UPDATE usage_events SET turn_id=?,timestamp_ms=300,scope_kind='message',semantics=?,model=?,input_tokens=4,cached_tokens=2,cache_write_tokens=1,output_tokens=3,reasoning_tokens=2,native_total=12", edge, sem, model)
+			final := s.ScopedID("assistant", "final")
+			exec("INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms) VALUES(?,?,?,?,'message','assistant',300)", final, source, sid, edge)
+			if err := s.PublishReconciliationCandidateSet(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			work := func() *NativeWork {
+				r, e := s.TimeReport(ctx, 0, 2000)
+				if e != nil || r.AIWork == nil {
+					t.Fatalf("report %v %+v", e, r.AIWork)
+				}
+				return &r.AIWork.Total
+			}
+			m := work()
+			if m.Duration != nil || m.Unknown != 1 || m.TokenEvents != 1 {
+				t.Fatalf("running %+v", m)
+			}
+			exec("UPDATE observations SET completed_ms=401 WHERE id=?", final)
+			for i := 0; i < 2; i++ {
+				m = work()
+				if m.Duration == nil || *m.Duration != 300 || m.Timed != 1 || m.Derived != 1 || m.TokenEvents != 1 || *m.Models[model].Duration != 300 {
+					t.Fatalf("interval %+v", m)
+				}
+				if agent == "claude" && *m.Tokens != 9 || agent == "opencode" && (*m.Tokens != 12 || *m.Output != 5) {
+					t.Fatalf("categories %+v", m)
+				}
+			}
+			if agent == "opencode" {
+				exec("UPDATE usage_events SET native_total=10")
+				if m = work(); *m.Tokens != 10 || *m.Output != 3 {
+					t.Fatal("inclusive reasoning")
+				}
+				exec("UPDATE usage_events SET native_total=19")
+				if m = work(); m.Tokens != nil || m.TokenEvents != 1 {
+					t.Fatal("ambiguous total")
+				}
+			}
+			exec("INSERT INTO observations(id,source_id,session_id,kind,role,timestamp_ms) VALUES(?,?,?,'message','user',255)", s.ScopedID("user", "switch"), source, sid)
+			if m = work(); m.Duration != nil || m.TokenEvents != 0 {
+				t.Fatalf("crossed next instruction %+v", m)
+			}
+		})
+	}
+}
+
+func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	d := p.Decisions[0]
+	if _, err := s.db.Exec("UPDATE observations SET role='user';UPDATE usage_events SET semantics='cumulative',input_tokens=8,cached_tokens=9,cache_write_tokens=4,output_tokens=7,reasoning_tokens=1"); err != nil {
+		t.Fatal(err)
+	}
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	if err := s.PublishReconciliationCandidateSet(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	proof := &HermesProof{Model: "gpt-5", Counters: [5]int64{8, 9, 4, 7, 1}}
+	spans := []InstructionSpan{{Evidence: d.EvidenceID, Start: 101, End: 200, Basis: "derived-parent"}, {Evidence: d.EvidenceID, Start: 500, End: 600, Basis: "derived-parent", Proof: proof}}
+	c, _, _ := s.Cursor(ctx, source)
+	for i := 0; i < 3; i++ {
+		if i == 2 {
+			proof.Counters[1]++
+		}
+		if e := s.SaveWindowSpans(ctx, source, c, spans, map[string]string{d.EvidenceID: batch(source).Sessions[0].ID}); e != nil {
+			t.Fatal(e)
+		}
+		r, e := s.TimeReport(ctx, 0, 1000)
+		if e != nil || r.AIWork == nil {
+			t.Fatalf("%v", e)
+		}
+		m := r.AIWork.Total
+		if i == 2 {
+			if m.TokenEvents != 0 || m.UnallocatedParents != 1 {
+				t.Fatalf("changed counters %+v", m)
+			}
+		} else if m.TokenEvents != 1 || *m.Tokens != 28 || m.UnallocatedParents != 0 || *m.Duration != 199 {
+			t.Fatalf("duplicate usage %+v", m)
+		}
+	}
+	if modelName("/Users/name/model") != "" || modelName("user@host") != "" || modelName("gpt-5-private-project") != "" || modelName("anthropic/claude-sonnet-4") != "claude-sonnet-4" {
+		t.Fatal("model label privacy")
 	}
 }

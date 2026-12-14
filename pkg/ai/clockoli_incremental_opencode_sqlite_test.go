@@ -556,3 +556,20 @@ func TestOpenCodeSQLiteBoundsSchemaNamesNotDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeNativeResponseMetadata(t *testing.T) {
+	db, source := openCodeMetadataFixture(t, ocV1)
+	insertOpenCode(t, db, "INSERT INTO session VALUES('s','/private','1')")
+	for i, finish := range []string{"tool-calls", "stop"} {
+		payload := fmt.Sprintf(`{"role":"assistant","parentID":"p","modelID":"gpt-5","finish":"%s","time":{"completed":300},"tokens":{"input":10,"output":2,"total":15,"reasoning":1,"cache":{"read":2,"write":0}}}`, finish)
+		insertOpenCode(t, db, "INSERT INTO message VALUES(?,?,?,?)", fmt.Sprint("m", i), "s", 100+i, payload)
+	}
+	read, err := ReadLocalOpenCodeSQLite(context.Background(), source)
+	if err != nil || len(read.Records) != 2 {
+		t.Fatalf("read: %v", err)
+	}
+	a, b := read.Records[0], read.Records[1]
+	if a.CompletedMS != 0 || b.CompletedMS != 300 || b.NativeTotal == nil || *b.NativeTotal != 15 || b.Model != "gpt-5" || b.TurnID != "p" {
+		t.Fatalf("terminal %+v", b)
+	}
+}

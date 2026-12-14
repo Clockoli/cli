@@ -595,7 +595,11 @@ func project(store *activitystore.Store, sourceID, harness string, records []ai.
 		id := store.ScopedID("observation", sourceID, offset, kind, role)
 		if !obs[id] {
 			obs[id] = true
-			b.Observations = append(b.Observations, activitystore.Observation{ID: id, SessionID: sid, TurnID: tid, Kind: kind, Role: role, TimestampMS: timestamp})
+			var node string
+			if harness == "claude" && r.NodeID != "" && tid != "" {
+				node = store.ScopedID("turn", harness, nativeSession, r.NodeID)
+			}
+			b.Observations = append(b.Observations, activitystore.Observation{NodeID: node, CompletedMS: r.CompletedMS, ID: id, SessionID: sid, TurnID: tid, Kind: kind, Role: role, TimestampMS: timestamp})
 		}
 		if r.Usage == nil {
 			continue
@@ -617,7 +621,7 @@ func project(store *activitystore.Store, sourceID, harness string, records []ai.
 			scopeNative = nativeSession + "\x00" + r.NativeKey
 			usageID = store.ScopedID("usage-message", sourceID, nativeSession, r.NativeKey)
 		}
-		event := activitystore.UsageEvent{ID: usageID, SessionID: sid, TurnID: tid, TimestampMS: timestamp, Semantics: u.Semantics, ScopeID: store.ScopedID("usage-scope", harness, scopeKind, scopeNative), ScopeKind: scopeKind, Ordinal: r.Offset, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning}
+		event := activitystore.UsageEvent{Model: r.Model, ID: usageID, SessionID: sid, TurnID: tid, TimestampMS: timestamp, Semantics: u.Semantics, ScopeID: store.ScopedID("usage-scope", harness, scopeKind, scopeNative), ScopeKind: scopeKind, Ordinal: r.Offset, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning}
 		if index, exists := usage[usageID]; exists {
 			// Streaming message snapshots replace earlier snapshots of this
 			// identity. Equal-valued distinct offsets are not suppressed.
