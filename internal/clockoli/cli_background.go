@@ -169,6 +169,7 @@ func backgroundPlist(binary, bridge, path string, collect, match time.Duration) 
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>%s</string>
+<key>WorkingDirectory</key><string>%s</string>
 <key>ProgramArguments</key><array>
 <string>%s</string><string>attribution</string><string>background</string><string>tick</string>
 <string>--match-every</string><string>%s</string>
@@ -179,7 +180,7 @@ func backgroundPlist(binary, bridge, path string, collect, match time.Duration) 
 <key>ProcessType</key><string>Background</string>
 <key>Umask</key><integer>63</integer>
 </dict></plist>
-`, dailyLabel, esc(binary), match, esc(path), env, int(collect.Seconds()))
+`, dailyLabel, esc(filepath.Dir(binary)), esc(binary), match, esc(path), env, int(collect.Seconds()))
 }
 
 func runBackground(args []string, out, diag io.Writer) int {
@@ -303,6 +304,7 @@ type dailyMatch struct {
 // Independent bounded passes stop a busy or unavailable history from
 // starving another. Never retry a failed or uncertain call in this wake.
 func (d *dailyRun) runGroups(selected map[string]bool, missing int, run func(string) (dailyMatch, int)) bool {
+	d.Reason = ""
 	d.Groups = map[string]dailyMatch{}
 	d.Calls, d.Deferred = new(int), &missing
 	d.Cases, d.Published, d.Withheld = 0, 0, 0
@@ -336,4 +338,64 @@ func (d *dailyRun) runGroups(selected map[string]bool, missing int, run func(str
 		d.stage("matching")
 	}
 	return ok
+}
+
+// Browser I/O may take minutes. A complete JSONL source can grow during
+// that wait. Advance only changed files, using the same bounded collector
+// and retaining the full independent before/after matching checks.
+func catchUpAppends(ctx context.Context, agent string, w activityWindow, r *collectionReport) int {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var sources []ai.LocalActivitySource
+	var e error
+	switch agent {
+	case "codex":
+		sources, e = ai.LocalCodexSources(ctx)
+	case "claude":
+		sources, e = ai.LocalClaudeSources(ctx)
+	default:
+		return 0
+	}
+	if e != nil {
+		return 0
+	}
+	store, e := activitystore.OpenExistingWritable(ctx, activitystore.Options{})
+	if e != nil {
+		return 0
+	}
+	defer store.Close()
+	n := 0
+	for _, src := range sources {
+		if ctx.Err() != nil || n >= 16 {
+			break
+		}
+		id, e := store.SourceID(agent, src.Type, src.Path)
+		if e != nil {
+			continue
+		}
+		cur, ok, e := store.Cursor(ctx, id)
+		if e != nil || !ok || cur.Status != "complete" {
+			continue
+		}
+		info, e := os.Lstat(src.Path)
+		if e != nil || !info.Mode().IsRegular() || info.Size() <= cur.SourceSize || info.Size() > automaticNativeMappingSourceLimit {
+			continue
+		}
+		o, e := activitycollect.CollectDateRange(ctx, store, src, w.Start, w.End)
+		n++
+		for i := range r.Harnesses {
+			item := &r.Harnesses[i]
+			if item.Harness != agent {
+				continue
+			}
+			item.Observations += o.Observations
+			item.UsageEvents += o.UsageEvents
+			if e != nil || o.Status != "complete" {
+				item.State = "partial"
+				item.ErrorCode = o.ErrorCode
+				r.State = "partial"
+			}
+		}
+	}
+	return n
 }

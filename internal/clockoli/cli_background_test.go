@@ -59,7 +59,7 @@ func TestBackgroundLockReleasedAfterExit(t *testing.T) {
 }
 func TestBackgroundPlistIsExplicitAndEscaped(t *testing.T) {
 	v := backgroundPlist("/private/a&b", "/private/x<y/bridge", "/bin", 5*time.Minute, 15*time.Minute)
-	for _, word := range []string{"a&amp;b", "x&lt;y", "StartInterval", "300", "15m0s", "RunAtLoad", "tick"} {
+	for _, word := range []string{"a&amp;b", "<key>WorkingDirectory</key><string>/private</string>", "x&lt;y", "StartInterval", "300", "15m0s", "RunAtLoad", "tick"} {
 		if !strings.Contains(v, word) {
 			t.Fatal(word)
 		}
@@ -140,5 +140,51 @@ func TestBackgroundGroupsPartitionAllEligibleAgents(t *testing.T) {
 	}
 	if !d.runGroups(map[string]bool{"codex": true}, 0, func(agent string) (dailyMatch, int) { return dailyMatch{Calls: new(int)}, 0 }) || d.Calls == nil || *d.Calls != 0 || d.Cases != 0 || d.Published != 0 || d.Partial {
 		t.Fatal("idle replay")
+	}
+}
+
+func TestDailyCatchUpAfterBrowserWait(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "claude"))
+	consent, _ := attributionConsentPath()
+	if _, e := attributionHistoryConsent(consent, true); e != nil {
+		t.Fatal(e)
+	}
+	if e := attributionPrivateDefaults(consent); e != nil {
+		t.Fatal(e)
+	}
+	dir := filepath.Join(home, "codex", "sessions")
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	path := filepath.Join(dir, "local.jsonl")
+	meta := "{\"type\":\"session_meta\",\"payload\":{\"id\":\"test\"}}\n"
+	line := "{\"type\":\"response_item\",\"timestamp\":\"2026-10-01T10:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n"
+	if e := os.WriteFile(path, []byte(meta+line), 0600); e != nil {
+		t.Fatal(e)
+	}
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	w := activityWindow{start, start.Add(24 * time.Hour)}
+	var out strings.Builder
+	if runPersistentCollect([]string{"collect", "--activity-start-utc", start.Format(time.RFC3339), "--activity-end-utc", w.End.Format(time.RFC3339)}, &out, &out) != 0 {
+		t.Fatal(out.String())
+	}
+	f, e := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = f.WriteString(line); e != nil {
+		t.Fatal(e)
+	}
+	f.Close()
+	r := collectionReport{Harnesses: []collectionHarness{{Harness: "codex", State: "complete", Sources: 1}}}
+	if n := catchUpAppends(context.Background(), "codex", w, &r); n != 1 || r.Harnesses[0].Observations != 1 {
+		t.Fatalf("missed append %d %+v", n, r)
+	}
+	if n := catchUpAppends(context.Background(), "codex", w, &r); n != 0 || r.Harnesses[0].Observations != 1 {
+		t.Fatal("repeated append")
 	}
 }

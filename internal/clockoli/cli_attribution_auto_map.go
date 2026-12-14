@@ -278,6 +278,18 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				attemptedSingleCodex++
 			}
 			entry, partial, e := automaticMapReadIncrement(ctx, root, source, info, &remaining)
+			// A single isolated Codex file can need a second 32 MiB page
+			// and an extra proof page. Stay inside the original byte/deadline
+			// budgets, and only admit a verified complete EOF.
+			if len(allowed) == 1 && source.Harness == "codex" && limit == 1 && len(bounds) == 2 && remaining > 32<<20 {
+				for page := 1; page < 4 && partial && e == nil && remaining > 0 && ctx.Err() == nil; page++ {
+					before := remaining
+					entry, partial, e = automaticMapReadIncrement(ctx, root, source, info, &remaining)
+					if remaining >= before {
+						break
+					}
+				}
+			}
 			if e != nil {
 				if errors.Is(e, context.DeadlineExceeded) {
 					return deadlineSelection()

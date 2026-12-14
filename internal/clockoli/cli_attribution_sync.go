@@ -281,6 +281,8 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			}
 			return 0
 		}
+		d.Cases, d.Published, d.Withheld = 0, 0, 0
+		d.Calls, d.Deferred, d.Groups = nil, nil, nil
 		d.Reason = "bridge_pending"
 		d.stage("waiting")
 	}
@@ -330,6 +332,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		d.stage("matching")
 		ok := d.runGroups(selected, deferred, func(agent string) (dailyMatch, int) {
 			var buf bytes.Buffer
+			catchUpAppends(context.Background(), agent, window, &report)
 			// Pass the ordinary automatic selector a complete harness. Never
 			// narrow to a session, a particular task, or a diagnostic inventory.
 			rc := runAutomaticAttributionSyncSelected(transport, path, report, map[string]bool{agent: true}, 0, &buf, diag)
@@ -349,7 +352,9 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		// Never replace a historical export just because an interrupted pass
 		// has not revalidated its sources yet.
 		if _, e := publishCalendarAt(transport, now, d.Partial); e != nil {
-			d.Reason = "export_unavailable"
+			if d.Reason == "" {
+				d.Reason = "export_unavailable"
+			}
 			d.Phase = "partial"
 			d.Partial = true
 			return 1

@@ -429,3 +429,9 @@ The local status includes each selected agent's last matching result.
 A missing call count means the result is uncertain. A completed browser
 reply older than 15 minutes requires a new challenge before matching.
 Calendar freshness is independent of that input check.
+
+The login job starts in the CLI executable directory so the provider's
+isolated temporary workspace remains outside the launch directory. After
+the browser responds, a bounded second check catches JSONL appends during
+the wait. A transcript that changes again during preparation or publication
+can still defer. Pending provider receipts must remain in place.
