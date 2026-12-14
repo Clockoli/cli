@@ -267,7 +267,7 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 			// A concurrent write can invalidate the attempted read even when every
 			// committed byte remains intact. Retry once, then independently authenticate
 			// the old EOF before keeping it visible. Never trust a failed reader's cursor.
-			if windowed && exists && source.Harness == "codex" && failureCode(readErr) == "io" && previous.Status == "complete" && previous.Offset > 0 && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" {
+			if exists && source.Harness == "codex" && failureCode(readErr) == "io" && previous.Status == "complete" && previous.Offset > 0 && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" {
 				if attempt == 0 && ctx.Err() == nil {
 					continue
 				}
@@ -388,12 +388,15 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if err = project(store, sourceID, source.Harness, read.Records, &batch); err != nil {
 			return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
 		}
+		// Preparation can observe another append after scheduled collection.
+		// The exact same proof is required in both paths. The date window only
+		// controls the rows collected, never the validity of a prior prefix.
 		// A partial last line adds no evidence. Keep the prior complete cursor,
 		// record the failed scan independently and retry this suffix on the next wake.
-		if windowed && source.Harness == "codex" && exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
+		if source.Harness == "codex" && exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
 			return deferredCodexAppend(ctx, store, sourceID, previous, code, readErr)
 		}
-		if windowed && source.Harness == "codex" && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
+		if source.Harness == "codex" && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
 			previous.SourceIdentity != "" && previous.Offset == previous.SourceSize && status == "complete" &&
 			next.Offset == next.SourceSize && next.Offset > previous.Offset {
 			e = store.ApplyVerifiedCodexAppend(ctx, batch)
