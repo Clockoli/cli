@@ -264,6 +264,9 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	}
 	withheld := 0
 	for sourceID := range sourceHashes {
+		if operation != nil && operation.Direct {
+			break
+		}
 		prior, err := store.ListCurrentReconciliationPublications(ctx, sourceID, scope, input.AlgorithmVersion, model, portPromptVersion)
 		if err != nil {
 			return fail(err)

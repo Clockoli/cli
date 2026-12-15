@@ -26,6 +26,8 @@ import (
 // Config requires the existing, frozen Python source index and authorized
 // source inventory. Build does not ingest arbitrary native sources or labels.
 type Config struct {
+	// Optional, private in-memory projection keyed by the native event alias.
+	Actions                                                                                       map[string]string
 	SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
 	HermesLive                                                                                    bool
 }
@@ -340,6 +342,11 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		}
 		parts, partial := Chunks(clean, 32, 650)
 		alias := DigestAlias(aliasKey, "E", eid)
+		if c.Actions != nil && s.Agent == "codex" && len(c.Actions) < 128 {
+			if u := actionLink(text); u != "" {
+				c.Actions[alias] = u
+			}
+		}
 		logical := s.Lineage
 		if logical == "" {
 			logical = s.ID

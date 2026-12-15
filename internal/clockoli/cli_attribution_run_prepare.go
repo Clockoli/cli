@@ -225,6 +225,17 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 		return "", err
 	}
 	h.Write(b)
+	if operation != nil {
+		for _, entry := range inventory {
+			if entry.Agent == "codex" {
+				h.Write([]byte("actions-context-v1"))
+				break
+			}
+		}
+		if operation.Direct {
+			h.Write([]byte("direct-only-v1"))
+		}
+	}
 	if pinned := snapshot.PinnedTask(); pinned != nil {
 		raw, err := json.Marshal(pinned)
 		if err != nil {

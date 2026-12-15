@@ -25,6 +25,11 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 	if c.MatchingPolicy != attributionparity.GeneralLexicalPolicy {
 		return out
 	}
+	if c.sealed != nil && operation != nil && c.StorageLogin != "" {
+		out.DirectOnly = operation.Direct
+		out.Actions = map[string]string{}
+		out.ConfirmRun = githubRunLookup(ctx, c.StorageLogin)
+	}
 	scope := s.ScopedID("clockoli-time-scope", c.Destination, c.StorageLogin, c.ActorKind, c.ActorID)
 	tasks := map[string]string{}
 	for _, r := range snap.CatalogRecords() {

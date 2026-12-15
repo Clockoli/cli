@@ -165,7 +165,7 @@ type stableReplay struct {
 }
 
 func (p *attributionRunPublication) newReplay(ctx context.Context, prepared AttributionRunPrepared) *stableReplay {
-	if !p.automatic || p.input.AlgorithmVersion != generalLexicalAlgorithmVersion || p.model == "synthetic-test" {
+	if operation != nil && operation.Direct || !p.automatic || p.input.AlgorithmVersion != generalLexicalAlgorithmVersion || p.model == "synthetic-test" {
 		return nil
 	}
 	current, err := readRequestIndex(ctx, prepared.Workspace)
@@ -240,7 +240,12 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 		}
 		key := activitystore.ReconciliationCandidateSet{ScopeID: p.input.ScopeID, ScopeRevision: p.input.ScopeRevision, ModelID: p.model, PromptVersion: p.input.PromptVersion, AlgorithmVersion: p.input.AlgorithmVersion, SourceID: ev.SourceID, SourceCursor: ev.Cursor, EvidenceID: ev.ID, ContextID: ix.Batch.ContextID}
 		predecessor := directivePredecessor(key.AlgorithmVersion, ix.Policy)
-		if predecessor {
+		// A completed Codex request can outlive its materialized decision:
+		// the append trigger can drop a stale cursor before reassessment.
+		// Retain only the original owner with the verified source prefix,
+		// identical instruction/dependencies and current task revisions.
+		recoverPrefix := predecessor && r.current[alias].Agent == "codex" && entry.SourceSize < ev.Cursor.Offset && len(decision.SelectedTaskIDs) > 0
+		if predecessor && !recoverPrefix {
 			// Only a still-live original publication may be retained. Never
 			// replace a v7 decision, including a retirement. A negative case
 			// additionally requires the exact same current options and input.
@@ -248,6 +253,22 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 			if !present || cur.ExpectedVersion != 0 || keys[alias] == "" || len(decision.SelectedTaskIDs) == 0 && entry.Key != keys[alias] {
 				continue
 			}
+		}
+		if recoverPrefix {
+			ver, err := p.store.ReconciliationCandidateSetVersion(ctx, key)
+			if err != nil {
+				continue
+			}
+			if ver > 0 {
+				// A newer linked publication, retirement or manual decision
+				// takes precedence. Unrelated evidence rejects only tasks
+				// actually offered, checked again in superseded below.
+				if _, _, ok := p.store.ReplayOwner(ctx, key); !ok {
+					continue
+				}
+			}
+		}
+		if predecessor {
 			key.AlgorithmVersion = ix.Policy
 		}
 		version, owner, valid := p.store.ReplayOwner(ctx, key)
@@ -286,7 +307,7 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 				row.Outcome = "linked"
 			}
 			row.ID = p.store.ScopedID("port-decision-v4", row.ContextID, row.TaskID, row.CandidateSetID, strconv.FormatInt(row.TaskRevision, 10), strconv.FormatInt(row.ScopeRevision, 10), ev.Cursor.Fingerprint, row.Outcome, strings.Join(row.Links, "\x00"), row.InvocationID)
-			if predecessor {
+			if predecessor && !recoverPrefix {
 				// Exact read-back checks the current complete source cursor,
 				// authorized scope, task revisions and every linked task.
 				stored, ok, err := p.store.ReconciliationDecision(ctx, row)

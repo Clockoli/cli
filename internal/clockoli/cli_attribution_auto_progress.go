@@ -216,6 +216,11 @@ func (p *automaticProgress) name(e attributionsource.Entry) (string, error) {
 		native = ""
 	} // verified complete source cursor binds the single native session
 	identity := []string{p.context, e.Agent, e.SourcePath, native, fingerprint}
+	// Only scheduled passes can verify run links. A manual/no-lookup
+	// completion cannot consume the scheduled opportunity.
+	if e.Agent == "codex" && operation != nil {
+		identity = append(identity, "actions-context-v1")
+	}
 	if e.Agent == "claude" {
 		identity = append(identity, "claude-physical-identity-v2")
 	}

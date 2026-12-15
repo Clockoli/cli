@@ -130,6 +130,10 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 				priority[path] = operation.fresh[id]
 			}
 		}
+		if operation != nil && operation.Direct && len(operation.fresh) > 0 && priority[path] == 0 {
+			deferred++
+			continue
+		}
 		modified[path] = info.ModTime().UnixNano()
 		sources = append(sources, source)
 	}
@@ -156,6 +160,10 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		}
 		recent = first[:min(len(first), 4)]
 		operation.Missed += len(priority)
+	} else if operation != nil && operation.responsive && len(recent) > 1 {
+		// A publication can end this pass early. Return promptly for
+		// the remaining recent sources even if no files change again.
+		operation.moreRecent = true
 	}
 	for attempt := 0; len(sources) > 0 && attempt < maxAttempts && time.Now().Before(deadline); attempt++ {
 		// Advance only the attempted source. A provider stop must leave
@@ -232,7 +240,7 @@ func recentCodexPeers(root string, sources []ai.LocalActivitySource, modified ma
 			break
 		}
 		var position automaticCodexPosition
-		if automaticMapLoad(automaticMapStatePath(root, "codex-recent-slot\x00"+source.Path), &position) != nil || mtime <= position.LastModTimeNS {
+		if automaticMapLoad(automaticMapStatePath(root, "codex-recent-slot-actions-v1\x00"+source.Path), &position) != nil || mtime <= position.LastModTimeNS {
 			continue
 		}
 		last[source.Path] = position.LastModTimeNS
@@ -248,7 +256,7 @@ func takeRecentSlot(root, source string, mtime int64) bool {
 	if mtime <= 0 || automaticMapRoot(root) != nil {
 		return false
 	}
-	path := automaticMapStatePath(root, "codex-recent-slot\x00"+source)
+	path := automaticMapStatePath(root, "codex-recent-slot-actions-v1\x00"+source)
 	var last automaticCodexPosition
 	if automaticMapLoad(path, &last) != nil || mtime <= last.LastModTimeNS {
 		return false

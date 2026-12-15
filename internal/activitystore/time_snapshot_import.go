@@ -263,12 +263,13 @@ func (s *Store) ImportClockoliSnapshot(ctx context.Context, scope TimeImportScop
 		}
 	}
 	// The scope revision also advances for unrelated timer records. Carry
-	// only complete, still-authorized semantic decisions. The current task
+	// only complete, still-authorized model or explicit decisions. The current task
 	// revision and source proof remain mandatory at read and publish time.
 	if changed && snapshot.Completeness == clockolitime.Complete && last == "complete" {
 		_, err = tx.ExecContext(ctx, `UPDATE reconciliation_decisions AS d SET scope_revision=?1
         WHERE d.scope_id=?2 AND d.scope_revision=?3 AND d.prompt_version='python-port-batch-v4'
-        AND d.invocation_id IS NOT NULL AND EXISTS(SELECT 1 FROM `+authorizedTaskIDs+` t JOIN attribution_tasks a ON a.id=t.task_id
+        AND (d.invocation_id IS NOT NULL OR (d.category='explicit' AND d.outcome='linked'))
+        AND EXISTS(SELECT 1 FROM `+authorizedTaskIDs+` t JOIN attribution_tasks a ON a.id=t.task_id
         WHERE t.scope_id=?2 AND t.task_id=d.task_id AND a.revision=d.task_revision)
         AND EXISTS (SELECT 1 FROM reconciliation_publications p WHERE p.scope_id=d.scope_id AND p.evidence_id=d.evidence_id AND p.source_id=d.source_id AND p.context_id=d.context_id AND p.candidate_set_id=d.candidate_set_id AND p.retired=0)`, next, scopeID, rev)
 		if err != nil {

@@ -162,7 +162,11 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 	if live {
 		buildattributioncorpus = attributioncorpus.Build
 	}
-	if _, err := buildattributioncorpus(ctx, attributioncorpus.Config{HermesLive: live,
+	var actions map[string]string
+	if automatic && len(history) == 1 && history[0].ConfirmRun != nil {
+		actions = history[0].Actions
+	}
+	if _, err := buildattributioncorpus(ctx, attributioncorpus.Config{HermesLive: live, Actions: actions,
 		SourceIndex: index, Inventory: *sourceMap, HermesState: *state,
 		IdentityKey: *idKey, AliasKey: *aliasKey, Output: corpus, CohortStartUTC: *cohortStart, CutoffUTC: *cutoff,
 	}); err != nil {

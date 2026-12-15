@@ -402,9 +402,20 @@ First grant history and authenticated Codex inference consent with
 private bridge folder in the extension. Enable a per-user login job with
 `clockoli attribution background enable`. This uses the installed executable
 and Codex on the current PATH. It does not store credentials. The job runs
-at login and wakes every five minutes. Each wake collects all four histories.
-Every fifteen minutes it also requests a complete browser snapshot, runs the
-existing bounded incremental matcher and refreshes the local calendar.
+at login and wakes every minute. Each wake collects all four histories.
+With the default three-minute matching interval, new evidence can trigger a
+direct-only pass before the next model batch. These passes neither invoke
+the provider nor complete semantic progress. The job publishes completed
+groups promptly, skips idle matching and checks for catalog changes or
+deferred work every fifteen minutes. A busy job never overlaps the next wake.
+Background matching uses one current browser proof across agent groups.
+The previous local catalog digest can avoid processing unchanged groups.
+A digest cannot establish continued authorization. A due check can queue the
+next challenge while collecting. No CLI access to the time repository is needed.
+A bare GitHub Actions run or job link in a Codex turn requires an adjacent
+verified PR and a unique matching pull request in the run metadata. This
+optional lookup uses read-only gh API calls under the same GitHub login.
+Missing or ambiguous evidence gives no deterministic association.
 Unavailable Chrome leaves the request pending. Bring Chrome back and restore
 folder access if requested. The next wake can resume the request. An OS file
 lock excludes concurrent sync passes. Partial means coverage can be incomplete.

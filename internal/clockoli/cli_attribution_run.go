@@ -394,6 +394,10 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 			return 1
 		}
 	}
+	if automatic && operation != nil && operation.Direct && len(cases) > 0 {
+		attributionRunReport(out, "partial", 0, fingerprint, 0, 0)
+		return 1
+	}
 	if len(cases) > 128 {
 		fmt.Fprintln(diag, "Prepared request exceeds durable batch capacity")
 		attributionRunReport(out, "partial", len(cases), fingerprint, 0, 0)

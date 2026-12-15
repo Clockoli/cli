@@ -322,7 +322,10 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 		key := "hermes\x00" + state
 		batches, extra, selectErr := automaticHermesEntries(context.Background(), state, c.prepare, progress)
 		if selectErr == nil {
-			for _, entries := range batches {
+			for batchNumber, entries := range batches {
+				if operation != nil && operation.responsive && batchNumber > 0 {
+					return automaticIdleDeferredSyncReport(out, deferred+extra, "sources_deferred_retryable")
+				}
 				single := batch
 				single.selected = map[string]bool{"hermes": true}
 				single.sqliteEntries = entries
@@ -710,6 +713,14 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 			return automaticIdleDeferredSyncReport(out, deferred, "sources_deferred_retryable")
 		}
 		return attributionRunReport(out, "complete", 0, "", 0, 0)
+	}
+	// A direct-only pass never seals a source as semantically complete.
+	if operation != nil && operation.Direct && report["state"] == "complete" {
+		report["state"] = "partial"
+		report["reason"] = "sources_deferred_retryable"
+		report["deferred_sources"] = max(deferred, 0) + len(inventory)
+		_ = json.NewEncoder(out).Encode(report)
+		return 1
 	}
 	if report["state"] != "complete" {
 		_, _ = out.Write(result.Bytes())

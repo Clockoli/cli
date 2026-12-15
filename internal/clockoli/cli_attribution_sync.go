@@ -221,6 +221,8 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	defer lock.Close()
 	matchNow := true
 	wait := attributionBridgeWait
+	var previousCollection int64
+	var changed map[string]bool
 	if d != nil {
 		if d.read() != nil {
 			fmt.Fprintln(diag, "Invalid background state")
@@ -228,12 +230,17 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		now := time.Now()
 		matchNow = d.due(now)
+		previousCollection = d.Collection
+		d.Direct = false
 		// A pending nonce survives the timeout. Recheck the same handshake on
 		// each wake without adding another three minutes to collection cadence.
 		if d.Phase == "waiting" && d.Retry && d.Finished > 0 {
 			wait = min(wait, 20*time.Second)
 		}
-		operation = &syncOperation{Started: now.UnixMilli()}
+		operation = &syncOperation{Started: now.UnixMilli(), responsive: d.interval <= 5*time.Minute}
+		if operation.responsive {
+			wait = min(wait, 65*time.Second)
+		}
 		if d.CompletionSince == 0 {
 			d.CompletionSince = d.Matching
 		}
@@ -241,12 +248,17 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		// Collection-only wakes must not repeat a previous pass's charges.
 		d.Cases, d.Published, d.Withheld = 0, 0, 0
 		d.Calls, d.Deferred, d.Groups = new(int), nil, nil
-		if matchNow {
+		if matchNow && !operation.responsive {
 			d.ScheduledMatch = d.Started
 		}
 		d.Finished = 0
 		d.Retry = matchNow
 		d.stage("collecting")
+		// Overlap a known-due challenge with collection. It grants no
+		// authority and its failure must never stop local ingestion.
+		if operation.responsive && matchNow && (len(d.Pending) > 0 || d.maintenanceDue() || d.Reason == "bridge_pending") {
+			clockolitime.PrefetchBridgeRequest()
+		}
 		defer func() {
 			if d.Phase == "collecting" || d.Phase == "matching" {
 				d.Phase = "failed"
@@ -291,10 +303,27 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
 	if d != nil {
+		priorSources := d.Sources
 		d.Sources = report.Harnesses
 		d.Collection = time.Now().UnixMilli()
 		operation.Collected = d.Collection
 		d.Partial = d.Partial || report.State != "complete"
+		if operation.responsive {
+			changed = d.recordChanges(report.Harnesses, priorSources)
+			operation.completions(filepath.Join(d.root, "activity.sqlite"), previousCollection)
+			if operation.Fresh > 0 {
+				changed["codex"] = true
+				d.Pending["codex"] = true
+			}
+			// Retry interrupted work promptly, without advancing the model
+			// deadline or using the provider on a deterministic-only wake.
+			matchNow, d.Direct = d.planFast(matchNow, changed)
+			operation.Direct = d.Direct
+			if matchNow && !d.Direct {
+				d.ScheduledMatch = d.Started
+			}
+			d.Retry = matchNow
+		}
 		if !matchNow {
 			d.Phase = "collected"
 			_, err = out.Write(collected.Bytes())
@@ -356,7 +385,25 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
 		}
 		operation.Bridge = time.Now().UnixMilli()
-		operation.completions(filepath.Join(d.root, "activity.sqlite"), d.CompletionSince)
+		if !d.Direct || len(operation.fresh) == 0 {
+			operation.completions(filepath.Join(d.root, "activity.sqlite"), d.CompletionSince)
+		}
+		if operation.responsive {
+			signature := catalogSignature(transport)
+			maintenance := d.maintenanceDue() || signature == "" || signature != d.Catalog
+			if !maintenance || d.Direct {
+				d.Partial = true
+				for agent := range selected {
+					if !d.Pending[agent] || d.Direct && len(changed) > 0 && !changed[agent] {
+						delete(selected, agent)
+					}
+				}
+			}
+			if !d.Direct && maintenance {
+				d.Catalog = signature
+				d.Maintenance = d.Started
+			}
+		}
 		d.Reason = ""
 		d.stage("matching")
 		ok := d.runGroups(selected, deferred, func(agent string) (dailyMatch, int) {
@@ -371,7 +418,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			}
 			// Publish verified fresh Codex work before independent historical
 			// groups. The final projection still runs, even if this one fails.
-			if agent == "codex" && operation.Fresh > 0 && pass.Published > 0 && len(selected) > 1 && (rc == 0 || pass.Reason == "sources_deferred_retryable") {
+			if (operation.Fresh > 0 || operation.responsive) && pass.Published > 0 && len(selected) > 1 && (rc == 0 || pass.Reason == "sources_deferred_retryable") {
 				at := time.Now()
 				if _, e := publishCalendarAt(transport, at, true); e == nil {
 					d.Publication = at.UnixMilli()
@@ -385,9 +432,11 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		if !ok {
 			return 1
 		}
-		d.Partial = d.Partial || report.State != "complete" || !d.ResponsesReady
+		d.Partial = d.Partial || report.State != "complete" || !d.ResponsesReady || d.Direct || len(selected) < 4
 		now := time.Now()
-		d.Matching = now.UnixMilli()
+		if !d.Direct {
+			d.Matching = now.UnixMilli()
+		}
 		// Never replace a historical export just because an interrupted pass
 		// has not revalidated its sources yet.
 		if _, e := publishCalendarAt(transport, now, d.Partial); e != nil {
@@ -403,7 +452,21 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		// A source that changed before admission or lost its queue slot gets
 		// another opportunity on the next collection wake, not a full interval later.
 		d.Retry = operation.Missed > 0 || d.Groups["codex"].Reason == "source_selection_changed"
-		if !d.Retry {
+		if operation.responsive {
+			if !d.Direct {
+				for name, g := range d.Groups {
+					if g.State == "complete" || g.Reason == "sources_deferred_retryable" {
+						if name != "codex" || !d.Retry && !operation.moreRecent {
+							delete(d.Pending, name)
+						}
+					}
+				}
+			}
+			if d.Retry || operation.moreRecent {
+				d.Pending["codex"] = true
+			}
+		}
+		if !d.Retry && !d.Direct {
 			d.CompletionSince = d.Started
 		}
 		d.Phase = "ready"

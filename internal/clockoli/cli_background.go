@@ -25,7 +25,7 @@ import (
 )
 
 const dailyLabel = "com.clockoli.attribution"
-const defaults = "Usage: clockoli attribution background enable [--collect-every 5m] [--match-every 15m] | disable | status"
+const defaults = "Usage: clockoli attribution background enable [--collect-every 1m] [--match-every 3m] | disable | status"
 
 // Only timestamps, a closed set of states and scope travel through the
 // calendar folder. Never write errors, command lines or native identities.
@@ -41,6 +41,10 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
+	Pending     map[string]bool `json:"pending_agents,omitempty"`
+	Catalog     string          `json:"catalog_digest,omitempty"`
+	Maintenance int64           `json:"maintenance_ms,omitempty"`
+	Direct      bool            `json:"direct_only,omitempty"`
 	dailyHealth
 	Groups          map[string]dailyMatch `json:"groups,omitempty"`
 	Sources         []collectionHarness   `json:"sources,omitempty"`
@@ -196,8 +200,8 @@ func runBackground(args []string, out, diag io.Writer) int {
 	}
 	flags := flag.NewFlagSet("background", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	collect := flags.Duration("collect-every", 5*time.Minute, "")
-	match := flags.Duration("match-every", 15*time.Minute, "")
+	collect := flags.Duration("collect-every", time.Minute, "")
+	match := flags.Duration("match-every", 3*time.Minute, "")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") {
 		fmt.Fprintln(diag, defaults)
 		return 2

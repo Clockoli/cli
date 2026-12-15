@@ -384,7 +384,20 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 				return nil, nil, e
 			}
 		}
+		if len(history) == 1 {
+			verifiedActionOffers(records, offers, tasks, history[0])
+		}
 		boundGeneralOffers(offers)
+		if len(history) == 1 && history[0].DirectOnly {
+			for alias, options := range offers {
+				for _, option := range options {
+					if option.(map[string]any)["status"] != "deterministic" {
+						delete(offers, alias)
+						break
+					}
+				}
+			}
+		}
 		counts["eligible_pairs"], counts["model_pairs"], counts["deterministic_pairs"] = 0, 0, 0
 		for _, byTask := range offers {
 			for _, raw := range byTask {

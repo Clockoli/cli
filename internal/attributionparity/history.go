@@ -12,6 +12,9 @@ import (
 // Tasks contains prior verified decisions by activity alias, never expected
 // answers. Groups maps selected native sources to unbranched conversations.
 type ContinuationContext struct {
+	DirectOnly bool
+	Actions    map[string]string
+	ConfirmRun func(runURL, taskURL string) string
 	Tasks      map[string]string
 	Contextual map[string]bool
 	Groups     map[string]string

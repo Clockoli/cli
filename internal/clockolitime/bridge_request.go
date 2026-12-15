@@ -198,6 +198,26 @@ func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, inter
 	if ctx == nil || ctx.Err() != nil || runtime.GOOS == "windows" || !filepath.IsAbs(bridgePath) || filepath.Clean(bridgePath) != bridgePath || filepath.Base(bridgePath) != "bridge" || interval <= 0 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
+	return withExplicitBridge(bridgePath, func(bridge *os.Root) (TransportSnapshot, error) {
+		return awaitBridgeReady(ctx, bridge, bridgePath, interval)
+	})
+}
+
+// PrefetchBridgeRequest only queues or resumes the usual request for an
+// explicitly configured local bridge. AwaitBridgeTransport still owns all
+// nonce, scope and integrity checks, and is the only consumer of the reply.
+func PrefetchBridgeRequest() {
+	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
+	if runtime.GOOS == "windows" || !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != "bridge" {
+		return
+	}
+	_, _ = withExplicitBridge(path, func(b *os.Root) (TransportSnapshot, error) {
+		_, _, e := bridgePendingRequest(b)
+		return TransportSnapshot{}, e
+	})
+}
+
+func withExplicitBridge(bridgePath string, fn func(*os.Root) (TransportSnapshot, error)) (TransportSnapshot, error) {
 	parent, err := authorizedRoot(filepath.Dir(bridgePath))
 	if err != nil {
 		return TransportSnapshot{}, errBridgeRequest
@@ -216,7 +236,7 @@ func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, inter
 	if err != nil || info.Mode().Perm() != 0700 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
-	return awaitBridgeReady(ctx, bridge, bridgePath, interval)
+	return fn(bridge)
 }
 
 func awaitBridgeReady(ctx context.Context, bridge *os.Root, bridgePath string, interval time.Duration) (TransportSnapshot, error) {

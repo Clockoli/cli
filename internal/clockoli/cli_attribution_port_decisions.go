@@ -152,7 +152,7 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 	}
 	deterministic := map[string]map[string]bool{}
 	for _, d := range trace.Deterministic {
-		if d.Kind != "direct_implementation" && d.Kind != "direct_review_or_investigation" {
+		if d.Kind != "direct_implementation" && d.Kind != "direct_review_or_investigation" && d.Kind != "verified_actions_run" {
 			return nil, portTranslationError()
 		}
 		if trace.Offers[d.Activity][d.Task].Status != "deterministic" || !catalog[d.Task] {
