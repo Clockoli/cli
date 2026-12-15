@@ -523,11 +523,22 @@ func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *L
 			return nil
 		}
 	}
+	// Newer Hermes stores review, title and compression calls in the
+	// same billing table but outside the session counters. Only the main
+	// stream can corroborate those counters. Older schemas lack task.
+	var hasTask bool
+	if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_model_usage') WHERE name='task')").Scan(&hasTask) != nil {
+		return nil
+	}
+	filter := ""
+	if hasTask {
+		filter = " AND b.task=''"
+	}
 	var v HermesOwnedUsage
 	n := &v.Counters
 	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN count(DISTINCT b.model)=1 AND max(octet_length(b.model))<=128 THEN min(b.model) ELSE '' END,
         s.input_tokens,s.cache_read_tokens,s.cache_write_tokens,s.output_tokens,s.reasoning_tokens
-        FROM sessions s JOIN session_model_usage b ON b.session_id=s.id WHERE s.id=?1
+        FROM sessions s JOIN session_model_usage b ON b.session_id=s.id WHERE s.id=?1`+filter+`
         GROUP BY s.id HAVING sum(b.api_call_count)=s.api_call_count AND s.api_call_count>0
         AND sum(b.input_tokens)=s.input_tokens AND sum(b.output_tokens)=s.output_tokens
         AND sum(b.cache_read_tokens)=s.cache_read_tokens AND sum(b.cache_write_tokens)=s.cache_write_tokens

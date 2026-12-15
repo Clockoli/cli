@@ -288,4 +288,14 @@ func TestHermesClosedParentRequiresExclusiveAndReconciledUsage(t *testing.T) {
 		}
 		exec("ROLLBACK TO changed;RELEASE changed")
 	}
+	exec("ALTER TABLE session_model_usage ADD COLUMN task TEXT NOT NULL DEFAULT ''")
+	exec("INSERT INTO session_model_usage VALUES('s','other',1,3,2,0,8,0,'background_review')")
+	if v := read(); v == nil || v.Model != "gpt-5" || v.Counters != [5]int64{6, 10, 3, 9, 4} {
+		t.Fatal("auxiliary accounting contaminated main usage")
+	}
+	exec("UPDATE session_model_usage SET input_tokens=3 WHERE task=''")
+	if read() != nil {
+		t.Fatal("background usage must not repair inconsistent totals")
+	}
+
 }
