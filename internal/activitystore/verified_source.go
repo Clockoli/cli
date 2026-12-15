@@ -9,14 +9,17 @@ import (
 )
 
 // VerifiedSourceVersion records a keyed, content-free physical file version
-// only after a complete JSONL cursor was published. The caller must use a
+// for a published cursor. A blocked replacement uses a disjoint key. The caller must use a
 // platform change counter that advances on an in-place rewrite, not mtime alone.
 // A lost or stale marker only makes the next collection slower.
 func (s *Store) VerifiedSourceVersion(ctx context.Context, sourceID string, cursor CursorState, version string) (bool, error) {
-	if !digest(sourceID) || !digest(version) || cursor.Status != "complete" || cursor.Offset != cursor.SourceSize {
+	if !digest(sourceID) || !digest(version) || (cursor.Status != "complete" && cursor.Status != "partial") || cursor.Offset != cursor.SourceSize {
 		return false, errors.New("activitystore: invalid verified source version")
 	}
 	key := s.ScopedID("verified-jsonl-source-v1", sourceID)
+	if cursor.Status == "partial" {
+		key = s.ScopedID("blocked-window-replacement-v1", sourceID, cursor.SourceIdentity, cursor.Fingerprint)
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return false, errors.New("activitystore: verified source begin failed")
@@ -51,7 +54,7 @@ func (s *Store) VerifiedSourceVersion(ctx context.Context, sourceID string, curs
 // same write lock as its marker. Crashes between source publication and here
 // fail closed; a later cursor mutation cannot make this marker match again.
 func (s *Store) RecordVerifiedSourceVersion(ctx context.Context, sourceID string, cursor CursorState, version string) error {
-	if !digest(sourceID) || !digest(version) || cursor.Status != "complete" || cursor.Offset != cursor.SourceSize || !digest(cursor.Fingerprint) {
+	if !digest(sourceID) || !digest(version) || (cursor.Status != "complete" && cursor.Status != "partial") || cursor.Offset != cursor.SourceSize || !digest(cursor.Fingerprint) {
 		return errors.New("activitystore: invalid verified source version")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -68,6 +71,9 @@ func (s *Store) RecordVerifiedSourceVersion(ctx context.Context, sourceID string
 		return errors.New("activitystore: verified source read failed")
 	}
 	key := s.ScopedID("verified-jsonl-source-v1", sourceID)
+	if cursor.Status == "partial" {
+		key = s.ScopedID("blocked-window-replacement-v1", sourceID, cursor.SourceIdentity, cursor.Fingerprint)
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_cursors(scope_id,scope_revision,timestamp_ms,evidence_id) VALUES(?,0,0,?) ON CONFLICT(scope_id) DO UPDATE SET scope_revision=0,timestamp_ms=0,evidence_id=excluded.evidence_id`, key, version); err != nil {
 		return errors.New("activitystore: verified source marker write failed")
 	}

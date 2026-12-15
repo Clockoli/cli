@@ -94,7 +94,7 @@ func automaticFilterClaudeNativeOwnership(ctx context.Context, progress *automat
 	byPath := map[string]string{}
 	unknown := false
 	checked := 0
-	remainingHashBytes := int64(64 << 20)
+
 	knownPaths := map[string]bool{}
 	for key, enabled := range allowed {
 		if !enabled || !strings.HasPrefix(key, "claude\x00") {
@@ -154,6 +154,7 @@ func automaticFilterClaudeNativeOwnership(ctx context.Context, progress *automat
 			return nil, false, errAutomaticSourceMap
 		}
 		if !verified {
+			remainingHashBytes := cursor.SourceSize
 			if !automaticVerifiedJSONLHash(ctx, path, cursor.SourceSize, cursor.Fingerprint, &remainingHashBytes) {
 				unknown = true
 				continue

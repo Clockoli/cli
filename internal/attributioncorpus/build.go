@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/pkg/ai"
 	"io"
 	"os"
 	"path/filepath"
@@ -89,6 +90,9 @@ func fileDigest(path string) (string, error) {
 		return "", e
 	}
 	defer f.Close()
+	if idx := ai.IndexedCodex(f, false); idx != nil {
+		return idx.Digest()
+	}
 	h := sha256.New()
 	if _, e = io.Copy(h, f); e != nil {
 		return "", e
@@ -174,8 +178,15 @@ func scanLines(path string, fn func(int, []byte) (bool, error)) error {
 	}
 	defer f.Close()
 	r := bufio.NewReader(f)
+	idx := ai.IndexedCodex(f, false)
 	for n := 1; ; n++ {
-		line, readErr := r.ReadBytes('\n')
+		var line []byte
+		var readErr error
+		if idx != nil {
+			n, _, line, readErr = idx.Next()
+		} else {
+			line, readErr = r.ReadBytes('\n')
+		}
 		if len(line) > 0 {
 			// Python open(errors='replace') replaces invalid UTF-8 before JSON parsing.
 			stop, e := fn(n, []byte(strings.ToValidUTF8(string(line), "\ufffd")))

@@ -227,7 +227,17 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		now := time.Now()
 		matchNow = d.due(now)
+		operation = &syncOperation{Started: now.UnixMilli()}
+		if d.CompletionSince == 0 {
+			d.CompletionSince = d.Matching
+		}
 		d.Started = now.UnixMilli()
+		// Collection-only wakes must not repeat a previous pass's charges.
+		d.Cases, d.Published, d.Withheld = 0, 0, 0
+		d.Calls, d.Deferred, d.Groups = new(int), nil, nil
+		if matchNow {
+			d.ScheduledMatch = d.Started
+		}
 		d.Finished = 0
 		d.Retry = matchNow
 		d.stage("collecting")
@@ -237,6 +247,11 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 				d.Partial = true
 			}
 			d.Finished = time.Now().UnixMilli()
+			operation.Finished = d.Finished
+			if e := operation.save(d.root); e != nil {
+				fmt.Fprintln(diag, "Private operational counters unavailable")
+			}
+			operation = nil
 			if d.persist() != nil {
 				result = 1
 			}
@@ -272,6 +287,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	if d != nil {
 		d.Sources = report.Harnesses
 		d.Collection = time.Now().UnixMilli()
+		operation.Collected = d.Collection
 		d.Partial = d.Partial || report.State != "complete"
 		if !matchNow {
 			d.Phase = "collected"
@@ -328,6 +344,8 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
 			d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
 		}
+		operation.Bridge = time.Now().UnixMilli()
+		operation.completions(filepath.Join(d.root, "activity.sqlite"), d.CompletionSince)
 		d.Reason = ""
 		d.stage("matching")
 		ok := d.runGroups(selected, deferred, func(agent string) (dailyMatch, int) {
@@ -360,7 +378,13 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			return 1
 		}
 		d.Publication = now.UnixMilli()
-		d.Retry = false
+		operation.Published = time.Now().UnixMilli()
+		// A source that changed before admission or lost its queue slot gets
+		// another opportunity on the next collection wake, not a full interval later.
+		d.Retry = operation.Missed > 0
+		if !d.Retry {
+			d.CompletionSince = d.Started
+		}
 		d.Phase = "ready"
 		if d.Partial {
 			d.Phase = "partial"

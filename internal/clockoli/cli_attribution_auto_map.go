@@ -20,10 +20,6 @@ const (
 	automaticSourceMapLimit           = 2048
 	automaticSourceMapDeadline        = 30 * time.Second
 	automaticSourceMapWorkLimit int64 = 1024 * 1024 * 1024
-	// Native candidate mapping currently verifies one whole JSONL source
-	// within 64 MiB. Defer a larger file before it enters a frozen batch;
-	// retain its collector cursor and retry when the mapper can page it.
-	automaticNativeMappingSourceLimit int64 = 64 << 20
 )
 
 var errAutomaticSourceMap = errors.New("automatic source map incomplete")
@@ -258,10 +254,6 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, 0, errAutomaticSourceMap
 		}
-		if root != "" && limit > 0 && info.Size() > automaticNativeMappingSourceLimit {
-			deferred++
-			continue
-		}
 		duplicate := false
 		for _, other := range unique {
 			if os.SameFile(info, other) {
@@ -278,11 +270,10 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				attemptedSingleCodex++
 			}
 			entry, partial, e := automaticMapReadIncrement(ctx, root, source, info, &remaining)
-			// A single isolated Codex file can need a second 32 MiB page
-			// and an extra proof page. Stay inside the original byte/deadline
-			// budgets, and only admit a verified complete EOF.
+			// Drain successive 32 MiB pages for an isolated source. Keep
+			// the authenticated cursor when the work budget expires.
 			if len(allowed) == 1 && source.Harness == "codex" && limit == 1 && len(bounds) == 2 && remaining > 32<<20 {
-				for page := 1; page < 4 && partial && e == nil && remaining > 0 && ctx.Err() == nil; page++ {
+				for partial && e == nil && remaining > 0 && ctx.Err() == nil {
 					before := remaining
 					entry, partial, e = automaticMapReadIncrement(ctx, root, source, info, &remaining)
 					if remaining >= before {

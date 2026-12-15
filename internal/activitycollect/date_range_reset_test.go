@@ -103,3 +103,32 @@ func TestDateRangeDoesNotPromoteUnwindowedStagedReplacement(t *testing.T) {
 		t.Fatalf("staged replacement published in window: out=%+v err=%v cursor=%+v stageErr=%v before=%+v after=%+v", out, err, current, stageErr, before, after)
 	}
 }
+
+func TestWindowAppendPreservesCommittedPrefixBetweenPages(t *testing.T) {
+	s, _, src := fixture(t)
+	ctx := context.Background()
+	start, end := time.Unix(0, 0).UTC(), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	appendLines(t, src.Path, meta, started)
+	if _, e := CollectDateRange(ctx, s, src, start, end); e != nil {
+		t.Fatal(e)
+	}
+	appendLines(t, src.Path, strings.Repeat("{}\n", 9999)+"{}", complete)
+	first, e := CollectDateRange(ctx, s, src, start, end)
+	if !errors.Is(e, ai.ErrClockoliJSONLBudget) || first.Status != "partial" {
+		t.Fatalf("page one: %+v %v", first, e)
+	}
+	id, _ := s.SourceID(src.Harness, src.Type, src.Path)
+	c, ok, e := s.Cursor(ctx, id)
+	if e != nil || !ok || c.Status != "complete" || c.Offset != c.SourceSize {
+		t.Fatal("lost verified prefix")
+	}
+	if verified, _ := VerifiedJSONLSource(ctx, s, src, c); verified {
+		t.Fatal("prefix is not physical EOF")
+	}
+	for i := 0; i < 2; i++ {
+		out, e := CollectDateRange(ctx, s, src, start, end)
+		if e != nil || out.Status != "complete" || summary(t, s).Observations != 2 {
+			t.Fatalf("page replay: %+v %v", out, e)
+		}
+	}
+}

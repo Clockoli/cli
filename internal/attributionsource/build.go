@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/pkg/ai"
 	"io"
 	"math"
 	"os"
@@ -341,20 +342,27 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 	defer f.Close()
 	h := sha256.New()
 	reader := bufio.NewReader(io.TeeReader(f, h))
+	idx := ai.IndexedCodex(f, false)
 	line := 0
 	var firstStamp, last, title string
 	var repositoryValue, branchValue any
 	requests := []request{}
 	var invocation codexInvocation
 	for {
-		raw, err := reader.ReadBytes('\n')
+		var raw []byte
+		var err error
+		if idx != nil {
+			line, _, raw, err = idx.Next()
+		} else {
+			line++
+			raw, err = reader.ReadBytes('\n')
+		}
 		if err != nil && err != io.EOF {
 			return err
 		}
 		if len(raw) == 0 && err == io.EOF {
 			break
 		}
-		line++
 		var d map[string]any
 		if json.Unmarshal([]byte(strings.ToValidUTF8(string(raw), "�")), &d) != nil || d == nil {
 			b.result.Counts["bad_jsonl_rows"]++
@@ -430,7 +438,14 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 		b.result.Counts["empty_pre_cutoff_"+entry.Agent]++
 		return nil
 	}
-	if e = b.source(sid, entry.Agent, firstStamp, last, title, repositoryValue, branchValue, sid, nil, hex.EncodeToString(h.Sum(nil))); e != nil {
+	digest := hex.EncodeToString(h.Sum(nil))
+	if idx != nil {
+		digest, e = idx.Digest()
+		if e != nil {
+			return e
+		}
+	}
+	if e = b.source(sid, entry.Agent, firstStamp, last, title, repositoryValue, branchValue, sid, nil, digest); e != nil {
 		return e
 	}
 	for _, r := range requests {

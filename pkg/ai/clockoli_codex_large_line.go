@@ -120,7 +120,7 @@ func clockoliCodexReadLine(ctx context.Context, reader *bufio.Reader, lineLimit 
 		chunk, err := reader.ReadSlice('\n')
 		consumed += len(chunk)
 		_, _ = fingerprint.Write(chunk)
-		if len(raw)+len(chunk) <= lineLimit {
+		if consumed <= lineLimit {
 			raw = append(raw, chunk...)
 		} else {
 			raw = nil
@@ -135,10 +135,7 @@ func clockoliCodexReadLine(ctx context.Context, reader *bufio.Reader, lineLimit 
 			if !json.Valid(p.out) {
 				return nil, consumed, errors.New("invalid Codex record")
 			}
-			var classification struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(p.out, &classification) != nil || classification.Type != "compacted" {
+			if !CodexProjectedRecord(p.out) {
 				return nil, consumed, ErrClockoliJSONLLineTooLong
 			}
 			return p.out, consumed, nil
@@ -150,4 +147,17 @@ func clockoliCodexReadLine(ctx context.Context, reader *bufio.Reader, lineLimit 
 			return nil, consumed, errors.New("read JSONL source failed")
 		}
 	}
+}
+
+// CodexProjectedRecord admits only records for which dropping large string
+// bodies cannot discard user instructions, ownership or usage evidence.
+func CodexProjectedRecord(line []byte) bool {
+	var v struct {
+		Type    string
+		Payload struct{ Type string }
+	}
+	if json.Unmarshal(line, &v) != nil {
+		return false
+	}
+	return v.Type == "compacted" || v.Type == "response_item" && (v.Payload.Type == "function_call_output" || v.Payload.Type == "custom_tool_call_output")
 }

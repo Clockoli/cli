@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -163,7 +164,8 @@ func ReadLocalCodexSourceVerified(ctx context.Context, source LocalActivitySourc
 }
 
 // ReadLocalCodexSourceVerifiedWithBudget projects at most maxNewBytes of new
-// complete JSONL lines (1..32 MiB) and at most 10,000 records. The caller
+// complete JSONL lines (1..32 MiB) and at most 10,000 records.
+// A full page may stream one larger projected tool or compaction line. The caller
 // must commit the returned cursor and records together; a budget stop is
 // partial and retryable. Prefix proof validation is unchanged.
 func ReadLocalCodexSourceVerifiedWithBudget(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor, proof ClockoliJSONLVerification, key []byte, maxNewBytes int64) (LocalActivityRead, error) {
@@ -220,13 +222,20 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 	var session codexSessionState
 	(Codex{}).updateSessionInfo(&session, &meta)
 	owner := firstNonEmptyString(session.parentID, session.id)
-	projectLine := func(start int64, _ bool, line []byte) error {
+	index, _ := ctx.Value(codexIndexKey{}).(*CodexIndex)
+	projectLine := func(start int64, reset bool, line []byte) error {
+		if index != nil && reset && start == 0 {
+			*index = CodexIndex{}
+		}
 		if session.internal {
 			return nil
 		}
 		var event localCodexLine
 		if json.Unmarshal(line, &event) != nil {
 			return errors.New("invalid Codex record")
+		}
+		if index != nil {
+			index.observe(event, start, len(line))
 		}
 		if event.Timestamp.IsZero() || (session.parentID != "" && !session.created.IsZero() && event.Timestamp.Before(session.created)) {
 			return nil
@@ -397,6 +406,41 @@ func ReadCodexCommittedPage(ctx context.Context, source LocalActivitySource, cur
 		return LocalActivityRead{}, errors.New("invalid committed Codex range")
 	}
 	b := defaultClockoliJSONLBudget()
+	if f, e := os.Open(source.Path); e == nil {
+		defer f.Close()
+		if idx := IndexedCodex(f, true); idx != nil && idx.info.Size() == through {
+			return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, func(ctx context.Context, _ string, prev ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+				result := ClockoliJSONLReadResult{Cursor: prev}
+				result.Cursor.SourceSize = through
+				pos := sort.Search(len(idx.index.locations), func(j int) bool { return idx.index.locations[j][1] >= prev.Offset })
+				idx.pos = pos
+				for idx.pos < len(idx.index.locations) {
+					if err := ctx.Err(); err != nil {
+						return ClockoliJSONLReadResult{}, err
+					}
+					if idx.pos-pos == b.Records {
+						result.Cursor.Offset = idx.index.locations[idx.pos][1]
+						result.Partial = true
+						if _, e := idx.Digest(); e != nil {
+							return ClockoliJSONLReadResult{}, e
+						}
+						return result, ErrClockoliJSONLBudget
+					}
+					_, start, line, err := idx.Next()
+					if err != nil {
+						return ClockoliJSONLReadResult{}, err
+					}
+					if e := onLine(start, false, line); e != nil {
+						return ClockoliJSONLReadResult{}, e
+					}
+				}
+				digest, err := idx.Digest()
+				result.Cursor.Offset = through
+				result.Cursor.PrefixSHA256 = digest
+				return result, err
+			}, b, true)
+		}
+	}
 	b.Bytes = min(b.Bytes, through-cursor.Offset)
 	return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, func(ctx context.Context, path string, prev ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
 		return readClockoliJSONLSourceWithProofCodex(ctx, path, prev, onLine, b, maxTranscriptLineSize, ClockoliJSONLVerification{}, nil, true)

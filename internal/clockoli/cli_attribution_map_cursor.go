@@ -17,6 +17,7 @@ import (
 )
 
 type automaticMapCheckpoint struct {
+	Index           *ai.CodexIndex               `json:"index,omitempty"`
 	Cursor          ai.ClockoliJSONLCursor       `json:"cursor"`
 	Native          string                       `json:"native"`
 	SessionSeed     string                       `json:"session_seed,omitempty"`
@@ -54,12 +55,20 @@ func automaticMapRoot(root string) error {
 	return nil
 }
 
+func mapStateLimit(v any) int64 {
+	switch v.(type) {
+	case automaticMapCheckpoint, *automaticMapCheckpoint:
+		// Locations only. The raw transcript and prompts never enter this file.
+		return 8 << 20
+	}
+	return 4096
+}
 func automaticMapLoad(path string, target any) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > mapStateLimit(target) {
 		return errAutomaticSourceMap
 	}
 	raw, err := os.ReadFile(path)
@@ -71,7 +80,7 @@ func automaticMapLoad(path string, target any) error {
 
 func automaticMapSave(root, path string, value any) error {
 	raw, err := json.Marshal(value)
-	if err != nil || len(raw) > 4096 {
+	if err != nil || int64(len(raw)) > mapStateLimit(value) {
 		return errAutomaticSourceMap
 	}
 	if info, e := os.Lstat(path); e == nil {
@@ -292,6 +301,11 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 	if err != nil || len(key) != 32 {
 		return empty, false, errAutomaticSourceMap
 	}
+	if source.Harness == "codex" && cursor.Offset > 0 && !checkpoint.Index.Valid(source.Path, checkpoint.Native, cursor, key) {
+		// Upgrade pre-index checkpoints once. Never trust unsealed offsets.
+		checkpoint = automaticMapCheckpoint{}
+		cursor = ai.ClockoliJSONLCursor{}
+	}
 	proof := checkpoint.Verification
 	verified := false
 	// A shorter physical source cannot contain the committed prefix. This is
@@ -396,6 +410,13 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 	}
 	*remaining -= 2*prefix + 4*pending
 	var read ai.LocalActivityRead
+	index := checkpoint.Index
+	if source.Harness == "codex" {
+		if index == nil || cursor.Offset == 0 {
+			index = &ai.CodexIndex{}
+		}
+		ctx = ai.CaptureCodexIndex(ctx, index)
+	}
 	err = nil
 	if source.Harness == "codex" {
 		if verified {
@@ -460,12 +481,15 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 	if read.Reset && read.Partial && read.Cursor.Offset == 0 {
 		return empty, false, errAutomaticSourceMap
 	}
+	if index != nil {
+		index.Seal(source.Path, native, read.Cursor, key)
+	}
 	if read.Cursor.PrefixSHA256 != "" && (read.Cursor != cursor || native != checkpoint.Native || seed != checkpoint.SessionSeed || seedKnown != checkpoint.SeedKnown || proof != checkpoint.Verification || (source.Harness == "claude" && !checkpoint.IdentityChecked)) {
 		newProof := read.Verification
 		if newProof == (ai.ClockoliJSONLVerification{}) && read.Cursor == cursor {
 			newProof = proof
 		}
-		if err := automaticMapSave(root, path, automaticMapCheckpoint{Cursor: read.Cursor, Native: native, SessionSeed: seed, SeedKnown: seedKnown, Verification: newProof, IdentityChecked: source.Harness == "claude"}); err != nil {
+		if err := automaticMapSave(root, path, automaticMapCheckpoint{Index: index, Cursor: read.Cursor, Native: native, SessionSeed: seed, SeedKnown: seedKnown, Verification: newProof, IdentityChecked: source.Harness == "claude"}); err != nil {
 			return empty, false, err
 		}
 	}
@@ -474,6 +498,13 @@ func automaticMapReadIncrement(ctx context.Context, root string, source ai.Local
 	}
 	if strings.ContainsRune(native, 0) {
 		return empty, false, errAutomaticSourceMap
+	}
+	if index != nil {
+		v := read.Verification
+		if v.Version == "" && read.Cursor == cursor {
+			v = proof
+		}
+		index.Activate(source.Path, native, read.Cursor, v, key)
 	}
 	return attributionsource.Entry{Agent: source.Harness, SourcePath: source.Path, NativeSessionID: native}, false, nil
 }

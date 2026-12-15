@@ -841,7 +841,7 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 	defer cancel()
 	allowed := map[string]bool{}
 	deferred := 0
-	remainingHashBytes := int64(64 << 20)
+
 	store, err := activitystore.OpenExisting(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if err != nil {
 		return nil, 0, err
@@ -897,6 +897,10 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 			if source.Type == "jsonl" {
 				info, e := os.Stat(source.Path)
 				if e != nil || !info.Mode().IsRegular() || info.Size() != cursor.SourceSize || cursor.Offset != info.Size() {
+					if operation != nil && operation.fresh[id] > 0 {
+						operation.Growing++
+						operation.Missed++
+					}
 					deferred++
 					continue
 				}
@@ -905,6 +909,7 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 					return nil, 0, e
 				}
 				if !verified {
+					remainingHashBytes := cursor.SourceSize
 					if !automaticVerifiedJSONLHash(ctx, source.Path, cursor.SourceSize, cursor.Fingerprint, &remainingHashBytes) {
 						deferred++
 						continue

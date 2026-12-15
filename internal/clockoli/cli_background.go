@@ -42,20 +42,22 @@ type dailyHealth struct {
 }
 type dailyRun struct {
 	dailyHealth
-	Groups         map[string]dailyMatch `json:"groups,omitempty"`
-	Sources        []collectionHarness   `json:"sources,omitempty"`
-	Withheld       int                   `json:"withheld,omitempty"`
-	ResponsesReady bool                  `json:"codex_refresh_complete"`
-	Reason         string                `json:"reason,omitempty"`
-	Calls          *int                  `json:"provider_calls"`
-	Cases          int                   `json:"provider_cases"`
-	Published      int                   `json:"published_decisions"`
-	Deferred       *int                  `json:"deferred_sources"`
-	Started        int64                 `json:"started_ms"`
-	Finished       int64                 `json:"finished_ms"`
-	Retry          bool                  `json:"retry"`
-	root           string
-	interval       time.Duration
+	Groups          map[string]dailyMatch `json:"groups,omitempty"`
+	Sources         []collectionHarness   `json:"sources,omitempty"`
+	Withheld        int                   `json:"withheld,omitempty"`
+	ResponsesReady  bool                  `json:"codex_refresh_complete"`
+	Reason          string                `json:"reason,omitempty"`
+	Calls           *int                  `json:"provider_calls"`
+	Cases           int                   `json:"provider_cases"`
+	Published       int                   `json:"published_decisions"`
+	Deferred        *int                  `json:"deferred_sources"`
+	Started         int64                 `json:"started_ms"`
+	Finished        int64                 `json:"finished_ms"`
+	CompletionSince int64                 `json:"completion_since_ms,omitempty"`
+	ScheduledMatch  int64                 `json:"match_started_ms,omitempty"`
+	Retry           bool                  `json:"retry"`
+	root            string
+	interval        time.Duration
 }
 
 // Upgrade existing linked turns once under the sync lock. Re-read only
@@ -103,7 +105,11 @@ func lockSync(dir string) (*flock.Flock, error) {
 }
 
 func (d *dailyRun) due(now time.Time) bool {
-	last := time.UnixMilli(d.Matching)
+	anchor := d.ScheduledMatch
+	if anchor <= 0 || anchor > d.Matching {
+		anchor = d.Matching
+	}
+	last := time.UnixMilli(anchor)
 	return d.Retry || d.Phase == "paused" || d.Phase == "waiting" || d.Matching == 0 || now.Before(last) || now.Sub(last) >= d.interval
 }
 
@@ -217,7 +223,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 		_, e := os.Stat(file)
 		returnCode := 0
 		loaded := runtime.GOOS == "darwin" && exec.Command("/bin/launchctl", "print", domain+"/"+dailyLabel).Run() == nil
-		if json.NewEncoder(out).Encode(map[string]any{"installed": e == nil, "loaded": loaded, "last": r}) != nil {
+		if json.NewEncoder(out).Encode(map[string]any{"installed": e == nil, "loaded": loaded, "last": r, "operations_today": readOperations(root, time.Now())}) != nil {
 			returnCode = 1
 		}
 		return returnCode
@@ -378,7 +384,7 @@ func catchUpAppends(ctx context.Context, agent string, w activityWindow, r *coll
 			continue
 		}
 		info, e := os.Lstat(src.Path)
-		if e != nil || !info.Mode().IsRegular() || info.Size() <= cur.SourceSize || info.Size() > automaticNativeMappingSourceLimit {
+		if e != nil || !info.Mode().IsRegular() || info.Size() <= cur.SourceSize {
 			continue
 		}
 		o, e := activitycollect.CollectDateRange(ctx, store, src, w.Start, w.End)

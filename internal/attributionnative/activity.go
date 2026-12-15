@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/pkg/ai"
 	"io"
 	"os"
 	"path/filepath"
@@ -81,6 +82,9 @@ func fileHash(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	if idx := ai.IndexedCodex(f, false); idx != nil {
+		return idx.Digest()
+	}
 	h := sha256.New()
 	if _, err = io.Copy(h, f); err != nil {
 		return "", err
@@ -112,16 +116,23 @@ func codexBoundariesBefore(path, sourceID string, idKey, aliasKey []byte, cutoff
 	active, nativeID := "", ""
 	delegated := false
 	reader := bufio.NewReader(f)
+	idx := ai.IndexedCodex(f, false)
 	lineNumber := 0
 	for {
-		raw, e := reader.ReadBytes('\n')
+		var raw []byte
+		var e error
+		if idx != nil {
+			lineNumber, _, raw, e = idx.Next()
+		} else {
+			lineNumber++
+			raw, e = reader.ReadBytes('\n')
+		}
 		if e != nil && e != io.EOF {
 			return nil, "", nil, e
 		}
 		if len(raw) == 0 && e == io.EOF {
 			break
 		}
-		lineNumber++
 		var d map[string]any
 		if json.Unmarshal(raw, &d) != nil {
 			counts["malformed_line"]++

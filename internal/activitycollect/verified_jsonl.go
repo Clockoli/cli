@@ -39,7 +39,11 @@ func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, sour
 		return Outcome{Status: "unavailable", ErrorCode: "io"}, err
 	}
 
-	if exists && !staged && previous.Status == "complete" && previous.Offset == previous.SourceSize {
+	// A physical replacement without a full history cannot be reconciled
+	// by a date-limited read. Keep the failure visible, but avoid hashing
+	// exactly the same rejected replacement at every scheduler wake.
+	blocked := windowed && previous.Status == "partial"
+	if exists && !staged && (previous.Status == "complete" || blocked) && previous.Offset == previous.SourceSize {
 		verified, err := store.VerifiedSourceVersion(ctx, id, previous, version)
 		if err != nil {
 			return Outcome{Status: "unavailable", ErrorCode: "io"}, err
@@ -48,11 +52,20 @@ func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, sour
 			// Recheck after the database lookup: a concurrent append or rewrite
 			// must fall through to the normal collector, never look complete.
 			if current, ok := fileVersion(store, source.Path); ok && current == version {
+				if blocked {
+					return Outcome{Status: "partial", ErrorCode: "unknown"}, errWindowReplacement
+				}
 				return Outcome{Status: "complete"}, nil
 			}
 		}
 	}
 	out, readErr := collectWithReaderPolicy(ctx, store, source, reader, windowed)
+	if windowed && !staged && errors.Is(readErr, errWindowReplacement) && previous.Offset == previous.SourceSize {
+		previous.Status = "partial"
+		if now, ok := fileVersion(store, source.Path); ok && now == version {
+			_ = store.RecordVerifiedSourceVersion(ctx, id, previous, version)
+		}
+	}
 	if readErr != nil || out.Status != "complete" {
 		return out, readErr
 	}

@@ -30,7 +30,7 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 		return e
 	}
 	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}
-	if cursor.Offset > 64<<20 || cursor.Offset != cursor.SourceSize {
+	if cursor.Offset != cursor.SourceSize {
 		return activitystore.ErrConflict
 	}
 	var prev ai.ClockoliJSONLCursor

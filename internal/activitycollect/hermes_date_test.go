@@ -77,7 +77,7 @@ func TestCollectHermesDateRangePublishesAndReplaysSelectedHistory(t *testing.T) 
 	}
 	var firstFingerprint string
 	var firstGeneration int64
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		result, err := CollectHermesDateRange(ctx, store, source, time.Unix(200, 0), time.Unix(210, 0))
 		if err != nil || result.Status != "complete" || summary(t, store).Observations != 2 {
 			t.Fatalf("recent collection %d: %+v %v", i, result, err)

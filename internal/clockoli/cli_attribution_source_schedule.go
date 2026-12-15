@@ -102,6 +102,7 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 	deadline := time.Now().Add(2 * time.Minute)
 	sources := make([]ai.LocalActivitySource, 0, len(eligible))
 	modified := map[string]int64{}
+	priority := map[string]int64{}
 	for key := range eligible {
 		path := strings.TrimPrefix(key, "codex\x00")
 		finished, err := p.done(attributionsource.Entry{Agent: "codex", SourcePath: path})
@@ -112,7 +113,7 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 			continue
 		}
 		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > automaticNativeMappingSourceLimit {
+		if err != nil || !info.Mode().IsRegular() {
 			deferred++
 			continue
 		}
@@ -122,6 +123,12 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		if meta, err := ai.ReadLocalCodexContext(context.Background(), source); err == nil && meta.Delegated {
 			deferred++
 			continue
+		}
+		if operation != nil && operation.Fresh > 0 {
+			id, e := p.store.SourceID("codex", "jsonl", path)
+			if e == nil && operation.fresh[id] > 0 {
+				priority[path] = operation.fresh[id]
+			}
 		}
 		modified[path] = info.ModTime().UnixNano()
 		sources = append(sources, source)
@@ -134,13 +141,29 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		return modified[a] > modified[b]
 	})
 	recent := recentCodexPeers(p.root, sources, modified, time.Now())
+	if len(priority) > 0 {
+		var first []ai.LocalActivitySource
+		for _, src := range sources {
+			if priority[src.Path] > 0 {
+				first = append(first, src)
+			}
+		}
+		sort.SliceStable(first, func(i, j int) bool { return priority[first[i].Path] < priority[first[j].Path] })
+		for _, src := range recent {
+			if priority[src.Path] == 0 {
+				first = append(first, src)
+			}
+		}
+		recent = first[:min(len(first), 4)]
+		operation.Missed += len(priority)
+	}
 	for attempt := 0; len(sources) > 0 && attempt < maxAttempts && time.Now().Before(deadline); attempt++ {
 		// Advance only the attempted source. A provider stop must leave
 		// other changed peers eligible ahead of the older rotation.
 		var source ai.LocalActivitySource
 		if attempt < len(recent) {
 			source = recent[attempt]
-			if !takeRecentSlot(p.root, source.Path, modified[source.Path]) {
+			if !takeRecentSlot(p.root, source.Path, modified[source.Path]) && priority[source.Path] == 0 {
 				return automaticIdleDeferredSyncReport(out, len(sources)+deferred, "source_selection_changed")
 			}
 			for i, candidate := range sources {
@@ -156,6 +179,9 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 			}
 			source, sources = rotated[0], rotated[1:]
 		}
+		if operation != nil && (operation.Selected == 0 || priority[source.Path] > 0) {
+			operation.Selected = time.Now().UnixMilli()
+		}
 		var result bytes.Buffer
 		code := run("codex\x00"+source.Path, deferred+len(sources), &result)
 		var report struct {
@@ -167,6 +193,9 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 			Published int    `json:"published_decisions"`
 		}
 		decodeErr := json.Unmarshal(result.Bytes(), &report)
+		if priority[source.Path] > 0 && decodeErr == nil && (report.State == "complete" || report.Published > 0 || report.Calls != nil && *report.Calls > 0 || report.Reason == "sources_deferred_retryable" && report.Deferred != nil && *report.Deferred == deferred+len(sources)) {
+			operation.Missed--
+		}
 		if decodeErr == nil && report.State == "partial" && report.Reason == "source_preparation_incomplete" && report.Calls != nil && *report.Calls == 0 && report.Cases == 0 && report.Published == 0 {
 			deferred++
 			continue

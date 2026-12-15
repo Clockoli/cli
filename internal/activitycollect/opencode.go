@@ -30,18 +30,20 @@ func CollectOpenCodeDateRange(ctx context.Context, store *activitystore.Store, s
 	if e != nil {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, e
 	}
-	return collectSQLiteWindow(ctx, store, source, id, start, end, func(h hash.Hash, emit func(activitystore.Batch, int) error) error {
-		_, err := ai.ReadLocalOpenCodeWindow(ctx, source, start, end, false, func(records []ai.LocalActivityRecord) error {
-			b := activitystore.Batch{}
-			if e := projectOpenCode(store, id, records, &b); e != nil {
-				return e
-			}
-			if e := hashOpenCodePage(h, b); e != nil {
-				return e
-			}
-			return emit(b, len(records))
+	return collectVerifiedWindow(ctx, store, source, id, start, end, func() (Outcome, error) {
+		return collectSQLiteWindow(ctx, store, source, id, start, end, func(h hash.Hash, emit func(activitystore.Batch, int) error) error {
+			_, err := ai.ReadLocalOpenCodeWindow(ctx, source, start, end, false, func(records []ai.LocalActivityRecord) error {
+				b := activitystore.Batch{}
+				if e := projectOpenCode(store, id, records, &b); e != nil {
+					return e
+				}
+				if e := hashOpenCodePage(h, b); e != nil {
+					return e
+				}
+				return emit(b, len(records))
+			})
+			return err
 		})
-		return err
 	})
 }
 

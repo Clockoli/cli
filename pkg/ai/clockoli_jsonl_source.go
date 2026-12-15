@@ -223,14 +223,22 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 	// Limit the new portion only. Prefix verification is streaming and does
 	// not decode or retain records; a resume can hash more than this budget.
 	readStart := result.Cursor.Offset
-	reader := bufio.NewReaderSize(io.LimitReader(fh, budget.Bytes), 64*1024)
+	// A single compacted history or tool result can exceed a full page.
+	// Only a fresh, full-sized Codex page may finish that first record.
+	// The streaming projector checks cancellation on each 64 KiB fragment.
+	page := &io.LimitedReader{R: fh, N: budget.Bytes}
+	extend := codexLarge && budget.Bytes == defaultClockoliJSONLBudget().Bytes
+	if extend {
+		page.N = info.Size() - readStart
+	}
+	reader := bufio.NewReaderSize(page, 64*1024)
 	accepted := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			result.Partial = true
 			return result, err
 		}
-		if accepted == budget.Records && result.Cursor.Offset < info.Size() {
+		if (accepted == budget.Records || result.Cursor.Offset-readStart >= budget.Bytes) && result.Cursor.Offset < info.Size() {
 			result.Partial = true
 			return result, ErrClockoliJSONLBudget
 		}
@@ -282,6 +290,9 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 			return result, ErrClockoliJSONLCallback
 		}
 		accepted++
+		if extend && accepted == 1 {
+			page.N = max(0, budget.Bytes-int64(consumed)-int64(reader.Buffered()))
+		}
 		result.Cursor.Offset = observedOffset
 		result.Cursor.PrefixSHA256 = hex.EncodeToString(fingerprint.Sum(nil))
 	}

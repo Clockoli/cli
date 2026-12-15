@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Clockoli/cli/internal/attributionprovider"
 )
@@ -38,6 +39,9 @@ func runAttributionValidatedBatch(c attributionRunFlags, port, fingerprint strin
 	// outlived a revoked consent. Reviewed diagnostics require their exact hash.
 	if c.provider != "codex" || (c.acknowledge && c.reviewedSHA != fingerprint) || (!c.acknowledge && (c.reviewedSHA != "" || !attributionRunHasConsent())) {
 		return portBatchRecord{}, 0, errors.New("Codex inference is not authorized")
+	}
+	if operation != nil {
+		operation.Eligible = time.Now().UnixMilli()
 	}
 	var summary, inferDiagnostic bytes.Buffer
 	if runAttributionPortInfer([]string{"--prepared", port, "--codex-executable", c.codexExecutable, "--codex-model", c.codexModel, "--reviewed-sha256", fingerprint, "--ack-codex-read-only-risk"}, &summary, &inferDiagnostic) != 0 {

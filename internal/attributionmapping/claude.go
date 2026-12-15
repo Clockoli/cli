@@ -34,6 +34,12 @@ func claudeCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nat
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if limits.bytes == nativeCandidateByteBudget {
+			limits.paged = true
+		}
+		if limits.paged && limits.bytes < 16<<20 {
+			limits.bytes = nativeCandidateByteBudget
+		}
 		if limits.bytes <= 0 {
 			if _, e := r.Peek(1); e == io.EOF {
 				break

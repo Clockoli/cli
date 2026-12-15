@@ -41,18 +41,16 @@ func newClockoliAlignedHash(h hash.Hash, state []byte, count int64) *clockoliAli
 
 func (a *clockoliAlignedHash) Write(p []byte) (int, error) {
 	n := len(p)
-	for len(p) > 0 {
-		step := int64(len(p))
-		if until := int64(sha256.BlockSize) - a.count%sha256.BlockSize; step > until {
-			step = until
-		}
-		_, _ = a.h.Write(p[:int(step)])
-		a.count += step
-		p = p[int(step):]
-		if a.count%sha256.BlockSize == 0 {
-			a.state, _ = a.h.(encoding.BinaryMarshaler).MarshalBinary()
-		}
+	// Only the final complete SHA block boundary is persisted. Exporting
+	// a state for each 64 bytes of a large tool result is unnecessary.
+	tail := int((a.count + int64(n)) % sha256.BlockSize)
+	if tail < n {
+		_, _ = a.h.Write(p[:n-tail])
+		a.state, _ = a.h.(encoding.BinaryMarshaler).MarshalBinary()
+		p = p[n-tail:]
 	}
+	_, _ = a.h.Write(p)
+	a.count += int64(n)
 	return n, nil
 }
 func (a *clockoliAlignedHash) Sum(p []byte) []byte { return a.h.Sum(p) }

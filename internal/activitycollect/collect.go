@@ -147,6 +147,8 @@ func Collect(ctx context.Context, store *activitystore.Store, source ai.LocalAct
 
 // CollectDateRange restricts persisted observations by native activity time,
 // while retaining authenticated physical cursors for subsequent catch-up.
+var errWindowReplacement = errors.New("JSONL window cannot reconcile previously published evidence")
+
 func CollectDateRange(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, start, end time.Time) (Outcome, error) {
 	if !start.Before(end) || start.Location() != time.UTC || end.Location() != time.UTC {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid activity window")
@@ -298,7 +300,7 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 			if applyErr != nil {
 				return Outcome{Status: "unavailable", ErrorCode: "io"}, applyErr
 			}
-			return out, errors.New("JSONL window cannot reconcile previously published evidence")
+			return out, errWindowReplacement
 		}
 		status := "complete"
 		code := ""
@@ -396,7 +398,16 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if source.Harness == "codex" && exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
 			return deferredCodexAppend(ctx, store, sourceID, previous, code, readErr)
 		}
-		if source.Harness == "codex" && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
+		// A budget boundary commits a proved prefix. Preserve the old
+		// decisions through every page. The scan stays partial, so there
+		// is no physical EOF marker and selection still requires exact EOF.
+		if windowed && source.Harness == "codex" && exists && !replace && previous.Status == "complete" &&
+			previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && next.SourceIdentity == previous.SourceIdentity &&
+			next.Offset > previous.Offset && errors.Is(readErr, ai.ErrClockoliJSONLBudget) {
+			batch.Source.Status = "complete"
+			batch.Source.SourceSize = next.Offset
+			e = store.ApplyVerifiedCodexAppend(ctx, batch)
+		} else if source.Harness == "codex" && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
 			previous.SourceIdentity != "" && previous.Offset == previous.SourceSize && status == "complete" &&
 			next.Offset == next.SourceSize && next.Offset > previous.Offset {
 			e = store.ApplyVerifiedCodexAppend(ctx, batch)
@@ -458,7 +469,7 @@ func codexPrefixIntact(ctx context.Context, path string, prior ai.ClockoliJSONLC
 	// The ordinary JSONL reader validates physical identity, checks SHA-256,
 	// then checks the handle, current path and observed bytes again on exit.
 	// Stop before accepting even the first new line.
-	if prior.SourceID == "" || prior.Offset <= 0 || prior.Offset != prior.SourceSize || prior.Offset > 64<<20 {
+	if prior.SourceID == "" || prior.Offset <= 0 || prior.Offset != prior.SourceSize {
 		return false
 	}
 	result, err := ai.ReadClockoliJSONLSource(ctx, path, prior, func(int64, bool, []byte) error { return ai.ErrClockoliJSONLBudget })

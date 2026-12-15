@@ -35,6 +35,7 @@ const maxNativeCandidates = 10000
 const nativeCandidateByteBudget int64 = 64 << 20
 
 type candidateLimits struct {
+	paged bool
 	bytes int64
 	count int
 }
@@ -236,9 +237,15 @@ func sealed(path, expected string, sqlite bool) error {
 	return nil
 }
 
-// JSONL fallback is deliberately small and charged across all selected sources.
-// A physical-version proof has no total-file-size cap on supported platforms.
-const mappingJSONLFallbackBudget int64 = 64 << 20
+// For the automatic mapper, the deadline bounds streaming verification.
+// A diagnostic caller may still request a smaller explicit byte allowance.
+func verifyMappingExtent(ctx context.Context, store *activitystore.Store, s Source, cursor activitystore.CursorState) error {
+	if cursor.SourceSize < 0 || cursor.SourceSize > math.MaxInt64/3 {
+		return ErrUnsupported
+	}
+	budget := cursor.SourceSize * 3
+	return verifyMappingJSONL(ctx, store, s, cursor, &budget)
+}
 
 func verifyMappingJSONL(ctx context.Context, store *activitystore.Store, s Source, cursor activitystore.CursorState, remaining *int64) error {
 	if ctx.Err() != nil || remaining == nil || s.SourcePath == "" ||
@@ -382,7 +389,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 	}
 	result := map[string]Mapping{}
 	matched := map[string]bool{}
-	fallbackBudget := mappingJSONLFallbackBudget
+
 	// A timeout bounds fallback work even on slow filesystems.
 	verificationCtx, cancelVerification := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelVerification()
@@ -460,7 +467,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 			}
 		}
 		if s.Agent == "codex" || s.Agent == "claude" {
-			if err := verifyMappingJSONL(verificationCtx, c.Store, s, cursor, &fallbackBudget); err != nil {
+			if err := verifyMappingExtent(verificationCtx, c.Store, s, cursor); err != nil {
 				return nil, fmt.Errorf("%w: jsonl_source", err)
 			}
 		}
@@ -543,7 +550,7 @@ func Build(ctx context.Context, c Config) (map[string]Mapping, error) {
 				return nil, err
 			}
 		} else if s.Agent != "hermes" {
-			if err = verifyMappingJSONL(verificationCtx, c.Store, s, cursor, &fallbackBudget); err != nil {
+			if err = verifyMappingExtent(verificationCtx, c.Store, s, cursor); err != nil {
 				return nil, err
 			}
 		}
@@ -583,6 +590,7 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 	}
 	defer f.Close()
 	r := bufio.NewReader(f)
+	idx := ai.IndexedCodex(f, false)
 	limits := candidateLimitsFor(ctx)
 	result := map[string]nativeCandidate{}
 	var offset int64
@@ -594,15 +602,30 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if limits.bytes <= 0 {
-			if _, e := r.Peek(1); e == io.EOF {
-				break
-			}
-			return nil, ErrUnsupported
-		}
+		var raw []byte
+		var consumed int64
+		var err error
 		projection := &codexCandidateProjection{}
-		raw, consumed, err := readCandidateLine(ctx, r, 10<<20, limits.bytes, projection)
-		limits.bytes -= consumed
+		if idx != nil {
+			line, offset, raw, err = idx.Next()
+			consumed = int64(len(raw))
+		} else {
+			line++
+			if limits.bytes == nativeCandidateByteBudget {
+				limits.paged = true
+			}
+			if limits.paged && limits.bytes < 10<<20 {
+				limits.bytes = nativeCandidateByteBudget
+			}
+			if limits.bytes <= 0 {
+				if _, e := r.Peek(1); e == io.EOF {
+					break
+				}
+				return nil, ErrUnsupported
+			}
+			raw, consumed, err = readCandidateLine(ctx, r, 10<<20, limits.bytes, projection)
+			limits.bytes -= consumed
+		}
 		if len(raw) == 0 && err == io.EOF {
 			break
 		}
@@ -613,10 +636,7 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 			if !json.Valid(projection.out) {
 				return nil, ErrUnsupported
 			}
-			var kind struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(projection.out, &kind) != nil || kind.Type != "compacted" {
+			if !ai.CodexProjectedRecord(projection.out) {
 				return nil, ErrUnsupported
 			}
 			raw = projection.out
@@ -624,7 +644,6 @@ func codexCandidates(ctx context.Context, s Source, idKey, aliasKey []byte, nati
 		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
 			return nil, ErrUnsupported
 		}
-		line++
 		var rec struct {
 			Type      string `json:"type"`
 			Timestamp string `json:"timestamp"`

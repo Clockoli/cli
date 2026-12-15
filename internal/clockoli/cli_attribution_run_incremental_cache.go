@@ -164,7 +164,7 @@ func incrementalSource(p *attributionRunPublication, inventory map[string]attrib
 
 // Append-only reuse is optional. Bound the per-candidate prefix proof, not
 // the supported source size: larger appends simply run normal inference.
-const incrementalPrefixMaxBytes int64 = automaticNativeMappingSourceLimit
+const incrementalPrefixMaxBytes int64 = 64 << 20
 
 // Cases from the same transcript usually share one sealed file revision.
 // Verify it once within the current run. No cross-invocation stat cache.
@@ -212,10 +212,10 @@ func verifyPrefixes(pending, proofs map[prefixProof]bool, remaining *int64) {
 		var offset int64
 		for _, k := range group {
 			n := k.size - offset
-			if k.size <= 0 || k.size > incrementalPrefixMaxBytes || n > *remaining {
+			if k.size <= 0 || n > *remaining && ai.IndexedCodex(f, false) == nil {
 				break
 			}
-			*remaining -= n
+			*remaining = max(0, *remaining-n)
 			if _, err := io.CopyN(h, f, n); err != nil {
 				break
 			}
@@ -232,7 +232,7 @@ func incrementalPrefix(path string, size int64, want string) bool {
 }
 
 func incrementalPrefixBudget(path string, size int64, want string, remaining *int64) bool {
-	if remaining == nil || size < 0 || size > incrementalPrefixMaxBytes || size > *remaining || !portDigest(want) {
+	if remaining == nil || size < 0 || size > *remaining || !portDigest(want) {
 		return false
 	}
 	*remaining -= size
@@ -499,7 +499,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 						}
 						alias := replay.byEvidence[v.EvidenceID]
 						ev, found := p.input.Evidence[alias]
-						if found && ev.SourceID == v.SourceID && v.SourceIdentity != "" && v.SourceIdentity == ev.Cursor.SourceIdentity && paths[v.SourcePath] && v.SourceSize > 0 && v.SourceSize <= ev.Cursor.Offset && v.SourceSize <= incrementalPrefixMaxBytes && portDigest(v.SourceSHA) {
+						if found && ev.SourceID == v.SourceID && v.SourceIdentity != "" && v.SourceIdentity == ev.Cursor.SourceIdentity && paths[v.SourcePath] && v.SourceSize > 0 && v.SourceSize <= ev.Cursor.Offset && portDigest(v.SourceSHA) {
 							pending[prefixProof{v.SourcePath, v.SourceSize, v.SourceSHA}] = true
 						}
 					}

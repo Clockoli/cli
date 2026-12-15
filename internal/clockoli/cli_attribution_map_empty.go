@@ -20,7 +20,7 @@ func automaticEmptySourceMapEntries(ctx context.Context, progress *automaticProg
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	result := map[string]attributionsource.Entry{}
-	remainingHashBytes := int64(64 << 20)
+
 	if progress == nil || progress.store == nil {
 		return result, nil
 	}
@@ -67,6 +67,7 @@ func automaticEmptySourceMapEntries(ctx context.Context, progress *automaticProg
 			return nil, err
 		}
 		if !verified {
+			remainingHashBytes := cursor.SourceSize
 			if !automaticVerifiedJSONLHash(ctx, source.Path, cursor.SourceSize, cursor.Fingerprint, &remainingHashBytes) {
 				return nil, errAutomaticSourceMap
 			}

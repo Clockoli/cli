@@ -411,6 +411,9 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 			}
 		}
 		n, err := p.publish(ctx, record, beforePublish)
+		if operation != nil && err == nil && n > 0 {
+			operation.Persisted = time.Now().UnixMilli()
+		}
 		if err != nil {
 			return n, err
 		}

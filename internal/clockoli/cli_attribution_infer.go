@@ -141,11 +141,26 @@ func runAttributionPortInfer(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	provider := attributionprovider.Provider{Executable: *executable, Model: *model}
+	var call *syncCall
+	if operation != nil {
+		operation.Calls = append(operation.Calls, syncCall{Start: time.Now().UnixMilli(), Wire: fingerprint, Bytes: len(wire), Submitted: len(cases)})
+		call = &operation.Calls[len(operation.Calls)-1]
+	}
 	result, err := provider.RunBatch(context.Background(), attributionprovider.BatchRequest{Consent: true, Prompt: wire, Timeout: 2 * time.Minute})
 	if err != nil {
 		file.Close()
 		fmt.Fprintln(stderr, "Provider invocation incomplete; private marker retained for inspection")
 		return 1
+	}
+	if call != nil {
+		call.End = time.Now().UnixMilli()
+		call.Resolved = len(result.Results)
+		for _, r := range result.Results {
+			if len(r.SelectedTaskIDs) > 0 {
+				call.Assigned++
+			}
+		}
+		call.Input, call.Cached, call.Output = result.InputTokens, result.CachedInputTokens, result.OutputTokens
 	}
 	record := portBatchRecord{
 		WireSHA256: fingerprint, Model: *model, Results: result.Results,
