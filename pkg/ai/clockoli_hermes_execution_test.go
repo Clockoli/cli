@@ -299,3 +299,62 @@ func TestHermesClosedParentRequiresExclusiveAndReconciledUsage(t *testing.T) {
 	}
 
 }
+
+func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	exec := func(q string) {
+		t.Helper()
+		if _, e := tx.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY,parent_session_id TEXT,created_source,rewind_count,started_at,ended_at,end_reason,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens);
+ CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,timestamp,role,finish_reason,display_kind,_compressed_summary,compacted);
+ CREATE TABLE session_model_usage(session_id,model,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,task);
+ INSERT INTO sessions VALUES ('p',NULL,'tui',0,1,3,'compression',1,2,3,4,5,1),('s','p','tui',0,3,9,'compression',2,6,10,3,9,4);
+ INSERT INTO messages VALUES(1,'p',2,'user',NULL,NULL,0,0),(2,'s',4,'assistant','stop',NULL,0,0),(3,'s',5,'user',NULL,NULL,0,0),(4,'s',8,'assistant','tool_calls',NULL,0,0);
+ INSERT INTO session_model_usage VALUES('s','gpt-6-sol',2,6,10,3,9,4,''),('s','other',2,99,99,0,1,0,'compression')`)
+	links := map[string]map[int64]string{"s": {3: "direct"}, "p": {1: "previous"}}
+	parts := []HermesInterval{{Start: 3000, End: 4000, Evidence: "previous"}, {Start: 5000, End: 8000, Evidence: "direct"}}
+	read := func(spans []HermesInterval) *HermesSessionUsage {
+		v, err := hermesSessionUsage(context.Background(), tx, "s", time.Unix(1, 0), time.Unix(10, 0), links, spans)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if v := read(parts); v == nil || v.ClosedMS != 9000 || len(v.Evidence) != 2 || v.Usage.Model != "gpt-6-sol" || v.Usage.Counters != [5]int64{6, 10, 3, 9, 4} {
+		t.Fatalf("closed usage %+v", v)
+	}
+	if read(parts[1:]) != nil {
+		t.Fatal("missing inherited execution")
+	}
+	for _, change := range []string{
+		"UPDATE sessions SET ended_at=NULL WHERE id='s'",
+		"UPDATE sessions SET end_reason='closed' WHERE id='p'",
+		"UPDATE sessions SET rewind_count=1 WHERE id='s'",
+		"UPDATE messages SET finish_reason=NULL WHERE id=2",
+		"INSERT INTO messages VALUES(5,'s',6,'user',NULL,NULL,0,0)",
+		"INSERT INTO messages VALUES(6,'s',2,'user',NULL,NULL,0,0)",
+		"INSERT INTO messages VALUES(7,'s',7,'assistant','stop',NULL,0,0)",
+		"UPDATE session_model_usage SET output_tokens=20 WHERE task=''",
+		"UPDATE sessions SET ended_at=10 WHERE id='s'",
+		"INSERT INTO sessions SELECT 'branch',parent_session_id,created_source,0,3,9,'closed',2,6,10,3,9,4 FROM sessions WHERE id='s'",
+	} {
+		exec("SAVEPOINT changed")
+		exec(change)
+		if read(parts) != nil {
+			t.Errorf("unsafe after %s", change)
+		}
+		exec("ROLLBACK TO changed;RELEASE changed")
+	}
+}

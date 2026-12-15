@@ -92,11 +92,12 @@ type HermesExecution struct {
 // Only matched direct instructions cause a targeted delegation lookup. A
 // compression copy cannot own work dispatched in another native session.
 func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, error) {
-	return readHermesExecutions(ctx, path, start, end, match, nil)
+	return readHermesExecutions(ctx, path, start, end, match, nil, nil)
 }
 
 type HermesInterval struct {
 	Usage      *HermesOwnedUsage
+	SessionID  string
 	Evidence   string
 	Start, End int64
 	Partial    bool
@@ -104,15 +105,22 @@ type HermesInterval struct {
 
 func ReadHermesWork(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, error) {
 	var spans []HermesInterval
-	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans)
+	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, nil)
 	return workers, spans, err
 }
-func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval) ([]HermesExecution, error) {
+func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage) ([]HermesExecution, error) {
 	var out []HermesExecution
+	direct := map[string]map[int64]string{}
 	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
 		if ev == "" {
 			return nil
+		}
+		if sessions != nil {
+			if direct[m.SessionID] == nil {
+				direct[m.SessionID] = map[int64]string{}
+			}
+			direct[m.SessionID][m.ID] = ev
 		}
 		ops, e := hermesChildren(ctx, tx, path, m, ev, end)
 		if e != nil {
@@ -144,6 +152,24 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			}
 		}
 		out = append(out, ops...)
+		return nil
+	}, func(tx *sql.Tx) error {
+		if sessions == nil {
+			return nil
+		}
+		bySession := map[string][]HermesInterval{}
+		for _, v := range *parents {
+			bySession[v.SessionID] = append(bySession[v.SessionID], v)
+		}
+		for sid := range direct {
+			v, err := hermesSessionUsage(ctx, tx, sid, start, end, direct, bySession[sid])
+			if err != nil {
+				return err
+			}
+			if v != nil {
+				*sessions = append(*sessions, *v)
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -249,7 +275,7 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 	start, last := m.Timestamp.UnixMilli(), m.Timestamp.UnixMilli()
 	closePart := func(partial bool) {
 		if start > 0 && last > start {
-			out = append(out, HermesInterval{Start: start, End: last, Partial: partial})
+			out = append(out, HermesInterval{SessionID: m.SessionID, Start: start, End: last, Partial: partial})
 		}
 		start = 0
 	}

@@ -25,7 +25,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	if e != nil || len(requests) == 0 {
 		return e
 	}
-	ops, parents, e := ai.ReadHermesWork(ctx, path, start, end, func(row ai.LocalHermesDateMessage) string {
+	ops, parents, sessions, e := ai.ReadHermesResources(ctx, path, start, end, func(row ai.LocalHermesDateMessage) string {
 		ev := store.ScopedID("observation", id, row.SessionID, "id:"+strconv.FormatInt(row.ID, 10))
 		if row.MessageUID != "" {
 			ev = store.ScopedID("observation", id, "uid:"+row.MessageUID, "user", strconv.FormatInt(row.Timestamp.UnixMilli(), 10))
@@ -74,7 +74,13 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 			spans = append(spans, activitystore.InstructionSpan{Proof: proof, Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis})
 		}
 	}
-	return store.SaveWindowSpans(ctx, id, cursor, spans, requests)
+	var proofs []activitystore.HermesSessionProof
+	for _, v := range sessions {
+		proofs = append(proofs, activitystore.HermesSessionProof{
+			Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS,
+			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
+	}
+	return store.SaveWindowSpans(ctx, id, cursor, spans, requests, proofs...)
 }
 
 // Worker durations remain cumulative across distinct parallel agents.

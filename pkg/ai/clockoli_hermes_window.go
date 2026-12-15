@@ -16,9 +16,9 @@ import (
 // database. Only replacement of the opened file, not a WAL append, breaks the
 // identity check. The caller stages pages and publishes only after success.
 func StreamHermesWindow(ctx context.Context, path string, start, end time.Time, directOnly bool, visit func([]LocalHermesDateMessage, []LocalHermesSessionRow) error) error {
-	return streamHermesWindow(ctx, path, start, end, directOnly, visit, nil)
+	return streamHermesWindow(ctx, path, start, end, directOnly, visit, nil, nil)
 }
-func streamHermesWindow(ctx context.Context, path string, start, end time.Time, directOnly bool, visit func([]LocalHermesDateMessage, []LocalHermesSessionRow) error, inspect func(*sql.Tx, LocalHermesDateMessage) error) error {
+func streamHermesWindow(ctx context.Context, path string, start, end time.Time, directOnly bool, visit func([]LocalHermesDateMessage, []LocalHermesSessionRow) error, inspect func(*sql.Tx, LocalHermesDateMessage) error, finish func(*sql.Tx) error) error {
 	if start.IsZero() || !start.Before(end) || visit == nil {
 		return localHermesInvalid("invalid window")
 	}
@@ -201,6 +201,11 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 	ids.Close()
 	if err = flush(); err != nil {
 		return err
+	}
+	if finish != nil {
+		if err = finish(tx); err != nil {
+			return err
+		}
 	}
 	if err = check(); err != nil {
 		return err

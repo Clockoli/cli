@@ -1,0 +1,200 @@
+//go:build (!freebsd && !openbsd && !netbsd && !dragonfly) || (freebsd && (amd64 || arm64)) || (openbsd && (amd64 || arm64))
+
+package activitystore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+)
+
+// A proof references an existing physical session counter, never a copy.
+// Resolve every dependency against live, authorized links on each read.
+type HermesSessionProof struct {
+	Session  string
+	ClosedMS int64
+	Evidence []string
+	Proof    *HermesProof
+}
+
+func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation int64, requests map[string]string, sessions []HermesSessionProof) error {
+	seen := map[string]bool{}
+	for _, sid := range requests {
+		if seen[sid] {
+			continue
+		}
+		seen[sid] = true
+		if _, e := tx.ExecContext(ctx, `DELETE FROM hermes_session_proofs WHERE usage_id IN
+ (SELECT id FROM usage_events WHERE source_id=? AND session_id=?)`, id, sid); e != nil {
+			return e
+		}
+	}
+	for _, v := range sessions {
+		local := false
+		for _, ev := range v.Evidence {
+			if requests[ev] == "" || !digest(ev) {
+				return ErrConflict
+			}
+			local = local || requests[ev] == v.Session
+		}
+		if !local || v.ClosedMS <= 0 || v.Proof == nil {
+			return ErrConflict
+		}
+		usage, e := bindHermesUsage(ctx, tx, id, v.Session, v.Proof)
+		if e != nil {
+			return e
+		}
+		if usage == "" {
+			continue
+		}
+		deps, e := json.Marshal(v.Evidence)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs VALUES(?,?,?,?)", usage, generation, v.ClosedMS, string(deps)); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// Never accept a partial set of owners. A revoked dependency, shared
+// request or an override must not silently turn mixed work into single-task
+// usage. A counter already allocated at finer granularity takes precedence.
+const hermesOwners = `WITH linked AS (` + currentWorkLinks + ` AND s.harness='hermes' AND (?1='' OR d.scope_id=?1))
+ SELECT a.scope_id,a.evidence_id,a.task_id,a.session_id,a.timestamp_ms,
+ EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=a.source_id AND i.generation=a.source_generation
+ AND i.evidence_id=a.evidence_id AND i.usage_id IS NOT NULL)
+ FROM linked a`
+
+const hermesSessions = `SELECT u.id,u.session_id,p.closed_ms,p.evidence,u.input_tokens,u.cached_tokens,
+ u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,'')
+ FROM hermes_session_proofs p JOIN usage_events u ON u.id=p.usage_id
+ JOIN sources s ON s.source_id=u.source_id AND s.generation=p.generation AND s.harness='hermes' AND s.status='complete'
+ WHERE u.scope_kind='session' AND u.semantics='cumulative'
+ AND NOT EXISTS(SELECT 1 FROM native_executions n WHERE n.child_session_id=u.session_id OR n.usage_id=u.id)
+ AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.usage_id=u.id)
+ AND NOT EXISTS(SELECT 1 FROM usage_events z WHERE z.session_id=u.session_id AND z.id<>u.id)
+ ORDER BY p.closed_ms,u.id`
+
+func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string, out *TaskWorkReport, total *workAccumulator, byAgent, byTask map[string]*workAccumulator) error {
+	rows, e := tx.QueryContext(ctx, hermesOwners, scope)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	type owner struct{ scope, task, session string }
+	owners := map[string]owner{}
+	pending := map[owner]bool{}
+	allocated := map[string]bool{}
+	for rows.Next() {
+		var ev string
+		var at int64
+		var o owner
+		var billed bool
+		if e = rows.Scan(&o.scope, &ev, &o.task, &o.session, &at, &billed); e != nil {
+			return e
+		}
+		blocked, err := s.workBlocked(ctx, tx, o.scope, ev, o.task)
+		if err != nil {
+			return err
+		}
+		if old, ok := owners[ev]; blocked || ok && old != o {
+			owners[ev] = owner{}
+		} else {
+			owners[ev] = o
+		}
+		if blocked {
+			continue
+		}
+		if billed {
+			allocated[o.session] = true
+		}
+		if at >= lo && at < hi {
+			pending[o] = true
+		}
+	}
+	if e = rows.Err(); e != nil || len(owners) == 0 {
+		return e
+	}
+	rows, e = tx.QueryContext(ctx, hermesSessions)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var usage, sid, raw, model string
+		var at int64
+		var in, read, write, output, reason sql.NullInt64
+		if e = rows.Scan(&usage, &sid, &at, &raw, &in, &read, &write, &output, &reason, &model); e != nil {
+			return e
+		}
+		var deps []string
+		if e = json.Unmarshal([]byte(raw), &deps); e != nil {
+			return e
+		}
+		var verified owner
+		local := false
+		for _, ev := range deps {
+			o := owners[ev]
+			if o.task == "" || verified.task != "" && (verified.task != o.task || verified.scope != o.scope) {
+				local = false
+				break
+			}
+			verified = o
+			local = local || o.session == sid
+		}
+		if !local || allocated[sid] || total.usage[usage] {
+			continue
+		}
+		allocated[sid] = true
+		// The close belongs to exactly one half-open reporting window. A
+		// session has no request ordinal, operation, duration or display interval.
+		if at < lo || at >= hi {
+			continue
+		}
+		task := verified.task
+		if byTask[task] == nil {
+			out.Tasks[task] = &NativeWork{}
+			byTask[task] = accumulator(out.Tasks[task])
+		}
+		if byAgent["hermes"] == nil {
+			out.Agents["hermes"] = &NativeWork{}
+			byAgent["hermes"] = accumulator(out.Agents["hermes"])
+		}
+		sample := &WorkSample{Basis: "hermes-session", Agent: "hermes", Scope: verified.scope, Tasks: []string{task}, At: at, End: at}
+		tokens, err := tokenTotal("hermes", in, read, write, &output, reason, sql.NullInt64{})
+		if err != nil {
+			return err
+		}
+		if model = modelName(model); model == "" {
+			model = "unknown"
+		}
+		for _, m := range []*NativeWork{&out.Total, out.Agents["hermes"], out.Tasks[task], &sample.NativeWork} {
+			m.SessionUsage++
+			if e = m.addTokens(tokens, in, read, write, output, reason); e != nil {
+				return e
+			}
+			if e = m.model(model).addTokens(tokens, in, read, write, output, reason); e != nil {
+				return e
+			}
+		}
+		total.usage[usage] = true
+		out.Samples = append(out.Samples, sample)
+	}
+	if e = rows.Err(); e != nil {
+		return e
+	}
+	unknown := map[string]bool{}
+	for o := range pending {
+		if !allocated[o.session] && out.Tasks[o.task] != nil {
+			unknown[o.session] = true
+			out.Tasks[o.task].UnknownSessions++
+		}
+	}
+	if a := out.Agents["hermes"]; a != nil {
+		a.UnknownSessions = len(unknown)
+		out.Total.UnknownSessions = len(unknown)
+	}
+	return nil
+}

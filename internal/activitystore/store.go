@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 24
+const schemaVersion = 25
 
 type Options struct {
 	ConfigDir string
@@ -1212,6 +1212,21 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=24`); e != nil {
+			return e
+		}
+	}
+	if v < 25 {
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS hermes_session_proofs(
+ usage_id TEXT PRIMARY KEY REFERENCES usage_events(id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL,closed_ms INTEGER NOT NULL,evidence TEXT NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS invalidate_hermes_session AFTER UPDATE ON usage_events
+ WHEN OLD.scope_kind='session' AND (OLD.session_id IS NOT NEW.session_id OR OLD.source_id IS NOT NEW.source_id
+ OR OLD.input_tokens IS NOT NEW.input_tokens OR OLD.output_tokens IS NOT NEW.output_tokens
+ OR OLD.cached_tokens IS NOT NEW.cached_tokens OR OLD.cache_write_tokens IS NOT NEW.cache_write_tokens
+ OR OLD.reasoning_tokens IS NOT NEW.reasoning_tokens OR OLD.model IS NOT NEW.model
+ OR OLD.scope_kind IS NOT NEW.scope_kind OR OLD.semantics IS NOT NEW.semantics)
+ BEGIN DELETE FROM hermes_session_proofs WHERE usage_id=OLD.id; END;
+ PRAGMA user_version=25`); e != nil {
 			return e
 		}
 	}

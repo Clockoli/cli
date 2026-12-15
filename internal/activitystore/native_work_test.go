@@ -639,3 +639,104 @@ func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
 		t.Fatal("model label privacy")
 	}
 }
+
+func TestHermesSessionOnlyUsage(t *testing.T) {
+	for _, mode := range []string{"exclusive", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, source, p, _ := reviewCandidateSetFixture(t)
+			d := p.Decisions[0]
+			sid := batch(source).Sessions[0].ID
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := s.db.Exec(q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec("UPDATE observations SET role='user';UPDATE usage_events SET semantics='cumulative',input_tokens=8,cached_tokens=9,cache_write_tokens=4,output_tokens=7,reasoning_tokens=1")
+			d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+			if mode == "shared" {
+				other := s.ScopedID("task", "second")
+				if _, e := s.UpsertAttributionTask(ctx, AttributionTask{ID: other, Text: "second task"}, 0); e != nil {
+					t.Fatal(e)
+				}
+				exec(`INSERT INTO time_entries(id,scope_id,task_id,task_kind_id,url_id,repo_id,issue_id,issue_kind,start_ms,end_ms,source_revision,seen_revision)
+ SELECT ?,scope_id,?,task_kind_id,url_id,repo_id,issue_id,issue_kind,200,350,source_revision,seen_revision FROM time_entries`, s.ScopedID("entry", "second"), other)
+				d.Links = append(d.Links, other)
+			}
+			p.Decisions = []ReconciliationDecision{d}
+			if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+				t.Fatal(e)
+			}
+			proof := &HermesProof{Model: "gpt-6-sol", Counters: [5]int64{8, 9, 4, 7, 1}}
+			v := HermesSessionProof{Session: sid, ClosedMS: 800, Evidence: []string{d.EvidenceID}, Proof: proof}
+			links := map[string]string{d.EvidenceID: sid}
+			if mode == "missing" {
+				ev := s.ScopedID("prior", "missing")
+				v.Evidence = append(v.Evidence, ev)
+				links[ev] = s.ScopedID("prior", "session")
+			}
+			span := InstructionSpan{Evidence: d.EvidenceID, Start: 101, End: 200, Basis: "derived-parent"}
+			if mode == "allocated" {
+				span.Proof = proof
+			}
+			if mode == "worker" {
+				op := NativeExecution{Evidence: d.EvidenceID, Operation: s.ScopedID("worker", "one"), Child: sid, Usage: batch(source).Usage[0].ID, CompletedMS: 650}
+				if e := s.SaveExecutions(ctx, source, 1, links, []NativeExecution{op}); e != nil {
+					t.Fatal(e)
+				}
+			}
+			c, _, _ := s.Cursor(ctx, source)
+			for i := 0; i < 2; i++ {
+				if e := s.SaveWindowSpans(ctx, source, c, []InstructionSpan{span}, links, v); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if mode == "changed" {
+				exec("UPDATE usage_events SET input_tokens=input_tokens+1")
+			}
+			if mode == "revoked" {
+				exec("UPDATE reconciliation_publications SET retired=1")
+			}
+			report := func(lo, hi int64) *TaskWorkReport {
+				r, e := s.TimeReport(ctx, lo, hi)
+				if e != nil {
+					t.Fatal(e)
+				}
+				return r.AIWork
+			}
+			a := report(0, 1000)
+			b := report(800, 1000)
+			if mode != "exclusive" {
+				if b != nil {
+					t.Fatalf("unexpected close charge %+v", b)
+				}
+				if mode == "revoked" {
+					if a != nil {
+						t.Fatal("revoked")
+					}
+					return
+				}
+				if mode == "allocated" || mode == "worker" {
+					if a.Total.TokenEvents != 1 || *a.Total.Tokens != 28 {
+						t.Fatal("duplicate")
+					}
+				} else if a.Total.TokenEvents != 0 || a.Total.UnknownSessions != 1 {
+					t.Fatalf("ambiguous %+v", a.Total)
+				}
+				return
+			}
+			if b == nil || b.Total.Requests != 0 || b.Total.Operations != 0 || b.Total.Unknown != 0 || b.Total.Duration != nil || b.Total.Elapsed != nil || len(b.Samples) != 1 || b.Samples[0].Basis != "hermes-session" || b.Samples[0].Request != 0 {
+				t.Fatal("fabricated interval or request")
+			}
+			if report(0, 800).Total.TokenEvents != 0 || a.Total.Requests != 1 || a.Total.UnallocatedParents != 1 || *a.Total.Duration != 99 {
+				t.Fatal("window or allocation")
+			}
+			for _, m := range []*NativeWork{&a.Total, a.Agents["hermes"], a.Tasks[d.TaskID], &b.Total} {
+				if m.SessionUsage != 1 || m.TokenEvents != 1 || *m.Tokens != 28 || *m.Models["gpt-6-sol"].Tokens != 28 || m.UnknownSessions != 0 {
+					t.Fatalf("session metrics %+v", m)
+				}
+			}
+		})
+	}
+}

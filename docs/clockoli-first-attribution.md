@@ -350,8 +350,7 @@ the parent. Synchronous human clarification waits are excluded. A compression
 or missing terminal boundary gives only a partial interval to the last observed
 operation. A hidden interruption cannot extend it. Never extend it to the
 next instruction. The parent contributes only
-time outside the union of measured workers and never contributes its session
-token totals. The `basis` field distinguishes native turns, event-derived turns,
+time outside the union of measured workers. Parent tokens are accounted separately. The `basis` field distinguishes native turns, event-derived turns,
 parent intervals and partial prefixes. The calendar details expose the export
 time, which does not certify collection or matching freshness.
 
@@ -433,7 +432,24 @@ Schema 20 binds keyed Codex response counters to verified completed instruction
 spans. Only one stream contributes to each span. Old transcripts without
 response records retain the guarded counter fallback. The response ID is
 deduplicated, cached reads are included in native input, and reasoning is
-included in output. Hermes parent tokens remain unallocated.
+included in output.
+
+Schema 25 retains keyed dependencies for closed Hermes parent counters.
+The main billing stream must reconcile with the native session and all
+responses must be covered by verified parent activity. All direct and
+inherited evidence must still authorize exactly one common task. A missing,
+revoked or conflicting link leaves the counter unknown. Worker counters
+and usage already owned by a request are excluded from this path.
+
+A verified session contributes one usage event at native close in the
+half-open reporting window containing that instant. The model breakdown
+stays in the local report. The calendar uses basis `hermes-session` with
+request ordinal zero and a null duration. These rows add no requests,
+time or operations. `hermes_session_usage_events` counts these charges.
+`hermes_requests_without_parent_usage` counts requests lacking individual
+allocations even if their task has session usage. `hermes_sessions_without_usage`
+counts distinct sessions with linked requests in the window and no verified
+parent allocation.
 
 Each daily matching pass offers each available agent its own bounded turn.
 Small Hermes lineages share the existing batch budget. Uncertain exclusions

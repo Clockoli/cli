@@ -40,7 +40,7 @@ const linkCatalog = `
 
 // Only public model families cross the metadata boundary. Custom endpoints,
 // aliases, paths and user-controlled free text stay out of the work report.
-var publicModel = regexp.MustCompile(`^(?:(?:openai|anthropic|google|deepseek|xai|mistralai|meta-llama|qwen)/)?((?:gpt-[0-9]o?|o[134]|claude|gemini|deepseek|grok|qwen[0-9]|llama|mistral)(?:[.-](?:[0-9]{1,8}|[rv][0-9]{1,2}|opus|sonnet|haiku|mini|nano|pro|flash|lite|turbo|astra|codex|chat|latest|preview|fast|thinking|reasoner|large|small|instruct)){0,8})$`)
+var publicModel = regexp.MustCompile(`^(?:(?:openai|anthropic|google|deepseek|xai|mistralai|meta-llama|qwen)/)?((?:gpt-[0-9]o?|o[134]|claude|gemini|deepseek|grok|qwen[0-9]|llama|mistral)(?:[.-](?:[0-9]{1,8}|[rv][0-9]{1,2}|opus|sonnet|haiku|mini|nano|pro|flash|lite|turbo|astra|sol|codex|chat|latest|preview|fast|thinking|reasoner|large|small|instruct)){0,8})$`)
 
 func modelName(raw string) string {
 	if m := publicModel.FindStringSubmatch(raw); m != nil {
@@ -188,15 +188,15 @@ type InstructionSpan struct {
 }
 
 func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan) error {
-	return s.saveInstructionSpans(ctx, id, cursor, spans, nil)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil)
 }
-func (s *Store) SaveWindowSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string) error {
+func (s *Store) SaveWindowSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions ...HermesSessionProof) error {
 	if requests == nil {
 		return ErrConflict
 	}
-	return s.saveInstructionSpans(ctx, id, cursor, spans, requests)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions)
 }
-func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string) error {
+func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof) error {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -264,6 +264,11 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 			}
 		}
 	}
+	if requests != nil {
+		if e = saveHermesSessions(ctx, tx, id, cursor.Generation, requests, sessions); e != nil {
+			return e
+		}
+	}
 	return tx.Commit()
 }
 
@@ -310,6 +315,8 @@ func (m *NativeWork) model(name string) *ModelWork {
 }
 
 type NativeWork struct {
+	SessionUsage       int                   `json:"hermes_session_usage_events,omitempty"`
+	UnknownSessions    int                   `json:"hermes_sessions_without_usage,omitempty"`
 	Models             map[string]*ModelWork `json:"by_model,omitempty"`
 	SharedUsage        int                   `json:"shared_usage_events,omitempty"`
 	UnallocatedParents int                   `json:"hermes_requests_without_parent_usage,omitempty"`
@@ -466,12 +473,10 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 		lookup := [3]string{scope, ev, task}
 		blocked, checked := overrides[lookup]
 		if !checked {
-			var choice string
-			err := tx.QueryRowContext(ctx, "SELECT choice_id FROM attribution_overrides WHERE context_id=? AND candidate_id=?", s.ScopedID("port-override-v4", scope, ev), s.ScopedID("port-candidate-v4", ev, task)).Scan(&choice)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
+			blocked, e = s.workBlocked(ctx, tx, scope, ev, task)
+			if e != nil {
+				return nil, e
 			}
-			blocked = err == nil && choice != task
 			overrides[lookup] = blocked
 		}
 		if blocked {
@@ -565,6 +570,9 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}
+	if e = s.addHermesSessions(ctx, tx, lo, hi, scope, out, total, byAgent, byTask); e != nil {
+		return nil, e
+	}
 	if len(out.Tasks) == 0 {
 		return nil, nil
 	}
@@ -586,7 +594,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			targets = append(targets, out.Tasks[task])
 		}
 		for _, m := range targets {
-			if !s.Operation && s.Agent == "hermes" && !parentUsage[s.Request] {
+			if !s.Operation && s.Request > 0 && s.Agent == "hermes" && !parentUsage[s.Request] {
 				m.UnallocatedParents++
 			}
 			if len(s.Tasks) > 1 {
@@ -808,4 +816,13 @@ func (r *TimeReport) ApplyHumanSnapshot(totals map[string]int64) {
 		r.HumanTimeMS = total
 		r.HumanSource = "local_bridge"
 	}
+}
+
+func (s *Store) workBlocked(ctx context.Context, tx *sql.Tx, scope, ev, task string) (bool, error) {
+	var choice string
+	err := tx.QueryRowContext(ctx, "SELECT choice_id FROM attribution_overrides WHERE context_id=? AND candidate_id=?", s.ScopedID("port-override-v4", scope, ev), s.ScopedID("port-candidate-v4", ev, task)).Scan(&choice)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return err == nil && choice != task, nil
 }
