@@ -18,7 +18,7 @@ import (
 // No prompts, native paths, task ids or usage from development are recorded.
 type syncOperation struct {
 	Started, Collected, Bridge, Selected, Eligible, Persisted, Published, Finished int64
-	Fresh, Missed, Growing                                                         int
+	Fresh, Missed, Growing, Prepared                                               int
 	Calls                                                                          []syncCall
 	fresh                                                                          map[string]int64
 }

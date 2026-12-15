@@ -220,6 +220,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	}
 	defer lock.Close()
 	matchNow := true
+	wait := attributionBridgeWait
 	if d != nil {
 		if d.read() != nil {
 			fmt.Fprintln(diag, "Invalid background state")
@@ -227,6 +228,11 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		now := time.Now()
 		matchNow = d.due(now)
+		// A pending nonce survives the timeout. Recheck the same handshake on
+		// each wake without adding another three minutes to collection cadence.
+		if d.Phase == "waiting" && d.Retry && d.Finished > 0 {
+			wait = min(wait, 20*time.Second)
+		}
 		operation = &syncOperation{Started: now.UnixMilli()}
 		if d.CompletionSince == 0 {
 			d.CompletionSince = d.Matching
@@ -327,9 +333,14 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	if missing > transitions {
 		deferred += missing - transitions
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), attributionBridgeWait)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	transport, err := clockolitime.AwaitBridgeTransport(ctx)
+	var transport clockolitime.TransportSnapshot
+	if d != nil {
+		transport, err = awaitWithLocalMapping(ctx, d.root)
+	} else {
+		transport, err = clockolitime.AwaitBridgeTransport(ctx)
+	}
 	if err != nil {
 		if errors.Is(err, clockolitime.ErrBridgeRetryable) {
 			return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_retryable"), 1)

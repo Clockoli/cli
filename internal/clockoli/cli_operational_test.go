@@ -144,3 +144,51 @@ func TestFreshCompletionScheduleUsesLedgerWindow(t *testing.T) {
 		t.Fatal("wrong completion window")
 	}
 }
+
+func TestLargeMapProgressWithoutChrome(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip()
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "claude"))
+	consent, _ := attributionConsentPath()
+	if _, e := attributionHistoryConsent(consent, true); e != nil {
+		t.Fatal(e)
+	}
+	if e := attributionPrivateDefaults(consent); e != nil {
+		t.Fatal(e)
+	}
+	dir := filepath.Join(home, "codex", "sessions")
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	file := filepath.Join(dir, "large.jsonl")
+	f, e := os.Create(file)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.WriteString(`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"native","source":"cli"}}` + "\n")
+	block := `{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"function_call_output","output":"` + strings.Repeat("x", 1<<20) + `"}}` + "\n"
+	for range 33 {
+		if _, e = f.WriteString(block); e != nil {
+			t.Fatal(e)
+		}
+	}
+	f.WriteString(`{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[]}}` + "\n")
+	f.Close()
+	var out strings.Builder
+	for range 2 {
+		if runPersistentCollect([]string{"collect", "--harness", "codex", "--activity-start-utc", "2025-12-31T00:00:00Z", "--activity-end-utc", "2026-01-02T00:00:00Z"}, &out, &out) != 0 {
+			t.Fatal(out.String())
+		}
+	}
+	if n := advanceLargeMaps(context.Background(), filepath.Dir(consent)); n != 1 {
+		t.Fatalf("offline map count %d", n)
+	}
+	if n := advanceLargeMaps(context.Background(), filepath.Dir(consent)); n != 0 {
+		t.Fatal("unnecessary replay")
+	}
+}
