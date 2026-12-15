@@ -191,7 +191,17 @@ func (s *Store) ReplaceIndexedActivities(ctx context.Context, sourceID string, e
 	// A changed sanitized direct-user excerpt can keep the collector cursor
 	// unchanged (notably for a mutable SQLite snapshot). Invalidate cached
 	// classifications in the same transaction as the keyed FTS replacement.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions WHERE source_id=?`, sourceID); err != nil {
+	// The source trigger removes the whole search index on an append.
+	// Rebuilding that empty index does not change already sealed turns.
+	// Admit only a per-decision proof at this exact, authenticated EOF.
+	// Replacing an existing changed excerpt still invalidates the source.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions AS d
+        WHERE d.source_id=?1 AND NOT EXISTS(
+          SELECT 1 FROM sources s JOIN codex_append_proofs proof ON proof.decision_id=d.id
+          WHERE ?2=0 AND s.source_id=d.source_id AND s.harness='codex' AND s.type='jsonl'
+          AND s.generation=d.source_generation AND s.source_identity=d.source_identity
+          AND s.status='complete' AND s.offset=s.source_size AND s.offset>d.source_size
+          AND proof.fingerprint=s.fingerprint AND proof.size=s.offset)`, sourceID, count); err != nil {
 		return errors.New("activitystore: index invalidation failed")
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM attribution_activities WHERE source_id=?`, sourceID); err != nil {

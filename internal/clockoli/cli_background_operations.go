@@ -24,6 +24,7 @@ type syncOperation struct {
 	Fresh, Missed, Growing, Prepared                                               int
 	Calls                                                                          []syncCall
 	fresh                                                                          map[string]int64
+	repair                                                                         map[string]bool
 }
 type syncCall struct {
 	Start, End                           int64

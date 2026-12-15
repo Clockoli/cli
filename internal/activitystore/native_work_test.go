@@ -381,6 +381,11 @@ func TestCompletedCodexPublicationSurvivesVerifiedAppendOnly(t *testing.T) {
 		if e := apply(ctx, b); e != nil {
 			t.Fatal(e)
 		}
+		// The normal mapper rebuilds the keyed search index after the
+		// source cursor trigger removes it, even on a direct-only wake.
+		if e := s.ReplaceIndexedActivities(ctx, source, next, []IndexedActivity{{ID: s.ScopedID("activity", i), Text: "completed development work"}}); e != nil {
+			t.Fatal(e)
+		}
 		r, e := s.TimeReport(ctx, 0, 2000)
 		if e != nil {
 			t.Fatal(e)

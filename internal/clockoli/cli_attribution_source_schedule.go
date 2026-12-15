@@ -42,6 +42,36 @@ func automaticWindowSourceSchedule(ctx context.Context, progress *automaticProgr
 		return nil, 0, err
 	}
 	defer tx.Rollback()
+	if operation != nil && operation.responsive && !operation.Direct {
+		// An interrupted index rebuild may have left the native operation
+		// and original publication but no materialized decision. Prioritize
+		// only the ordinary replay of that source, after fresh completions.
+		// These hints must never select a task or skip a source check.
+		rows, e := tx.QueryContext(ctx, `SELECT DISTINCT i.source_id FROM instruction_spans i
+          JOIN sources s ON s.source_id=i.source_id AND s.generation=i.generation
+          WHERE s.harness='codex' AND s.status='complete' AND i.basis IN ('native-turn','event-turn')
+          AND EXISTS (SELECT 1 FROM reconciliation_publications p WHERE p.source_id=i.source_id
+            AND p.evidence_id=i.evidence_id AND p.retired=0 AND p.row_count>0)
+          AND NOT EXISTS (SELECT 1 FROM reconciliation_decisions d WHERE d.evidence_id=i.evidence_id AND d.source_id=i.source_id)
+          ORDER BY i.source_id LIMIT 32`)
+		if e != nil {
+			return nil, 0, e
+		}
+		operation.repair = map[string]bool{}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, 0, err
+			}
+			operation.repair[id] = true
+		}
+		if e := rows.Err(); e != nil {
+			rows.Close()
+			return nil, 0, e
+		}
+		rows.Close()
+	}
 	eligible := make(map[string]bool, len(allowed))
 	deferred := 0
 	for key, enabled := range allowed {
@@ -124,10 +154,12 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 			deferred++
 			continue
 		}
-		if operation != nil && operation.Fresh > 0 {
+		if operation != nil && (operation.Fresh > 0 || len(operation.repair) > 0) {
 			id, e := p.store.SourceID("codex", "jsonl", path)
 			if e == nil && operation.fresh[id] > 0 {
 				priority[path] = operation.fresh[id]
+			} else if e == nil && operation.repair[id] {
+				priority[path] = operation.Collected + 1
 			}
 		}
 		if operation != nil && operation.Direct && len(operation.fresh) > 0 && priority[path] == 0 {
