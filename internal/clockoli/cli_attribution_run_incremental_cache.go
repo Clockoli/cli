@@ -460,7 +460,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			return incrementalIndex{}, false
 		}
 		var old incrementalIndex
-		if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || !(sameRetrievalPolicy(p.input.AlgorithmVersion, old.Policy) || replay != nil && exactPriorAbstention(p.input.AlgorithmVersion, wireSHA, old)) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
+		if json.Unmarshal(raw, &old) != nil || old.ScopeID != p.input.ScopeID || old.Model != p.model || old.Prompt != portPromptVersion || !(sameRetrievalPolicy(p.input.AlgorithmVersion, old.Policy) || replay != nil && (directivePredecessor(p.input.AlgorithmVersion, old.Policy) || exactPriorAbstention(p.input.AlgorithmVersion, wireSHA, old))) || old.DB != prepared.DB || old.ProviderSource != p.providerSource || old.Workspace == prepared.Workspace || filepath.Dir(old.Workspace) != root || filepath.Base(old.Workspace)+".json" != file.Name() {
 			return incrementalIndex{}, false
 		}
 		signature := old.Seal
@@ -607,12 +607,18 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 				continue
 			}
 			legacy := !sameRetrievalPolicy(p.input.AlgorithmVersion, old.Policy)
+			if legacy && directivePredecessor(p.input.AlgorithmVersion, old.Policy) {
+				// Keep the existing publication under its original policy.
+				// Do not translate an old paid result into a new decision.
+				replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget, keys)
+				continue
+			}
 			if legacy {
 				if !bytes.Equal(priorWire, wire) || !replay.priorAbstentionOwner(context.Background(), p, old) {
 					continue
 				}
 			} else {
-				replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget)
+				replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget, keys)
 			}
 			for _, c := range p.fullCases {
 				if prior, ok := picked[c.ID]; ok && file.Name() >= prior {

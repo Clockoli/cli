@@ -121,3 +121,27 @@ func TestPriorRetrievalCanReuseOnlyTheIdenticalInsufficientWire(t *testing.T) {
 		t.Fatal("unrelated verdict crossed policy")
 	}
 }
+
+func TestDirectiveUpgradeRetainsOnlyTheCurrentOriginalResult(t *testing.T) {
+	const old = "general-lexical-v6"
+	if !directivePredecessor("general-lexical-v7", old) || directivePredecessor(old, old) || directivePredecessor("general-lexical-v8", old) || directivePredecessor("general-lexical-v7", "general-lexical-v5") {
+		t.Fatal("unsupported policy upgrade")
+	}
+	row := activitystore.ReconciliationDecision{ID: "id", Category: "semantic", InvocationID: "receipt", Outcome: "linked", Links: []string{"task"}}
+	if !keepPublishedDirectiveOwner(row, row) {
+		t.Fatal("current original rejected")
+	}
+	for _, change := range []func(*activitystore.ReconciliationDecision){
+		func(x *activitystore.ReconciliationDecision) { x.ID = "" },
+		func(x *activitystore.ReconciliationDecision) { x.Category = "explicit" },
+		func(x *activitystore.ReconciliationDecision) { x.InvocationID = "different" },
+		func(x *activitystore.ReconciliationDecision) { x.Outcome = "abstained" },
+		func(x *activitystore.ReconciliationDecision) { x.Links = []string{"other"} },
+	} {
+		other := row
+		change(&other)
+		if keepPublishedDirectiveOwner(row, other) {
+			t.Fatal("accepted different decision")
+		}
+	}
+}

@@ -190,7 +190,18 @@ func (p *attributionRunPublication) newReplay(ctx context.Context, prepared Attr
 	return r
 }
 
-func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublication, ix incrementalIndex, cases []attributionprovider.BatchCase, proofs map[prefixProof]bool, budget *int64) {
+// v7 changes direct admission only. A new deterministic result blocks
+// retention via conflicts. Never infer compatibility for future policies.
+func directivePredecessor(current, prior string) bool {
+	return current == "general-lexical-v7" && prior == "general-lexical-v6"
+}
+
+func keepPublishedDirectiveOwner(want, got activitystore.ReconciliationDecision) bool {
+	return got.ID != "" && got.Category == "semantic" && got.InvocationID == want.InvocationID &&
+		got.Outcome == want.Outcome && slices.Equal(got.Links, want.Links)
+}
+
+func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublication, ix incrementalIndex, cases []attributionprovider.BatchCase, proofs map[prefixProof]bool, budget *int64, keys map[string]string) {
 	if r == nil {
 		return
 	}
@@ -228,14 +239,28 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 			continue
 		}
 		key := activitystore.ReconciliationCandidateSet{ScopeID: p.input.ScopeID, ScopeRevision: p.input.ScopeRevision, ModelID: p.model, PromptVersion: p.input.PromptVersion, AlgorithmVersion: p.input.AlgorithmVersion, SourceID: ev.SourceID, SourceCursor: ev.Cursor, EvidenceID: ev.ID, ContextID: ix.Batch.ContextID}
+		predecessor := directivePredecessor(key.AlgorithmVersion, ix.Policy)
+		if predecessor {
+			// Only a still-live original publication may be retained. Never
+			// replace a v7 decision, including a retirement. A negative case
+			// additionally requires the exact same current options and input.
+			cur, present := p.publications[ev.ID]
+			if !present || cur.ExpectedVersion != 0 || keys[alias] == "" || len(decision.SelectedTaskIDs) == 0 && entry.Key != keys[alias] {
+				continue
+			}
+			key.AlgorithmVersion = ix.Policy
+		}
 		version, owner, valid := p.store.ReplayOwner(ctx, key)
+		if predecessor && owner != ix.Batch.ContextID {
+			continue
+		}
 		if !valid {
 			continue
 		}
 		key.ExpectedVersion = version
 		// Abstentions are reusable for the exact case via incrementalReuse. An
 		// unrelated shortlist is not a rejection of an unoffered historical link.
-		if len(decision.SelectedTaskIDs) == 0 {
+		if !predecessor && len(decision.SelectedTaskIDs) == 0 {
 			// A current, explicit unrelated verdict for a task is contrary
 			// evidence. Insufficient context is not a negative assertion.
 			if owner == key.ContextID && decision.ReasonCode == "unrelated" {
@@ -261,6 +286,16 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 				row.Outcome = "linked"
 			}
 			row.ID = p.store.ScopedID("port-decision-v4", row.ContextID, row.TaskID, row.CandidateSetID, strconv.FormatInt(row.TaskRevision, 10), strconv.FormatInt(row.ScopeRevision, 10), ev.Cursor.Fingerprint, row.Outcome, strings.Join(row.Links, "\x00"), row.InvocationID)
+			if predecessor {
+				// Exact read-back checks the current complete source cursor,
+				// authorized scope, task revisions and every linked task.
+				stored, ok, err := p.store.ReconciliationDecision(ctx, row)
+				if err != nil || !ok || !keepPublishedDirectiveOwner(row, stored) {
+					valid = false
+					break
+				}
+				row.ID = stored.ID
+			}
 			key.Decisions = append(key.Decisions, row)
 		}
 		if !valid {
