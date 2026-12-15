@@ -111,7 +111,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		if err := os.MkdirAll(filepath.Dir(claudeJournal), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(claudeJournal, []byte(fmt.Sprintf(`{"type":"user","sessionId":"native-claude","timestamp":%q,"message":{"role":"user","content":"Fix private task title feature"}}`, recent.Add(4*time.Second).Format(time.RFC3339))+"\n"), 0600); err != nil {
+		if err := os.WriteFile(claudeJournal, []byte(fmt.Sprintf(`{"type":"user","sessionId":"native-claude","timestamp":%q,"message":{"role":"user","content":"Fix private task title feature in acme/foo"}}`, recent.Add(4*time.Second).Format(time.RFC3339))+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if partialHermes {
@@ -138,7 +138,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 			}
 		}
 		if withOpenCode || indexedHermes {
-			if _, err := live.Exec(`UPDATE sessions SET created_source='tui' WHERE id='synthetic'; UPDATE messages SET timestamp=?, content='Fix private task title feature' WHERE id=1`, recent.Add(2*time.Second).Unix()); err != nil {
+			if _, err := live.Exec(`UPDATE sessions SET created_source='tui' WHERE id='synthetic'; UPDATE messages SET timestamp=?, content='Fix private task title feature in acme/foo' WHERE id=1`, recent.Add(2*time.Second).Unix()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -164,7 +164,7 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		for _, query := range []string{
 			`CREATE TABLE session(id TEXT); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT,time_created INTEGER);`,
 			`PRAGMA journal_mode=WAL`,
-			fmt.Sprintf(`INSERT INTO session VALUES('open-synthetic'); INSERT INTO message VALUES('native-user','open-synthetic',%d,'{"role":"user"}'); INSERT INTO message VALUES('native-assistant','open-synthetic',%d,'{"role":"assistant"}'); INSERT INTO part VALUES('native-part','native-user','open-synthetic','{"type":"text","text":"Fix private task title feature in foo"}',%d); INSERT INTO part VALUES('private-assistant','native-assistant','open-synthetic','{"type":"text","text":"assistant private"}',%d);`, recent.Add(2*time.Second).UnixMilli(), recent.Add(3*time.Second).UnixMilli(), recent.Add(2*time.Second).UnixMilli(), recent.Add(3*time.Second).UnixMilli()),
+			fmt.Sprintf(`INSERT INTO session VALUES('open-synthetic'); INSERT INTO message VALUES('native-user','open-synthetic',%d,'{"role":"user"}'); INSERT INTO message VALUES('native-assistant','open-synthetic',%d,'{"role":"assistant"}'); INSERT INTO part VALUES('native-part','native-user','open-synthetic','{"type":"text","text":"Fix private task title feature in acme/foo"}',%d); INSERT INTO part VALUES('private-assistant','native-assistant','open-synthetic','{"type":"text","text":"assistant private"}',%d);`, recent.Add(2*time.Second).UnixMilli(), recent.Add(3*time.Second).UnixMilli(), recent.Add(2*time.Second).UnixMilli(), recent.Add(3*time.Second).UnixMilli()),
 		} {
 			if _, err := openCodeDB.Exec(query); err != nil {
 				t.Fatal(err)
@@ -548,7 +548,7 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			}
 		}
 		if changeText && pass == 0 {
-			if _, err := openCodeDB.Exec(`UPDATE part SET data='{"type":"text","text":"Fix private task title feature in foo changed"}' WHERE id='native-part'`); err != nil {
+			if _, err := openCodeDB.Exec(`UPDATE part SET data='{"type":"text","text":"Fix private task title feature in acme/foo changed"}' WHERE id='native-part'`); err != nil {
 				t.Fatal(err)
 			}
 		}

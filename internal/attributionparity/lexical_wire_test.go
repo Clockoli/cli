@@ -20,11 +20,11 @@ func TestGeneralLexicalWireExcludesUnrelatedChunksAndReferences(t *testing.T) {
 	}
 	chunks, _ := json.Marshal([]string{"Authorization: Bearer FAKE_SENTINEL_UNRELATED", "Implement durable snapshot cursor reconciliation", "Run all remaining tests. Install the release.", "Unrelated personal note FAKE_SENTINEL_LAST"})
 	refs, _ := json.Marshal([]string{"https://unrelated.example/FAKE_SENTINEL_REF"})
-	if _, err := db.Exec(`insert into activities values('A','E','codex','S','2026-12-10T12:00:00.000Z','completed',null,null,null,'FAKE_SENTINEL_BRANCH',?,?,'[]',0)`, string(chunks), string(refs)); err != nil {
+	if _, err := db.Exec(`insert into activities values('A','E','codex','S','2026-12-10T12:00:00.000Z','completed',null,null,'project','FAKE_SENTINEL_BRANCH',?,?,'[]',0)`, string(chunks), string(refs)); err != nil {
 		t.Fatal(err)
 	}
 	hit := map[string]any{"activity_alias": "A", "rank": 1, "lexical_seed_rank": 1, "term_overlap": 4, "title_overlap": 0, "repository_hint": false, "branch_hint": false, "explicit_reference": false, "score": 10.0}
-	retr := map[string]any{"policy": map[string]any{"activity_cohort_utc": []string{"2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"}}, "tasks": map[string]any{"T": map[string]any{"canonical_url": "https://example.invalid/task?private=FAKE_SENTINEL_QUERY", "title": "Durable snapshot cursor reconciliation password=FAKE_SENTINEL_TITLE", "description_retrieval_only": "Unrelated FAKE_SENTINEL_DESCRIPTION", "ranked_all": []map[string]any{hit}, "offers": map[string][]string{"200": {"A"}}}}}
+	retr := map[string]any{"policy": map[string]any{"activity_cohort_utc": []string{"2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"}}, "tasks": map[string]any{"T": map[string]any{"canonical_url": "https://example.invalid/org/project/issues/8?private=FAKE_SENTINEL_QUERY", "title": "Durable snapshot cursor reconciliation password=FAKE_SENTINEL_TITLE", "description_retrieval_only": "Unrelated FAKE_SENTINEL_DESCRIPTION", "ranked_all": []map[string]any{hit}, "offers": map[string][]string{"200": {"A"}}}}}
 	graph := filepath.Join(t.TempDir(), "graph.json")
 	if err := os.WriteFile(graph, []byte(`{"nodes":[],"edges":[]}`), 0600); err != nil {
 		t.Fatal(err)

@@ -66,31 +66,54 @@ func workCandidate(r activity, task map[string]any, offer map[string]any) bool {
 	}
 	path := strings.Split(strings.Trim(u.Path, "/"), "/")
 	verified := offer["evidence"] == "verified_continuation"
-	if repo != "" {
-		if len(path) < 3 {
-			return false
-		}
-		full := path[1]
-		base := strings.TrimSuffix(full, "-issues")
-		if strings.Contains(repo, "/") {
-			owner, name, _ := strings.Cut(repo, "/")
-			if owner != path[0] {
-				return false
-			}
-			repo = name
-		}
-		if repo != full && repo != base && repo != "manticore-"+base && !(verified && len(base) >= 4 && strings.HasSuffix(repo, "-"+base)) {
-			return false
-		}
-		if verified || offer["evidence"] == "adjacent_instruction" || offer["evidence"] == "reference_mention" && !supportingRef(text, raw) {
+	// A missing or redacted working directory is not positive work
+	// evidence. Even several exact title words can occur in personal work.
+	// An authenticated prior link can establish scope without a project name.
+	if repo == "" {
+		if verified {
 			return true
 		}
+		if offer["evidence"] == "reference_mention" {
+			return strings.HasPrefix(referenceDecision(text, raw, []string{raw}, true), "direct_")
+		}
+		if len(path) < 3 || path[0] == "" || path[1] == "" {
+			return false
+		}
+		// An explicit owner/repository in a work directive is project context.
+		// A URL, bare project token or a quoted example does not qualify.
+		project := path[0] + "/" + strings.TrimSuffix(path[1], "-issues")
+		for _, s := range wireClause.Split(strings.ToLower(scrubGeneral(text)), -1) {
+			if !refClause.MatchString(s) || supporting.MatchString(s) || quotation.MatchString(text) {
+				continue
+			}
+			for _, word := range strings.Fields(s) {
+				if strings.Trim(word, ".,:;()") == project {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	if verified || offer["evidence"] == "adjacent_instruction" {
+	if len(path) < 3 {
+		return false
+	}
+	full := path[1]
+	base := strings.TrimSuffix(full, "-issues")
+	if strings.Contains(repo, "/") {
+		owner, name, _ := strings.Cut(repo, "/")
+		if owner != path[0] {
+			return false
+		}
+		repo = name
+	}
+	if repo != full && repo != base && repo != "manticore-"+base && !(verified && len(base) >= 4 && strings.HasSuffix(repo, "-"+base)) {
+		return false
+	}
+	if verified || offer["evidence"] == "adjacent_instruction" || offer["evidence"] == "reference_mention" && !supportingRef(text, raw) {
 		return true
 	}
 	if offer["evidence"] == "reference_mention" {
-		return strings.Contains(text, raw) && !supportingRef(text, raw)
+		return false
 	}
 	title, _ := task["title"].(string)
 	normalized := words(scrubGeneral(title))
@@ -98,7 +121,7 @@ func workCandidate(r activity, task map[string]any, offer map[string]any) bool {
 		delete(normalized, term)
 	}
 	hit := intersection(normalized, words(scrubGeneral(text)))
-	return hit >= 3 || repo != "" && hit >= 1
+	return hit >= 1
 }
 
 // Project only user evidence, before considering any task titles. Keep

@@ -65,6 +65,11 @@ func TestLocalPrivacyBeforeProvider(t *testing.T) {
 		repo, text, reason string
 		allow              bool
 	}{
+		{"", "Reconcile durable storage cursors", "ranked_lexical_temporal", false},
+		{"", "Fix durable storage cursors in team/delta", "ranked_lexical_temporal", true},
+		{"", "Fix durable storage cursors as in the example from team/delta", "ranked_lexical_temporal", false},
+		{"", "Reconcile durable storage cursors", "adjacent_instruction", false},
+		{"", "Continue", "verified_continuation", true},
 		{"personal-project", "Reconcile durable storage cursors", "ranked_lexical_temporal", false},
 		{"someone-else/delta", "Reconcile durable storage cursors", "verified_continuation", false},
 		{"delta", "Implement my personal app. Reconcile durable storage cursors", "verified_continuation", false},

@@ -136,7 +136,8 @@ Russian assignments with a supported action in the infinitive. A bare
 infinitive or a related reference is insufficient. The local admission check binds semantic candidates to the
 native project and authorized catalog. A different repository or owner excludes
 lexical matches even when the title overlaps. Without native project metadata,
-require specific title evidence, an authorized reference or conversation proof.
+require an authorized work instruction or a verified conversation link. Even
+strong title overlap alone is insufficient.
 Temporal proximity and branch numbers alone never authorize a request.
 At most four non-deterministic task options per activity are retained. The model
 may select one, several, or none.
