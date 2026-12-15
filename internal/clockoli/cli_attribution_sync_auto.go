@@ -564,7 +564,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 	// the advanced run's own complete-snapshot validator.
 	nonce := filepath.Base(t.Directory)
 	again, err := clockolitime.LoadTransport(filepath.Dir(t.Directory), nonce)
-	if err != nil || again.Repository != t.Repository || len(again.Actors) != 1 || again.Actors[0] != t.Actors[0] || !bytes.Equal(again.RelationshipMetadata, t.RelationshipMetadata) {
+	if err != nil || !reflect.DeepEqual(again.Snapshot, t.Snapshot) || again.Repository != t.Repository || len(again.Actors) != 1 || again.Actors[0] != t.Actors[0] || !bytes.Equal(again.RelationshipMetadata, t.RelationshipMetadata) {
 		return partial("time_snapshot_changed")
 	}
 	c.prepare.DB = filepath.Join(root, "activity.sqlite")
@@ -620,7 +620,7 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 	}
 	var result bytes.Buffer
 	beforeRun = false
-	code := runAttributionRunScopedChecked(args, &result, diag, true, func() error {
+	code := runWithSealedCatalog(args, &result, diag, true, &t.Snapshot, func() error {
 		// Advanced run publishes before returning. The collector cursor may
 		// still name old bytes if a selected Codex/Claude file changed during
 		// inference, so recheck physical sources at this boundary as well.
@@ -793,7 +793,11 @@ func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attribut
 	// LoadTransport still verifies the exact head before reporting complete.
 	repository := t.Repository
 	repository.HeadSHA = ""
-	return []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, generalLexicalAlgorithmVersion, portPromptVersion}
+	parts := []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, generalLexicalAlgorithmVersion, portPromptVersion}
+	if pinned := t.Snapshot.PinnedTask(); pinned != nil {
+		parts = append(parts, pinned)
+	}
+	return parts
 }
 
 func automaticIdleDeferredSyncReport(out io.Writer, deferred int, reason string) int {

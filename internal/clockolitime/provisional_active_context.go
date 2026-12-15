@@ -86,3 +86,33 @@ func DecodeProvisionalActiveContext(data []byte, expectedSHA256, login string, c
 	}
 	return result, nil
 }
+
+// A verified running task is catalog evidence only. Both sides must agree
+// with the same sealed actor and record. Never promote a local-only timer.
+func (s *AttributionSnapshot) bindTask(p ProvisionalActiveContext) {
+	r := p.Remote
+	if r == nil || p.Local == nil || *p.Local != *r || !r.running || r.URL == "" || r.TaskID != "url:"+r.URL || s.Completeness != Complete {
+		return
+	}
+	for _, old := range s.Records {
+		if old.URL == r.URL || old.TaskID == r.TaskID {
+			return
+		}
+	}
+	s.pinned = &Record{ActorKind: r.ActorKind, ActorID: r.ActorID, TaskKind: r.TaskKind, TaskID: r.TaskID, URL: r.URL, Title: r.Title}
+}
+
+// PinnedTask returns a copy without timer IDs, descriptions or timestamps.
+func (s AttributionSnapshot) PinnedTask() *Record {
+	if s.pinned == nil {
+		return nil
+	}
+	r := *s.pinned
+	return &r
+}
+func (s AttributionSnapshot) CatalogRecords() []Record {
+	if s.pinned == nil {
+		return s.Records
+	}
+	return append(s.Records[:len(s.Records):len(s.Records)], *s.pinned)
+}

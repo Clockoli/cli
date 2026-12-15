@@ -27,7 +27,7 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 	}
 	scope := s.ScopedID("clockoli-time-scope", c.Destination, c.StorageLogin, c.ActorKind, c.ActorID)
 	tasks := map[string]string{}
-	for _, r := range snap.Records {
+	for _, r := range snap.CatalogRecords() {
 		tasks[runPreparationTaskAlias(r.URL)] = s.ScopedID("clockoli-time-task", scope, r.TaskKind, r.TaskID)
 	}
 	paths := map[string]string{}

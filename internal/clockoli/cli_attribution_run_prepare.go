@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ import (
 // export and the already selected Python-port source inventory. No discovery,
 // production repository access or provider invocation occurs here.
 type AttributionRunPreparation struct {
+	sealed                                                       *clockolitime.AttributionSnapshot
 	HermesLive                                                   bool
 	DB, Directory, StorageLogin, Destination, ActorKind, ActorID string
 	AttestUnfiltered                                             bool
@@ -205,6 +207,17 @@ func (c AttributionRunPreparation) hermesVersion(ctx context.Context, inventory 
 	return runSQLiteInputVersion(c.HermesState)
 }
 
+func (c AttributionRunPreparation) readSnapshot() (clockolitime.AttributionSnapshot, error) {
+	snap, err := clockolitime.LoadDirectory(c.Directory, c.StorageLogin, clockolitime.Complete)
+	if err != nil || c.sealed == nil {
+		return snap, err
+	}
+	if !slices.Equal(c.sealed.Records, snap.Records) || c.sealed.Completeness != snap.Completeness {
+		return clockolitime.AttributionSnapshot{}, errors.New("sealed records changed")
+	}
+	return *c.sealed, nil
+}
+
 func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c AttributionRunPreparation, inventory map[string]attributionsource.Entry) (string, error) {
 	h := sha256.New()
 	b, err := json.Marshal(snapshot)
@@ -212,6 +225,13 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 		return "", err
 	}
 	h.Write(b)
+	if pinned := snapshot.PinnedTask(); pinned != nil {
+		raw, err := json.Marshal(pinned)
+		if err != nil {
+			return "", err
+		}
+		h.Write(raw)
+	}
 	// Record.Description is deliberately omitted from public JSON serialization,
 	// but it still contributes to the private task context revision.
 	for _, r := range snapshot.Records {
@@ -325,6 +345,13 @@ func runPreparationManifest(snapshot clockolitime.AttributionSnapshot) ([]byte, 
 		}
 		t.Intervals = append(t.Intervals, interval{r.StartUTC.UTC().Format("2006-01-02T15:04:05.000Z"), r.EndUTC.UTC().Format("2006-01-02T15:04:05.000Z")})
 	}
+	if pinned := snapshot.PinnedTask(); pinned != nil {
+		key := runPreparationTaskAlias(pinned.URL)
+		if tasks[key] != nil {
+			return nil, errors.New("conflicting pinned task")
+		}
+		tasks[key] = &task{URL: pinned.URL, Titles: []string{pinned.Title}, Intervals: []interval{}}
+	}
 	for _, t := range tasks {
 		sort.Strings(t.Titles)
 		sort.Slice(t.Intervals, func(i, j int) bool {
@@ -369,7 +396,7 @@ func runPreparationTasks(ctx context.Context, store *activitystore.Store, c Attr
 	texts := map[string][]string{}
 	metadata := map[string][]string{}
 	urls := map[string]string{}
-	for _, record := range snapshot.Records {
+	for _, record := range snapshot.CatalogRecords() {
 		id := store.ScopedID("clockoli-time-task", scope, record.TaskKind, record.TaskID)
 		urls[id] = record.URL
 		// The searchable excerpt is bounded; revision identity must also cover
@@ -479,11 +506,11 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
 		return fail("owner-only output parent required")
 	}
-	snapshot, err := clockolitime.LoadDirectory(c.Directory, c.StorageLogin, clockolitime.Complete)
+	snapshot, err := c.readSnapshot()
 	if err != nil {
 		return fail("invalid complete time snapshot")
 	}
-	for _, r := range snapshot.Records {
+	for _, r := range snapshot.CatalogRecords() {
 		if r.ActorKind != c.ActorKind || r.ActorID != c.ActorID {
 			return fail("actor scope mismatch")
 		}
@@ -763,7 +790,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 			return fail("Hermes state changed during preparation")
 		}
 	}
-	again, err := clockolitime.LoadDirectory(c.Directory, c.StorageLogin, clockolitime.Complete)
+	again, err := c.readSnapshot()
 	if err != nil {
 		return fail("time snapshot changed during preparation")
 	}

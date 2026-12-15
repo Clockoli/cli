@@ -228,3 +228,28 @@ func TestTransportPrettyPrintedRunningTimer(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlyVerifiedNewRunningIdentityExtendsCatalog(t *testing.T) {
+	root, seal := transportFixture(t)
+	gen := filepath.Join(root, transportNonce)
+	run := runningSample()
+	target := "https://github.com/acme/other/pull/882"
+	run["work_item"] = map[string]any{"kind": "github_pr", "id": "url:" + target, "url": target, "title": "Other work"}
+	put(t, gen, "active/tester.json", encoded(run)+"\n")
+	for _, local := range []any{run, nil, runningSample()} {
+		put(t, gen, ".clockoli/provisional-active-context.json", encoded(map[string]any{"version": 1, "local": local, "remote": run})+"\n")
+		seal()
+		got, err := LoadTransport(root, transportNonce)
+		if err != nil || len(got.Snapshot.Records) != 1 {
+			t.Fatalf("completed history changed %v", err)
+		}
+		task := got.Snapshot.PinnedTask()
+		if local != nil && local.(map[string]any)["work_item"].(map[string]any)["url"] == target {
+			if task == nil || task.URL != target || !task.EndUTC.IsZero() || !task.StartUTC.IsZero() || task.ID != "" || len(got.Snapshot.CatalogRecords()) != 2 {
+				t.Fatal("missing verified catalog-only identity")
+			}
+		} else if task != nil {
+			t.Fatal("unverified task became eligible")
+		}
+	}
+}

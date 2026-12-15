@@ -435,3 +435,9 @@ isolated temporary workspace remains outside the launch directory. After
 the browser responds, a bounded second check catches JSONL appends during
 the wait. A transcript that changes again during preparation or publication
 can still defer. Pending provider receipts must remain in place.
+
+### Automatic matching while a first timer is running
+
+When the sealed local and repository running records agree exactly, the automatic workflow can retrieve their canonical task identity and title. This is reversible catalog membership only. A running record supplies no closed human interval or temporal relevance. An identity already in the completed catalog remains unchanged. A subsequent complete import removes a missing or disputed pin. Only independently supported AI decisions can contribute resources. The standalone directory importer cannot supply this identity.
+
+The local ledger adds a nullable scoped task key in version 24. The normal writable collector upgrades it. Keep a pre-upgrade ledger with the previous binary for rollback. Scheduled runs can publish a partial projection after a successful fresh Codex pass while other agent groups finish. The final projection still runs and overwrites that status. A private EarlyPublication timestamp records the first successful write.

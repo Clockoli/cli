@@ -318,3 +318,31 @@ func TestScopedTimeImportBareIdentityAndValidation(t *testing.T) {
 		t.Fatal("bare ID projection mismatch")
 	}
 }
+
+func TestPinnedMembershipRetiresWithoutHumanTime(t *testing.T) {
+	s, _, _ := fixture(t)
+	ctx := context.Background()
+	scope := importScope()
+	rec := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1MD", "https://github.com/org/repo/issues/1", 1000, 2000)
+	snapshot := importSnapshot(clockolitime.Complete, rec)
+	if e := s.ImportClockoliSnapshot(ctx, scope, snapshot); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.db.Exec("update time_scopes set pinned_task='extra'"); e != nil {
+		t.Fatal(e)
+	}
+	check := func(want int) {
+		var n int
+		if e := s.db.QueryRow("SELECT count(*) FROM " + authorizedTaskIDs + " WHERE task_id='extra'").Scan(&n); e != nil || n != want {
+			t.Fatalf("membership %d, want %d, %v", n, want, e)
+		}
+		if _, _, entries, queue := importState(t, s); entries != 1 || queue != 1 {
+			t.Fatal("pin changed human evidence")
+		}
+	}
+	check(1)
+	if e := s.ImportClockoliSnapshot(ctx, scope, snapshot); e != nil {
+		t.Fatal(e)
+	}
+	check(0)
+}

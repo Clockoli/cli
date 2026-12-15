@@ -17,6 +17,7 @@ import (
 // Keep only numeric timings and wire digests in the private operations log.
 // No prompts, native paths, task ids or usage from development are recorded.
 type syncOperation struct {
+	EarlyPublication                                                               int64 `json:",omitempty"`
 	Started, Collected, Bridge, Selected, Eligible, Persisted, Published, Finished int64
 	Fresh, Missed, Growing, Prepared                                               int
 	Calls                                                                          []syncCall

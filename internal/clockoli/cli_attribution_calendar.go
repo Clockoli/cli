@@ -72,7 +72,7 @@ func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot
 		}
 	}
 	latest := map[string]int64{}
-	for _, record := range t.Snapshot.Records {
+	for _, record := range t.Snapshot.CatalogRecords() {
 		key := s.ScopedID("clockoli-time-task", scope, record.TaskKind, record.TaskID)
 		i, ok := ids[key]
 		if !ok {
@@ -86,6 +86,10 @@ func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot
 		task := &out.Tasks[i]
 		if task.URL != record.URL {
 			return taskCalendar{}, errors.New("ambiguous task URL")
+		}
+		if record.EndUTC.IsZero() {
+			task.Title = record.Title
+			continue
 		}
 		lo, hi := record.StartUTC.UnixMilli(), record.EndUTC.UnixMilli()
 		if hi > latest[key] {

@@ -142,6 +142,12 @@ func Redact(text string) (string, map[string]int) {
 	})
 	text, _ = replace(urlPattern, text, func(m *regexp2.Match) string {
 		u := strings.TrimRight(m.String(), ".,);")
+		// Clipboard Markdown can wrap a URL as [url](url). The URL
+		// matcher consumes both halves in one token. Only unwrap an
+		// identical canonical destination, never a disguised link.
+		if label, dest, ok := strings.Cut(u, "]("); ok && label == dest && strings.HasSuffix(strings.TrimRight(m.String(), ".,;"), ")") && matches(canonical, label) {
+			return label
+		}
 		if matches(canonical, u) {
 			return u
 		}

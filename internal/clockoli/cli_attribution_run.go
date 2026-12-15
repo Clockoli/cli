@@ -208,7 +208,12 @@ func runAttributionRunScoped(args []string, out, diag io.Writer, automatic bool)
 }
 
 func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automatic bool, beforePublish func() error) int {
+	return runWithSealedCatalog(args, out, diag, automatic, nil, beforePublish)
+}
+
+func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, sealed *clockolitime.AttributionSnapshot, beforePublish func() error) int {
 	c, ok := parseAttributionRun(args)
+	c.prepare.sealed = sealed
 	if automatic {
 		c.automatic = true
 		c.prepare.MatchingPolicy = attributionparity.GeneralLexicalPolicy
@@ -230,7 +235,7 @@ func runAttributionRunScopedChecked(args []string, out, diag io.Writer, automati
 	// Derive a create-once workspace from the validated snapshot and every
 	// selected source's current bytes. Changed activity/task/graph input gets a
 	// new path while the externally named store keeps its evidence and overrides.
-	snapshot, err := clockolitime.LoadDirectory(c.prepare.Directory, c.prepare.StorageLogin, clockolitime.Complete)
+	snapshot, err := c.prepare.readSnapshot()
 	if err != nil {
 		fmt.Fprintln(diag, "Complete local time snapshot invalid")
 		return 1

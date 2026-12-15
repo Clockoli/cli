@@ -37,6 +37,11 @@ type TimeInvalidation struct {
 	StartMS, EndMS int64
 }
 
+// Membership only. Human time and temporal relevance always read completed
+// entries directly. Do not give provisional identities synthetic intervals.
+const authorizedTaskIDs = `(SELECT scope_id,task_id FROM time_entries UNION ALL
+ SELECT id,pinned_task FROM time_scopes WHERE pinned_task IS NOT NULL AND projection='phase4a' AND last_completeness='complete')`
+
 type keyedTimeEntry struct {
 	id, task, kind, url, repo, issue, issueKind string
 	start, end                                  int64
@@ -126,8 +131,14 @@ func (s *Store) ImportClockoliSnapshot(ctx context.Context, scope TimeImportScop
 	}
 	defer tx.Rollback()
 	var rev, completeRev int64
-	var last string
-	err = tx.QueryRowContext(ctx, `SELECT revision,last_complete_revision,last_completeness FROM time_scopes WHERE id=?`, scopeID).Scan(&rev, &completeRev, &last)
+	var last, previousPin, pin string
+	if task := snapshot.PinnedTask(); task != nil {
+		if task.ActorID != scope.ActorID || task.ActorKind != scope.ActorKind || !validImportURL(task.URL) || task.URL == "" || task.TaskID != "url:"+task.URL || snapshot.Completeness != clockolitime.Complete {
+			return errors.New("activitystore: invalid pinned identity")
+		}
+		pin = s.ScopedID("clockoli-time-task", scopeID, task.TaskKind, task.TaskID)
+	}
+	err = tx.QueryRowContext(ctx, `SELECT revision,last_complete_revision,last_completeness,coalesce(pinned_task,'') FROM time_scopes WHERE id=?`, scopeID).Scan(&rev, &completeRev, &last, &previousPin)
 	if errors.Is(err, sql.ErrNoRows) {
 		rev = 0
 		completeRev = 0
@@ -154,7 +165,7 @@ func (s *Store) ImportClockoliSnapshot(ctx context.Context, scope TimeImportScop
 	if err != nil {
 		return errors.New("activitystore: time records read failed")
 	}
-	changed := false
+	changed := pin != previousPin
 	for id, v := range incoming {
 		if old, ok := previous[id]; !ok || !old.equal(v) {
 			changed = true
@@ -186,6 +197,11 @@ func (s *Store) ImportClockoliSnapshot(ctx context.Context, scope TimeImportScop
 	}
 	if err != nil {
 		return errors.New("activitystore: time scope write failed")
+	}
+	if pin != previousPin {
+		if _, err = tx.ExecContext(ctx, "UPDATE time_scopes SET pinned_task=NULLIF(?,'') WHERE id=?", pin, scopeID); err != nil {
+			return err
+		}
 	}
 	// Deterministic ID order makes queue cursors stable across unordered snapshots.
 	ids := make([]string, 0, len(incoming))
@@ -252,7 +268,7 @@ func (s *Store) ImportClockoliSnapshot(ctx context.Context, scope TimeImportScop
 	if changed && snapshot.Completeness == clockolitime.Complete && last == "complete" {
 		_, err = tx.ExecContext(ctx, `UPDATE reconciliation_decisions AS d SET scope_revision=?1
         WHERE d.scope_id=?2 AND d.scope_revision=?3 AND d.prompt_version='python-port-batch-v4'
-        AND d.invocation_id IS NOT NULL AND EXISTS(SELECT 1 FROM time_entries t JOIN attribution_tasks a ON a.id=t.task_id
+        AND d.invocation_id IS NOT NULL AND EXISTS(SELECT 1 FROM `+authorizedTaskIDs+` t JOIN attribution_tasks a ON a.id=t.task_id
         WHERE t.scope_id=?2 AND t.task_id=d.task_id AND a.revision=d.task_revision)
         AND EXISTS (SELECT 1 FROM reconciliation_publications p WHERE p.scope_id=d.scope_id AND p.evidence_id=d.evidence_id AND p.source_id=d.source_id AND p.context_id=d.context_id AND p.candidate_set_id=d.candidate_set_id AND p.retired=0)`, next, scopeID, rev)
 		if err != nil {

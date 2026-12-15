@@ -89,7 +89,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		return fail(errors.New("complete imported time scope unavailable"))
 	}
 	tasks := map[string]PortTaskEvidence{}
-	for _, record := range snapshot.Records {
+	for _, record := range snapshot.CatalogRecords() {
 		alias := runPreparationTaskAlias(record.URL)
 		id := store.ScopedID("clockoli-time-task", scope, record.TaskKind, record.TaskID)
 		taskRevision, found, err := store.AttributionTaskRevision(ctx, id)

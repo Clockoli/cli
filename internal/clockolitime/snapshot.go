@@ -36,6 +36,9 @@ type Record struct {
 type AttributionSnapshot struct {
 	Completeness Completeness
 	Records      []Record
+	// Set only after the transport has verified both sides of a live timer.
+	// Never contributes an interval to Records or to time reconciliation.
+	pinned *Record
 }
 
 const (

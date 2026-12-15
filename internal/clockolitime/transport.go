@@ -455,5 +455,6 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 			return fail()
 		}
 	}
+	snapshot.bindTask(provisional)
 	return TransportSnapshot{Snapshot: snapshot, Repository: manifest.Repository, Actors: manifest.Actors, Provisional: provisional, RelationshipMetadata: relationshipMetadata, Directory: filepath.Join(abs, nonce)}, nil
 }

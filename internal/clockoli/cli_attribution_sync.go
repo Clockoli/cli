@@ -369,6 +369,16 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			if json.Unmarshal(buf.Bytes(), &pass) != nil {
 				return dailyMatch{State: "failed", Reason: "invalid_report"}, 1
 			}
+			// Publish verified fresh Codex work before independent historical
+			// groups. The final projection still runs, even if this one fails.
+			if agent == "codex" && operation.Fresh > 0 && pass.Published > 0 && len(selected) > 1 && (rc == 0 || pass.Reason == "sources_deferred_retryable") {
+				at := time.Now()
+				if _, e := publishCalendarAt(transport, at, true); e == nil {
+					d.Publication = at.UnixMilli()
+					d.Partial = true
+					operation.EarlyPublication = time.Now().UnixMilli()
+				}
+			}
 			return pass, rc
 		})
 		_ = json.NewEncoder(out).Encode(d.Groups)

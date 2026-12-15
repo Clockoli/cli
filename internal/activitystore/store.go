@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 23
+const schemaVersion = 24
 
 type Options struct {
 	ConfigDir string
@@ -1198,6 +1198,20 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 		if _, e = tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS idx_observation_edges ON observations(source_id,session_id,turn_id) WHERE turn_id IS NOT NULL; CREATE INDEX IF NOT EXISTS idx_usage_turn ON usage_events(session_id,source_id,turn_id); PRAGMA user_version=23"); e != nil {
+			return e
+		}
+	}
+	if v < 24 {
+		var exists int
+		if e = tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('time_scopes') WHERE name='pinned_task'").Scan(&exists); e != nil {
+			return e
+		}
+		if exists == 0 {
+			if _, e = tx.ExecContext(ctx, "ALTER TABLE time_scopes ADD COLUMN pinned_task TEXT"); e != nil {
+				return e
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=24`); e != nil {
 			return e
 		}
 	}

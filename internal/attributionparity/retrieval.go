@@ -372,6 +372,9 @@ func retrieve(db *sql.DB, in Inputs) (map[string]any, error) {
 		}
 		aliases := sortedKeys(items)
 		distances := sortTemporalAliases(aliases, items, info.Intervals)
+		if len(info.Intervals) == 0 {
+			aliases = nil
+		} // Identity without completed human time has no temporal seeds.
 		if len(aliases) > 400 {
 			aliases = aliases[:400]
 		}
@@ -445,7 +448,11 @@ func retrieve(db *sql.DB, in Inputs) (map[string]any, error) {
 			if len(gh) > 0 {
 				score += 0.4
 			}
-			ranked = append(ranked, map[string]any{"activity_alias": a, "event_alias": r.Event, "logical_alias": r.Logical, "agent": r.Agent, "utc": r.UTC, "native_status": r.Status, "native_turn_alias": null(r.Turn), "score": round(score, 6), "distance_hours": round(hours, 3), "term_overlap": overlap, "lexical_seed_rank": lr, "title_overlap": titleHit, "repository_hint": repoHint, "branch_hint": branchHint, "explicit_reference": ref, "graph_evidence": gh, "partial": r.Partial != 0, "redacted_chars": utf8.RuneCountInString(content), "title_available": r.Title.Valid && r.Title.String != ""})
+			var distance any
+			if !math.IsInf(hours, 1) {
+				distance = round(hours, 3)
+			}
+			ranked = append(ranked, map[string]any{"activity_alias": a, "event_alias": r.Event, "logical_alias": r.Logical, "agent": r.Agent, "utc": r.UTC, "native_status": r.Status, "native_turn_alias": null(r.Turn), "score": round(score, 6), "distance_hours": distance, "term_overlap": overlap, "lexical_seed_rank": lr, "title_overlap": titleHit, "repository_hint": repoHint, "branch_hint": branchHint, "explicit_reference": ref, "graph_evidence": gh, "partial": r.Partial != 0, "redacted_chars": utf8.RuneCountInString(content), "title_available": r.Title.Valid && r.Title.String != ""})
 		}
 		sort.Slice(ranked, func(i, j int) bool {
 			x, y := ranked[i], ranked[j]
