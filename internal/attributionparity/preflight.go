@@ -58,6 +58,15 @@ func scrubGeneral(s string) string {
 // Local canonical task identities are never derived from its redacted value.
 func GeneralProviderDisplayTitle(title string) string { return scrubGeneral(title) }
 func exactDecision(text, url string, refs []string) string {
+	return referenceDecision(text, url, refs, false)
+}
+
+// A second-person assignment with an infinitive is a direct instruction
+// in Russian. A bare infinitive or a noun describing a task isn't.
+var assignment = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_])(?:твоя|ваша)\s+задача\s*(?:[—–:-]\s*)?(посмотреть|изучить|проверить|разобрать|оценить|исправить|реализовать|добавить|сделать)(?:$|[^\pL\pN_])`)
+var assignmentAmbiguous = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_])(?:не|пример|например|образец|друг(?:ой|ую|ая|ое|ого)|вместо|цитата|справочно)(?:$|[^\pL\pN_])`)
+
+func referenceDecision(text, url string, refs []string, general bool) string {
 	seen := stringSet(refs)
 	if !seen[url] || len(seen) > 1 || !strings.Contains(text, url) {
 		return "no_strong_exact_instruction"
@@ -74,6 +83,21 @@ func exactDecision(text, url string, refs []string) string {
 		clause := string(runes[start:end])
 		if related.MatchString(clause) {
 			continue
+		}
+		if general {
+			if match := assignment.FindStringSubmatch(clause); match != nil {
+				// Some legacy imperative stems also prefix infinitives.
+				// A rejected assignment must never fall through to those.
+				if assignmentAmbiguous.MatchString(clause) {
+					continue
+				}
+				switch strings.ToLower(match[1]) {
+				case "исправить", "реализовать", "добавить", "сделать":
+					return "direct_implementation"
+				default:
+					return "direct_review_or_investigation"
+				}
+			}
 		}
 		if refClause.MatchString(clause) {
 			if review.MatchString(clause) {
@@ -228,7 +252,7 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 	return tasks, edges
 }
 
-const GeneralLexicalPolicy = "general-lexical-v6"
+const GeneralLexicalPolicy = "general-lexical-v7"
 
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
 	return preflightWithPolicy(db, retr, graphPath, "")
@@ -327,7 +351,7 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			}
 			resolution := "no_strong_exact_instruction"
 			if explicit {
-				resolution = exactDecision(text, url, stringsJSON(r.Refs))
+				resolution = referenceDecision(text, url, stringsJSON(r.Refs), policy == GeneralLexicalPolicy)
 			}
 			status := "model_candidate"
 			evidence := "ranked_lexical_temporal"

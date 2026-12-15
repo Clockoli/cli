@@ -118,7 +118,7 @@ its strict all-selected-sources contract. Task eligibility is not restricted by
 the seven-day AI-activity window; no timer or production time repository is
 written by this CLI command.
 
-Normal automatic sync uses the versioned `general-lexical-v6` admission policy.
+Normal automatic sync uses the versioned `general-lexical-v7` admission policy.
 The explicit offline Python-port commands retain their frozen strict preflight.
 A pasted or formatted human request, including work on Clockoli itself,
 goes through the same evidence checks as other work. Bounded Codex indexing
@@ -131,7 +131,9 @@ native message UID within the same lineage even when its root predates
 the selected window. Equal text alone does not establish a copy.
 Recognized synthetic/machine instructions and wholly redacted content remain
 withheld. An exact reference still permits deterministic resolution only for
-an unambiguous direct instruction. Otherwise a ranked lexical seed with at
+an unambiguous direct instruction. This includes explicit second-person
+Russian assignments with a supported action in the infinitive. A bare
+infinitive or a related reference is insufficient. Otherwise a ranked lexical seed with at
 least three overlapping non-stopword task-title terms and at least three
 retrieval terms may be sent to the inference provider even without an issue
 number, project name, matching repository, or overlapping tracked time.
@@ -183,7 +185,7 @@ Legacy publications without any remaining owner proof stay inactive.
 ### Advanced batch workflow
 
 To reproduce automatic admission with a fixed snapshot and source inventory,
-use `attribution run --matching-policy general-lexical-v6` with the existing
+use `attribution run --matching-policy general-lexical-v7` with the existing
 advanced run arguments. Omitting this option keeps the frozen policy.
 
 Prepare an owner-only `$CACHE_ROOT` and a separate private `$DB` directory; keep both, the export, native logs, source map, graph and keys outside Git. `$SOURCE_MAP` explicitly names each selected source (`{"C1":{"agent":"codex","source_path":"..."},"H1":{"agent":"hermes","native_session_id":"..."}}`). The frozen path requires sealed Hermes input when Hermes is selected. With the automatic policy, supply the collected live Hermes path in each source entry and as `--hermes-state` using the same collection bounds. For Codex/Claude/OpenCode-only maps, omit `--hermes-state` entirely; the native stages do not open a synthetic empty database. A discovered but incomplete live Hermes state is not an absent source: automatic sync reports partial and retains it for retry rather than substituting an empty seal. Automatic selection reports incomplete sources separately; a selected source must prove completeness before its evidence reaches inference. The task URL comes from the validated complete export, not a title guess. Choose UTC millisecond bounds for the intended cohort. The graph is a private, explicitly reviewed `{"nodes":[],"edges":[]}` when no relationships are known.
