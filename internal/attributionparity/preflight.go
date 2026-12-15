@@ -71,6 +71,9 @@ func referenceDecision(text, url string, refs []string, general bool) string {
 	if !seen[url] || len(seen) > 1 || !strings.Contains(text, url) {
 		return "no_strong_exact_instruction"
 	}
+	if general && supportingRef(text, url) {
+		return "mention_or_ambiguous"
+	}
 	for _, loc := range regexp.MustCompile(regexp.QuoteMeta(url)).FindAllStringIndex(text, -1) {
 		start, end := utf8.RuneCountInString(text[:loc[0]])-140, utf8.RuneCountInString(text[:loc[1]])+220
 		runes := []rune(text)
@@ -387,6 +390,17 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 		if len(history) == 1 {
 			verifiedActionOffers(records, offers, tasks, history[0])
 		}
+		for id, choices := range offers {
+			for task, v := range choices {
+				if !workCandidate(records[id], tasks[task].(map[string]any), v.(map[string]any)) {
+					delete(choices, task)
+					pruned["no_authorized_work_context"]++
+				}
+			}
+			if len(choices) == 0 {
+				delete(offers, id)
+			}
+		}
 		boundGeneralOffers(offers)
 		if len(history) == 1 && history[0].DirectOnly {
 			for alias, options := range offers {
@@ -434,26 +448,19 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			continue
 		}
 		terms := map[string]bool{}
-		for _, task := range remaining {
-			info := tasks[task].(map[string]any)
-			for x := range allTokens(info["title"].(string)+" "+info["description_retrieval_only"].(string), 3) {
-				terms[x] = true
-			}
-		}
 		chunks := stringsJSON(r.Chunks)
-		snippets, partial := salient(chunks, terms, 1250)
-		if policy == GeneralLexicalPolicy {
-			titleTerms := map[string]bool{}
+		var snippets []string
+		var partial bool
+		if policy != GeneralLexicalPolicy {
 			for _, task := range remaining {
-				for word := range words(wireLink.ReplaceAllString(tasks[task].(map[string]any)["title"].(string), "")) {
-					titleTerms[word] = true
+				info := tasks[task].(map[string]any)
+				for x := range allTokens(info["title"].(string)+" "+info["description_retrieval_only"].(string), 3) {
+					terms[x] = true
 				}
 			}
-			snippets, partial = salientGeneral(chunks, titleTerms, 420)
-			if c, ok := continuations[a]; ok && taskmap[c.task] != nil {
-				snippets = []string{c.current}
-				partial = true
-			}
+			snippets, partial = salient(chunks, terms, 1250)
+		} else {
+			snippets, partial = instructionEvidence(chunks, instructionBudget)
 			if len(snippets) == 0 {
 				// Do not leave phantom model offers in the private trace.
 				// Translation requires a case for every non-deterministic offer.
@@ -583,9 +590,9 @@ func boundGeneralOffers(offers map[string]map[string]any) {
 			priority := 0
 			switch v["evidence"] {
 			case "reference_mention":
-				priority = 3
-			case "verified_continuation":
 				priority = 2
+			case "verified_continuation":
+				priority = 3
 			case "adjacent_instruction":
 				priority = 1
 			}

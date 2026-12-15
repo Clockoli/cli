@@ -82,3 +82,31 @@ func (s *Store) RecordVerifiedSourceVersion(ctx context.Context, sourceID string
 	}
 	return nil
 }
+
+// EnrichClaudeOutput fills only absent breakdowns of the exact final
+// snapshots already collected in scope. Never insert/rebind usage or
+// change a cursor, publication, execution interval or total.
+func (s *Store) EnrichClaudeOutput(ctx context.Context, id string, expected CursorState, events []UsageEvent) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var c CursorState
+	err = tx.QueryRowContext(ctx, `SELECT generation,offset,fingerprint,status,source_size,source_identity FROM sources WHERE source_id=? AND harness='claude' AND type='jsonl'`, id).Scan(&c.Generation, &c.Offset, &c.Fingerprint, &c.Status, &c.SourceSize, &c.SourceIdentity)
+	if err != nil || c != expected || c.Status != "complete" || c.Offset != c.SourceSize {
+		return ErrConflict
+	}
+	for _, u := range events {
+		if u.OutputTokens == nil || u.ReasoningTokens == nil || *u.ReasoningTokens < 0 || *u.ReasoningTokens > *u.OutputTokens {
+			return ErrConflict
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE usage_events SET reasoning_tokens=? WHERE source_id=? AND id=? AND session_id=? AND scope_kind='message' AND ordinal=? AND timestamp_ms=? AND output_tokens=? AND reasoning_tokens IS NULL`, *u.ReasoningTokens, id, u.ID, u.SessionID, u.Ordinal, u.TimestampMS, *u.OutputTokens); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO reconciliation_cursors(scope_id,scope_revision,timestamp_ms,evidence_id) VALUES(?,0,0,?)`, s.ScopedID("claude-output-detail-v1", id), c.Fingerprint); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

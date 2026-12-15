@@ -1026,3 +1026,36 @@ func TestClaudeNativeReplyChainAcrossCollections(t *testing.T) {
 		t.Fatal("missing reply lineage", e, n)
 	}
 }
+
+func TestEnrichStoredClaudeThinkingOnce(t *testing.T) {
+	s, path, src := fixture(t)
+	src.Harness = "claude"
+	appendLines(t, src.Path, `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"session-a","message":{"role":"user","content":"fix a bug"}}`, `{"type":"assistant","timestamp":"2026-11-25T10:00:02Z","sessionId":"session-a","message":{"id":"msg-1","role":"assistant","usage":{"input_tokens":10,"output_tokens":8,"output_tokens_details":{"thinking_tokens":3}}}}`)
+	ctx := context.Background()
+	legacy := func(ctx context.Context, src ai.LocalActivitySource, c ai.ClockoliJSONLCursor) (ai.LocalActivityRead, error) {
+		page, err := ai.ReadLocalClaudeSource(ctx, src, c)
+		for _, v := range page.Records {
+			if v.Usage != nil {
+				v.Usage.Reasoning = nil
+			}
+		}
+		return page, err
+	}
+	if _, err := collectWithReader(ctx, s, src, legacy); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := Collect(ctx, s, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n, o, r int
+	if err = db.QueryRow("select count(*),sum(output_tokens),sum(reasoning_tokens) from usage_events").Scan(&n, &o, &r); err != nil || n != 1 || o != 8 || r != 3 {
+		t.Fatal(err, n, o, r)
+	}
+}

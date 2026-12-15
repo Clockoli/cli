@@ -328,6 +328,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			return nil
 		}
 		s := sources[row.Source]
+		text = attributionsource.Instruction(text)
 		if matches(synthetic, text) {
 			counts["synthetic_user_role_skipped"]++
 			return nil
@@ -340,7 +341,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		if redactions["redaction_engine_error"] != 0 {
 			return errors.New("corpus redaction engine failed; partial output removed")
 		}
-		parts, partial := Chunks(clean, 32, 650)
+		parts, partial := Chunks(clean, len(clean), 650)
 		alias := DigestAlias(aliasKey, "E", eid)
 		if c.Actions != nil && s.Agent == "codex" && len(c.Actions) < 128 {
 			if u := actionLink(text); u != "" {
@@ -354,7 +355,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		lineage := DigestAlias(aliasKey, "S", s.Agent+"\x00"+logical)
 		short := []string{}
 		for _, part := range parts {
-			if utf8.RuneCountInString(part) >= 5 {
+			if part != "" {
 				short = append(short, part)
 			}
 		}
@@ -470,32 +471,11 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 				if rec.IsSidechain || agentID != "" {
 					return false, errors.New("indexed Claude delegated user rejected")
 				}
-				var text string
-				if json.Unmarshal(rec.Message.Content, &text) != nil {
-					var parts []any
-					if json.Unmarshal(rec.Message.Content, &parts) != nil {
-						return false, errors.New("indexed Claude message invalid")
-					}
-					for _, part := range parts {
-						item, ok := part.(map[string]any)
-						if !ok || item["type"] != "text" {
-							continue
-						}
-						value, ok := item["text"].(string)
-						if !ok {
-							continue
-						}
-						excerpt, err := attributionsource.RequestExcerpt(value)
-						if err != nil {
-							return false, errors.New("indexed Claude request unavailable")
-						}
-						if excerpt == "" {
-							continue
-						}
-						text = value
-						break
-					}
+				var content any
+				if json.Unmarshal(rec.Message.Content, &content) != nil {
+					return false, errors.New("indexed Claude message invalid")
 				}
+				text := attributionsource.ClaudeText(content)
 				if text == "" {
 					return false, errors.New("indexed Claude user text missing")
 				}

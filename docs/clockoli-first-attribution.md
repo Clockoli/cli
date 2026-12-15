@@ -133,11 +133,11 @@ Recognized synthetic/machine instructions and wholly redacted content remain
 withheld. An exact reference still permits deterministic resolution only for
 an unambiguous direct instruction. This includes explicit second-person
 Russian assignments with a supported action in the infinitive. A bare
-infinitive or a related reference is insufficient. Otherwise a ranked lexical seed with at
-least three overlapping non-stopword task-title terms and at least three
-retrieval terms may be sent to the inference provider even without an issue
-number, project name, matching repository, or overlapping tracked time.
-Temporal proximity alone never qualifies. Repository and time inform ranking.
+infinitive or a related reference is insufficient. The local admission check binds semantic candidates to the
+native project and authorized catalog. A different repository or owner excludes
+lexical matches even when the title overlaps. Without native project metadata,
+require specific title evidence, an authorized reference or conversation proof.
+Temporal proximity and branch numbers alone never authorize a request.
 At most four non-deterministic task options per activity are retained. The model
 may select one, several, or none.
 
@@ -159,15 +159,19 @@ Codex turn earns no credit. To audit
 one discovered thread use `attribution sync --codex-only --codex-session UUID`.
 This narrows matching only. Collection, consent, provider and publication checks
 are unchanged. Other sources stay deferred.
-This broader gate can transmit a bounded, sanitized excerpt from a genuine but
-ultimately unrelated conversation. The general-policy provider wire omits
-unrelated first/last chunks, unrelated prior context, native typed
-references, and repository/branch/title metadata after those signals have
-been used for local ranking. The provider receives only offered task aliases and display titles,
-relevant relationship edges and up to two relevant clauses (420 characters in
-total) per case. The local decision draft preserves canonical task identities
-and deterministic offers. Recognizable credentials and incidental links are
-redacted. The existing consent and local Codex adapter limitations still
+The local index and corpus use the ordered text blocks of one native event
+under its original identity. Tool results, reminders and attachment bodies
+are excluded. Claude response thinking tokens are included in output.
+An upgrade can populate previously missing thinking detail for the same
+verified response without allocating more tokens.
+
+The provider receives task aliases and sanitized titles, relevant edges,
+and up to 6,144 characters of sanitized instruction plus bounded related
+user context. Longer requests are sampled across sections in order.
+Candidate titles do not determine which parts of the request are sent.
+Validation examples and accepted results are supporting context. A direct
+request to work on a different target interrupts continuity. Native paths,
+links and project metadata stay local. The existing consent and local Codex adapter limitations still
 apply. Neither perfect redaction nor host isolation is guaranteed.
 
 Policy changes reopen automatic matching without resetting collector cursors,

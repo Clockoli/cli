@@ -441,3 +441,6 @@ func (*Store) NormalizeRepeatedTask(context.Context, string, int64, string, stri
 func (*Store) ReplayOwner(context.Context, ReconciliationCandidateSet) (int64, string, bool) {
 	return 0, "", false
 }
+func (*Store) EnrichClaudeOutput(context.Context, string, CursorState, []UsageEvent) error {
+	return errUnsupported
+}

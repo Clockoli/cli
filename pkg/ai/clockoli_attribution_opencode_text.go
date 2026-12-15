@@ -26,7 +26,7 @@ const openCodeSelectedPartQuery = `SELECT
  AND json_type(data,'$.text')='text' AND octet_length(json_extract(data,'$.text'))<=?
  THEN json_extract(data,'$.text') END END,
  CASE WHEN typeof(data)='text' AND octet_length(data)<=? AND json_valid(data) AND json_type(data)='object'
- THEN CASE WHEN json_type(data,'$.ignored') IS NULL THEN 0 WHEN json_type(data,'$.ignored') IN ('true','false') THEN json_extract(data,'$.ignored') END END,
+ THEN CASE WHEN json_type(data,'$.synthetic')='true' THEN 1 WHEN json_type(data,'$.ignored') IS NULL THEN 0 WHEN json_type(data,'$.ignored') IN ('true','false') THEN json_extract(data,'$.ignored') END END,
  CASE WHEN typeof(data)='text' AND octet_length(data)<=? AND json_valid(data) AND json_type(data)='object'
  THEN CASE WHEN (json_type(data,'$.id') IS NULL OR json_type(data,'$.id')='text')
  AND (json_type(data,'$.messageID') IS NULL OR json_type(data,'$.messageID')='text')

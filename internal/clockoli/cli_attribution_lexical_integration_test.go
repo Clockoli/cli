@@ -40,7 +40,7 @@ func TestAutomaticRunSyntheticLexicalProviderAbstainAndPolicyProvenance(t *testi
 		}
 		return p
 	}
-	source := put("source.jsonl", `{"type":"session_meta","timestamp":"2026-11-20T00:00:00Z","payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/other/repo.git"}}}`+"\n"+`{"type":"response_item","timestamp":"2026-11-20T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Implement durable snapshot cursor reconciliation"}]}}`+"\n")
+	source := put("source.jsonl", `{"type":"session_meta","timestamp":"2026-11-20T00:00:00Z","payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`+"\n"+`{"type":"response_item","timestamp":"2026-11-20T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Implement durable snapshot cursor reconciliation"}]}}`+"\n")
 	inventory, _ := json.Marshal(map[string]any{"C1": map[string]any{"agent": "codex", "source_path": source}})
 	cache := filepath.Join(root, "cache")
 	storeDir := filepath.Join(root, "store")

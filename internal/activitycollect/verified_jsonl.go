@@ -16,6 +16,73 @@ func collectVerifiedJSONL(ctx context.Context, store *activitystore.Store, sourc
 }
 
 func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader, windowed bool) (Outcome, error) {
+	if store == nil || source.Harness != "claude" || source.Type != "jsonl" || reader == nil || source.Path == "" {
+		return collectPhysical(ctx, store, source, reader, windowed)
+	}
+	id, err := store.SourceID("claude", "jsonl", source.Path)
+	if err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
+	}
+	marker := store.ScopedID("claude-output-detail-v1", id)
+	_, done, err := store.ReadReconciliationCursor(ctx, marker)
+	if err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+	}
+	if done {
+		return collectPhysical(ctx, store, source, reader, windowed)
+	}
+	_, existing, err := store.Cursor(ctx, id)
+	if err != nil {
+		return Outcome{Status: "unavailable", ErrorCode: "io"}, err
+	}
+	out, err := collectPhysical(ctx, store, source, reader, windowed)
+	if err != nil || out.Status != "complete" {
+		return out, err
+	}
+	if err = upgradeClaudeCounters(ctx, store, source, id, existing); err != nil {
+		return Outcome{Status: "partial", ErrorCode: "io"}, err
+	}
+	return out, nil
+}
+
+// Only previously collected transcripts need enrichment. Use the native
+// paged reader, and require an identical authenticated EOF before writing.
+func upgradeClaudeCounters(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, id string, existing bool) error {
+	c, ok, err := store.Cursor(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok || c.Status != "complete" || c.Offset != c.SourceSize {
+		return activitystore.ErrConflict
+	}
+	var details []activitystore.UsageEvent
+	var cursor ai.ClockoliJSONLCursor
+	for existing && cursor.Offset < c.Offset {
+		page, e := ai.ReadLocalClaudeSource(ctx, source, cursor)
+		if e != nil && !errors.Is(e, ai.ErrClockoliJSONLBudget) {
+			return e
+		}
+		if page.Cursor.Offset <= cursor.Offset || page.Cursor.SourceSize != c.SourceSize || page.Cursor.SourceID != c.SourceIdentity {
+			return activitystore.ErrConflict
+		}
+		var b activitystore.Batch
+		if err = project(store, id, "claude", page.Records, &b); err != nil {
+			return err
+		}
+		for _, v := range b.Usage {
+			if v.ScopeKind == "message" && v.ReasoningTokens != nil {
+				details = append(details, v)
+			}
+		}
+		cursor = page.Cursor
+	}
+	if existing && c.Offset > 0 && cursor != jsonlCursor(c) {
+		return activitystore.ErrConflict
+	}
+	return store.EnrichClaudeOutput(ctx, id, c, details)
+}
+
+func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, reader sourceReader, windowed bool) (Outcome, error) {
 	if store == nil || source.Path == "" || reader == nil || source.Type != "jsonl" || source.Harness != "codex" && source.Harness != "claude" {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, errors.New("invalid local activity source")
 	}

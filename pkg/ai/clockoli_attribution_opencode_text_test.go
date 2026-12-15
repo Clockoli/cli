@@ -34,6 +34,9 @@ func TestOpenCodeDirectUserTextPinnedJoin(t *testing.T) {
 			}
 			insertOpenCode(t, db, `PRAGMA journal_mode=WAL`)
 			insertOpenCode(t, db, `INSERT INTO part VALUES('p','u','s','{"type":"text","text":"Fix task X"}',1000)`)
+			insertOpenCode(t, db, `INSERT INTO part VALUES('auto','u','s','{"type":"text","synthetic":true,"text":"machine context"}',1000)`)
+			insertOpenCode(t, db, `INSERT INTO part VALUES('attachment','u','s','{"type":"file","url":"file:///private"}',1000)`)
+			insertOpenCode(t, db, `INSERT INTO part VALUES('q','u','s','{"type":"text","text":"Run tests"}',1002)`)
 			insertOpenCode(t, db, `INSERT INTO part VALUES('tool','u','s','{"type":"tool","state":{"output":"tool secret"}}',1000)`)
 			insertOpenCode(t, db, `INSERT INTO part VALUES('assistant','a','s','{"type":"text","text":"assistant secret"}',1001)`)
 			ordinary, err := ReadLocalOpenCodeSQLite(context.Background(), source)
@@ -48,7 +51,7 @@ func TestOpenCodeDirectUserTextPinnedJoin(t *testing.T) {
 				t.Fatalf("join: %+v %v", got, err)
 			}
 			key := OpenCodeDirectUserKey{SessionID: "s", MessageID: "u", Ordinal: got.Read.Records[0].Offset}
-			if got.Text[key] != "Fix task X" {
+			if got.Text[key] != "Fix task X\nRun tests" {
 				t.Fatalf("missing native join: %+v", got.Text)
 			}
 			again, err := ReadLocalOpenCodeSQLiteDirectUserText(context.Background(), source)

@@ -23,7 +23,7 @@ func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
-func TestAutomaticSyncGeneralLexicalDifferentRepositoryAndReplay(t *testing.T) {
+func TestAutomaticSyncGeneralLexicalPrivacyAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, false, false, false, false, true)
 }
 
@@ -184,7 +184,8 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 	journal := filepath.Join(codexHome, "sessions", "synthetic.jsonl")
 	body := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private task title in foo"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
 	if lexicalOnly {
-		body = fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/other/repo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private title feature"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
+		body = fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"synthetic","source":"cli","git":{"repository_url":"https://github.com/acme/foo.git"}}}`, recentISO) + "\n" + fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix private title feature"}]}}`, recent.Add(2*time.Second).Format(time.RFC3339)) + "\n"
+
 	}
 	if emptyCohort {
 		old := recent.Add(-20 * 24 * time.Hour).Format(time.RFC3339)

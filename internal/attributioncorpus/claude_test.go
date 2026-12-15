@@ -13,7 +13,7 @@ import (
 
 func TestBuildIncludesIndexedClaudeUserWithoutFabricatingToolResult(t *testing.T) {
 	root := t.TempDir()
-	lines := `{"type":"user","timestamp":"2026-11-30T10:00:00Z","sessionId":"native-claude","message":{"role":"user","content":[{"type":"text","text":123},{"type":"text","text":" "},{"type":"text","text":"Please fix synthetic issue"},{"type":"text","text":"Third block must not be selected"}]}}` + "\n" +
+	lines := `{"type":"user","timestamp":"2026-11-30T10:00:00Z","sessionId":"native-claude","message":{"role":"user","content":[{"type":"text","text":123},{"type":"text","text":" "},{"type":"text","text":"Please fix synthetic issue"},{"type":"text","text":"<system-reminder>private</system-reminder>and rerun tests"}]}}` + "\n" +
 		"{\"type\":\"user\",\"timestamp\":\"2026-11-30T10:01:00Z\",\"sessionId\":\"native-claude\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"not user context\"}]}}\n"
 	source := filepath.Join(root, "claude.jsonl")
 	if err := os.WriteFile(source, []byte(lines), 0600); err != nil {
@@ -39,7 +39,7 @@ func TestBuildIncludesIndexedClaudeUserWithoutFabricatingToolResult(t *testing.T
 	if _, err := db.Exec("insert into sources values(?,?,?,?,?,?)", sid, "claude", nil, "", "", hex.EncodeToString(hash[:])); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec("insert into segments values(?,?,?,?,?)", event, sid, "2026-11-30T10:00:00Z", 0, "Please fix synthetic issue"); err != nil {
+	if _, err := db.Exec("insert into segments values(?,?,?,?,?)", event, sid, "2026-11-30T10:00:00Z", 0, "Please fix synthetic issue and rerun tests"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -98,7 +98,7 @@ func TestBuildIncludesIndexedClaudeUserWithoutFabricatingToolResult(t *testing.T
 	if err := json.Unmarshal([]byte(parts), &chunks); err != nil {
 		t.Fatal(err)
 	}
-	if len(chunks) != 1 || chunks[0] != "Please fix synthetic issue" {
+	if len(chunks) != 2 || chunks[0] != "Please fix synthetic issue" || chunks[1] != "and rerun tests" {
 		t.Fatalf("unexpected synthetic chunks: %#v", chunks)
 	}
 }

@@ -134,6 +134,9 @@ func sanitized(text string, limit int, counts, redactions map[string]int) (strin
 			return "", nil
 		}
 	}
+	if limit <= 0 {
+		return text, nil
+	}
 	return trim(text, limit), nil
 }
 func refs(text string) (string, error) {
@@ -299,7 +302,7 @@ func (b *builder) request(sid, agent, locator, stamp, origin string, text any, u
 	if !ok {
 		return nil
 	}
-	excerpt, e := sanitized(raw, 480, b.result.Counts, b.result.Redactions)
+	excerpt, e := sanitized(Instruction(raw), 0, b.result.Counts, b.result.Redactions)
 	if e != nil {
 		return e
 	}
@@ -318,7 +321,7 @@ func (b *builder) request(sid, agent, locator, stamp, origin string, text any, u
 	if e != nil {
 		return e
 	}
-	if _, e = b.tx.Exec(`INSERT OR IGNORE INTO segments VALUES(?,?,?,?,?,?,?)`, seg, sid, stamp, origin, excerpt, references, inherited); e != nil {
+	if _, e = b.tx.Exec(`INSERT INTO segments VALUES(?,?,?,?,?,?,?)`, seg, sid, stamp, origin, excerpt, references, inherited); e != nil {
 		return e
 	}
 	if _, e = b.tx.Exec(`INSERT INTO fulltext(title,request,source_id,segment_id) VALUES(?,?,?,?)`, "", excerpt, sid, seg); e != nil {
@@ -409,7 +412,7 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 					requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "codex.response_item.user", text})
 				}
 			}
-		} else if d["type"] == "user" && d["isSidechain"] != true && (d["agentId"] == nil || d["agentId"] == "") {
+		} else if d["type"] == "user" && d["isMeta"] != true && d["isSidechain"] != true && (d["agentId"] == nil || d["agentId"] == "") {
 			// Delegated worker prompts are not direct human requests.
 			repositoryValue = first(repositoryValue, first(repository(d["gitUrl"]), repository(d["cwd"])))
 			if branchValue == nil {
@@ -419,15 +422,8 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 				}
 			}
 			content := obj(d["message"])["content"]
-			if text, ok := content.(string); ok {
+			if text := ClaudeText(content); text != "" {
 				requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "claude.user", text})
-			} else if parts, ok := content.([]any); ok {
-				for _, v := range parts {
-					item := obj(v)
-					if item["type"] == "text" {
-						requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "claude.user", item["text"]})
-					}
-				}
 			}
 		}
 		if err == io.EOF {

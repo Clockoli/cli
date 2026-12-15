@@ -36,25 +36,6 @@ func safeInstruction(s string) bool {
 	return s != "" && !generatedContext.MatchString(s) && !generalMachine.MatchString(s) && !wrapperOnly.MatchString(s) && !strings.HasPrefix(s, "<")
 }
 
-func continuationClause(s string, terms map[string]bool, limit int) string {
-	best, score := "", -1
-	for _, part := range wireClause.Split(scrubGeneral(s), -1) {
-		part = strings.TrimSpace(part)
-		if !safeInstruction(part) || privateAside.MatchString(part) || strings.Contains(part, " omitted]") || utf8.RuneCountInString(part) > limit || len(words(part)) == 0 && !resumeOnly.MatchString(part) {
-			continue
-		}
-		n := intersection(words(part), terms)
-		if strings.HasPrefix(strings.ToLower(part), "do not ") || strings.Contains(strings.ToLower(part), "does not include") {
-			n -= 3
-		}
-		if n > score {
-			score = n
-			best = part
-		}
-	}
-	return best
-}
-
 type conversation struct {
 	anchor, last, subject activity
 	task                  string
@@ -62,10 +43,25 @@ type conversation struct {
 	resumed               bool
 }
 
+func differentTarget(r activity, url string) bool {
+	s := directText(r)
+	for _, ref := range stringsJSON(r.Refs) {
+		if ref != url && !supportingRef(s, ref) {
+			return true
+		}
+	}
+	for _, ref := range issueNumber.FindAllStringSubmatch(s, -1) {
+		if !strings.HasSuffix(url, "/"+ref[1]) && !supportingRef(s, ref[0]) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c conversation) related(r activity, url string) bool {
 	s := directText(r)
 	gap := parseTime(r.UTC).Sub(parseTime(c.last.UTC))
-	if c.task == "" || gap <= 0 || c.steps >= 8 || parseTime(r.UTC).Sub(parseTime(c.anchor.UTC)) > 48*time.Hour || changeSubject.MatchString(s) {
+	if c.task == "" || gap <= 0 || c.steps >= 8 || parseTime(r.UTC).Sub(parseTime(c.anchor.UTC)) > 48*time.Hour || changedSubject(s) || personalWork.MatchString(s) {
 		return false
 	}
 	if r.Repository.Valid && c.last.Repository.Valid && r.Repository != c.last.Repository || r.Branch.Valid && c.last.Branch.Valid && r.Branch != c.last.Branch {
@@ -74,15 +70,11 @@ func (c conversation) related(r activity, url string) bool {
 	if r.Turn.Valid && r.Turn == c.last.Turn {
 		return false
 	}
-	for _, ref := range stringsJSON(r.Refs) {
-		if ref != url {
-			return false
-		}
+	if differentTarget(r, url) {
+		return false
 	}
-	for _, ref := range issueNumber.FindAllStringSubmatch(s, -1) {
-		if !strings.HasSuffix(url, "/"+ref[1]) {
-			return false
-		}
+	if m := namedProject.FindStringSubmatch(s); m != nil && strings.HasPrefix(s, "# ") && !projectMatches(m[1], url) && !supporting.MatchString(m[2]) {
+		return false
 	}
 	if c.resumed {
 		// Long checklists often share boilerplate across unrelated projects.
@@ -112,6 +104,11 @@ func (c conversation) related(r activity, url string) bool {
 	if utf8.RuneCountInString(s) > 300 {
 		return n >= 2 && feedback.MatchString(s)
 	}
+	for _, part := range wireClause.Split(s, -1) {
+		if followUp.MatchString(part) && supporting.MatchString(s) {
+			return true
+		}
+	}
 	return feedback.MatchString(s) || followUp.MatchString(s) || n >= 2 && resumeClause.MatchString(s)
 }
 
@@ -135,7 +132,7 @@ func priorTaskOffers(db *sql.DB, h ContinuationContext, rows map[string]activity
 	// Also constrain the one-step lexical fallback to the verified branch.
 	for id, c := range result {
 		prev := stringsJSON(rows[id].Prior)
-		if len(prev) > 0 && (groups[id] == "" || groups[prev[len(prev)-1]] != groups[id] || changeSubject.MatchString(directText(rows[id]))) {
+		if len(prev) > 0 && (groups[id] == "" || groups[prev[len(prev)-1]] != groups[id] || changedSubject(directText(rows[id])) || differentTarget(rows[id], tasks[c.task].(map[string]any)["canonical_url"].(string))) {
 			delete(result, id)
 			delete(offers[id], c.task)
 			if len(offers[id]) == 0 {
@@ -215,20 +212,9 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 			}
 			state = recent
 		}
-		terms := words(info["title"].(string))
-		prior := continuationClause(directText(state.anchor), terms, 155)
-		if state.last.Alias != state.anchor.Alias && utf8.RuneCountInString(s) < 120 {
-			if near := continuationClause(directText(state.last), terms, 105); near != "" {
-				prior = truncateRunes(prior, 65) + " / Previous request: " + near
-			}
-		}
-		for term := range allTokens(directText(state.subject)+" "+directText(state.anchor), 6) {
-			terms[term] = true
-		}
-		current := continuationClause(s, terms, 210)
-		if salient, _ := salientGeneral(stringsJSON(r.Chunks), words(info["title"].(string)), 210); len(salient) > 0 && intersection(words(salient[0]), words(info["title"].(string))) >= 2 {
-			current = salient[0]
-		}
+		preceding := state.last
+		actual, _ := instructionEvidence(stringsJSON(r.Chunks), instructionBudget)
+		current := strings.Join(actual, " ")
 		if parseTime(r.UTC).Sub(parseTime(state.last.UTC)) > 24*time.Hour && !handover {
 			current = state.resumeHeading(r, info["canonical_url"].(string))
 			state.resumed = true
@@ -248,10 +234,18 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 			state.subject = r
 		}
 		states[key] = state
+		// Excerpt ranking is never used to describe a confirmed predecessor.
+		before, _ := instructionEvidence(stringsJSON(state.anchor.Chunks), 600)
+		prior := strings.Join(before, " … ")
+		if preceding.Alias != state.anchor.Alias {
+			if near, _ := instructionEvidence(stringsJSON(preceding.Chunks), 500); len(near) > 0 && prior != "" {
+				prior += " / Previous request: " + strings.Join(near, " … ")
+			}
+		}
 		if current == "" || prior == "" {
 			continue
 		}
-		if existing, ok := offers[id][task].(map[string]any); ok && (existing["status"] == "deterministic" || existing["evidence"] == "reference_mention") {
+		if existing, ok := offers[id][task].(map[string]any); ok && (existing["status"] == "deterministic") {
 			continue
 		}
 		if offers[id] == nil {

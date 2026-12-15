@@ -222,7 +222,7 @@ func (p *automaticProgress) name(e attributionsource.Entry) (string, error) {
 		identity = append(identity, "actions-context-v1")
 	}
 	if e.Agent == "claude" {
-		identity = append(identity, "claude-physical-identity-v2")
+		identity = append(identity, "claude-ordered-blocks-v3")
 	}
 	body, err := json.Marshal(identity)
 	if err != nil {

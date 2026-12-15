@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributionprovider"
@@ -70,7 +71,7 @@ func sameNativeRequest(a, b requestIndex, left, right string) bool {
 	}
 	x.Prior = ""
 	y.Prior = ""
-	if x != y {
+	if !sameProjection(x, y) {
 		return false
 	}
 	for i, id := range old {
@@ -78,11 +79,38 @@ func sameNativeRequest(a, b requestIndex, left, right string) bool {
 		q, there := b[now[i]]
 		p.Prior = ""
 		q.Prior = ""
-		if !present || !there || p != q {
+		if !present || !there || !sameProjection(p, q) {
 			return false
 		}
 	}
 	return true
+}
+
+// Old Codex workspaces retained 21 leading and 11 trailing clauses
+// and omitted fragments under five characters. Compare their exact
+// projection only where callers also verify the sealed native byte prefix.
+// Never use this for mutable SQLite evidence or to reuse a changed wire.
+func sameProjection(old, now projectedRequest) bool {
+	if old == now {
+		return true
+	}
+	if old.Agent != "codex" || now.Agent != "codex" {
+		return false
+	}
+	var a, b []string
+	if json.Unmarshal([]byte(old.Chunks), &a) != nil || json.Unmarshal([]byte(now.Chunks), &b) != nil || len(a) == 0 {
+		return false
+	}
+	if len(b) > 32 {
+		b = append(b[:21:21], b[len(b)-11:]...)
+		now.Partial = 1
+	}
+	b = slices.DeleteFunc(b, func(s string) bool { return utf8.RuneCountInString(s) < 5 })
+	if !slices.Equal(a, b) {
+		return false
+	}
+	now.Chunks = old.Chunks
+	return old == now
 }
 
 type taskManifest struct {

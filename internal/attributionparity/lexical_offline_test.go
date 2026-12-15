@@ -19,7 +19,7 @@ func TestGeneralLexicalOfflineImportedTaskWithoutIdentityInUserText(t *testing.T
 	for _, q := range []string{
 		`create table activities(activity_alias text primary key,event_alias text,agent text,logical_alias text,utc text,native_status text,native_turn_alias text,title text,repository text,branch text,chunks_json text,typed_refs_json text,prior_events_json text,partial integer)`,
 		`create virtual table activity_fts using fts5(activity_alias unindexed,text,tokenize='unicode61 remove_diacritics 2')`,
-		`insert into activities values('A','E','codex','S','2026-12-10T12:00:00.000Z','completed',null,null,'unrelated-repository',null,'["Implement durable snapshot cursor reconciliation"]','[]','[]',0)`,
+		`insert into activities values('A','E','codex','S','2026-12-10T12:00:00.000Z','completed',null,null,'project',null,'["Implement durable snapshot cursor reconciliation"]','[]','[]',0)`,
 		`insert into activity_fts values('A','Implement durable snapshot cursor reconciliation')`,
 	} {
 		if _, err = db.Exec(q); err != nil {

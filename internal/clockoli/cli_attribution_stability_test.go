@@ -145,3 +145,32 @@ func TestDirectiveUpgradeRetainsOnlyTheCurrentOriginalResult(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyCodexProjectionRequiresExactClauses(t *testing.T) {
+	parts := make([]string, 55)
+	for i := range parts {
+		parts[i] = "section-" + string(rune('A'+i))
+	}
+	parts[9] = "Go"
+	old := append([]string{}, parts[:9]...)
+	old = append(old, parts[10:21]...)
+	old = append(old, parts[44:]...)
+	a, _ := json.Marshal(old)
+	b, _ := json.Marshal(parts)
+	x := projectedRequest{Agent: "codex", Partial: 1, Chunks: string(a)}
+	y := projectedRequest{Agent: "codex", Chunks: string(b)}
+	if !sameProjection(x, y) {
+		t.Fatal("lost unchanged legacy projection")
+	}
+	y.Turn = "different"
+	if sameProjection(x, y) {
+		t.Fatal("ignored changed native identity")
+	}
+	y.Turn = ""
+	parts[1] = "changed request"
+	b, _ = json.Marshal(parts)
+	y.Chunks = string(b)
+	if sameProjection(x, y) {
+		t.Fatal("ignored changed evidence")
+	}
+}

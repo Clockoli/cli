@@ -46,7 +46,11 @@ func verifiedContinuation(prev, now activity, title string) (continuationEvidenc
 	if len(prior) == 0 || intersection(words(prior[0]), terms) < 3 || !containsTitlePhrase(title, prior[0]) {
 		return no, false
 	}
-	c := continuationEvidence{previous: prior[0]}
+	sanitized, _ := instructionEvidence(before, 600)
+	if len(sanitized) == 0 {
+		return no, false
+	}
+	c := continuationEvidence{previous: strings.Join(sanitized, " … ")}
 	if resumeOnly.MatchString(b) {
 		c.current = b
 		return c, true

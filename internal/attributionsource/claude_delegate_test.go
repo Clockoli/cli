@@ -17,7 +17,7 @@ func TestClaudeDelegatedUserLinesExcludedButDirectMultiTextPreserved(t *testing.
 		`{"type":"user","timestamp":"2026-11-30T10:00:00Z","sessionId":"native","isSidechain":true,"agentId":"worker-1","message":{"role":"user","content":"Delegated secret request"}}`,
 		`{"type":"user","timestamp":"2026-11-30T10:01:00Z","sessionId":"native","agentId":"worker-2","message":{"role":"user","content":"Worker request"}}`,
 		`{"type":"user","timestamp":"2026-11-30T10:02:00Z","sessionId":"native","isSidechain":true,"message":{"role":"user","content":"Sidechain request"}}`,
-		`{"type":"user","timestamp":"2026-11-30T10:03:00Z","sessionId":"native","message":{"role":"user","content":[{"type":"text","text":"Fix alpha"},{"type":"text","text":"Fix beta"}]}}`,
+		`{"type":"user","timestamp":"2026-11-30T10:03:00Z","sessionId":"native","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>not a prompt</system-reminder>"},{"type":"text","text":"Fix alpha"},{"type":"tool_result","content":"NOT IN PROMPT"},{"type":"image"},{"type":"text","text":"Fix beta"}]}}`,
 	}
 	if err := os.WriteFile(source, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -66,14 +66,14 @@ func TestClaudeDelegatedUserLinesExcludedButDirectMultiTextPreserved(t *testing.
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(requests) != 1 || requests[0] != "Fix alpha" {
-		t.Fatalf("delegated or second block indexed: %#v", requests)
+	if len(requests) != 1 || requests[0] != "Fix alpha Fix beta" {
+		t.Fatalf("wrong ordered message: %#v", requests)
 	}
 	var n int
-	if err := db.QueryRow("select count(*) from fulltext where fulltext match 'beta'").Scan(&n); err != nil {
+	if err := db.QueryRow("select count(*) from fulltext where segment_id<>''").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Fatalf("frozen FTS must retain beta, got %d", n)
+		t.Fatalf("expected exactly one FTS row for the event, got %d", n)
 	}
 }

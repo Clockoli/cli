@@ -159,6 +159,10 @@ type localClaudeLine struct {
 }
 
 type localClaudeCounters struct {
+	Details struct {
+		Thinking *int64 `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
+
 	Input         *int64 `json:"input_tokens"`
 	CacheCreation *int64 `json:"cache_creation_input_tokens"`
 	CacheRead     *int64 `json:"cache_read_input_tokens"`
@@ -391,7 +395,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 				}
 				if sessionID != "" && !event.Timestamp.IsZero() {
 					if event.Usage != nil {
-						_, valid := localClaudeUsage(event.Usage.Input, event.Usage.CacheCreation, event.Usage.CacheRead, event.Usage.Output, event.Usage.Total)
+						_, valid := event.Usage.native()
 						prefixInvalid = prefixInvalid || !valid
 					}
 					// The normal callback discards a contradictory message role
@@ -399,7 +403,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 					// accepted must remain resumable under the same rule.
 					if event.Type == "assistant" && event.Message != nil && event.Message.Usage != nil &&
 						(event.Message.Role == "" || event.Message.Role == "assistant") {
-						_, valid := localClaudeUsage(event.Message.Usage.Input, event.Message.Usage.CacheCreation, event.Message.Usage.CacheRead, event.Message.Usage.Output, event.Message.Usage.Total)
+						_, valid := event.Message.Usage.native()
 						prefixInvalid = prefixInvalid || !valid
 					}
 				}
@@ -455,8 +459,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 		// lines with a message. Emit it separately so it cannot masquerade as
 		// message tokens or create a fictitious turn.
 		if event.Usage != nil {
-			usage, valid := localClaudeUsage(event.Usage.Input, event.Usage.CacheCreation,
-				event.Usage.CacheRead, event.Usage.Output, event.Usage.Total)
+			usage, valid := event.Usage.native()
 			if !valid {
 				return errors.New("invalid Claude usage")
 			}
@@ -533,8 +536,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 				record.Model = string(event.Message.Model)
 			}
 			if event.Message.Usage != nil {
-				usage, valid := localClaudeUsage(event.Message.Usage.Input, event.Message.Usage.CacheCreation,
-					event.Message.Usage.CacheRead, event.Message.Usage.Output, event.Message.Usage.Total)
+				usage, valid := event.Message.Usage.native()
 				if !valid {
 					return errors.New("invalid Claude usage")
 				}
@@ -597,4 +599,14 @@ func localClaudeUsage(input, creation, cached, output, total *int64) (*LocalActi
 		usage.Input = &n
 	}
 	return usage, true
+}
+
+// Thinking is a breakdown of output. Missing/inconsistent detail never
+// changes the native output count or the validity of the other counters.
+func (c localClaudeCounters) native() (*LocalActivityUsage, bool) {
+	u, valid := localClaudeUsage(c.Input, c.CacheCreation, c.CacheRead, c.Output, c.Total)
+	if n := c.Details.Thinking; valid && n != nil && c.Output != nil && *n >= 0 && *n <= *c.Output {
+		u.Reasoning = n
+	}
+	return u, valid
 }

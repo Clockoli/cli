@@ -20,7 +20,7 @@ func TestGeneralBoundedLexicalAdmission(t *testing.T) {
 	cases := []scenario{
 		{"strong lexical without project", "Implement durable snapshot cursor reconciliation", "", "Durable snapshot cursor reconciliation", 1, 4, 0, false, true},
 		{"strong lexical outside time", "Implement durable snapshot cursor reconciliation", "", "Durable snapshot cursor reconciliation", 1, 4, 0, false, true},
-		{"strong lexical different repo", "Implement durable snapshot cursor reconciliation", "other", "Durable snapshot cursor reconciliation", 1, 4, 0, false, true},
+		{"strong lexical different repo", "Implement durable snapshot cursor reconciliation", "other", "Durable snapshot cursor reconciliation", 1, 4, 0, false, false},
 		{"split lexical", "Review durable storage. Inspect snapshot retention. Check cursor resets.", "", "Durable snapshot cursor reconciliation", 1, 3, 0, false, true},
 		{"pasted report", "Итог\\\n\\\nЦель durable snapshot cursor reconciliation", "", "Durable snapshot cursor reconciliation", 1, 4, 0, false, true},
 		{"Clockoli development", "# Clockoli Phase 4 — continue AI attribution development. Fix durable snapshot cursor reconciliation in clockoli-attribution code.", "", "Durable snapshot cursor reconciliation", 1, 4, 0, false, true},

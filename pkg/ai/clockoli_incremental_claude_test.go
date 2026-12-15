@@ -25,7 +25,7 @@ func TestLocalClaudeStreamingUsageRolesAndPrivacy(t *testing.T) {
 	lines := []string{
 		`{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"session-a","cwd":"/private/project","message":{"role":"user","content":"` + private + `"}}`,
 		`{"type":"assistant","timestamp":"2026-11-25T10:00:01Z","sessionId":"session-a","message":{"id":"msg-1","role":"assistant","content":[{"type":"tool_use","input":{"password":"` + private + `"}}],"usage":{"input_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":3,"output_tokens":2}}}`,
-		`{"type":"assistant","timestamp":"2026-11-25T10:00:02Z","sessionId":"session-a","message":{"id":"msg-1","role":"assistant","usage":{"input_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":3,"output_tokens":8}}}`,
+		`{"type":"assistant","timestamp":"2026-11-25T10:00:02Z","sessionId":"session-a","message":{"id":"msg-1","role":"assistant","usage":{"input_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":3,"output_tokens":8,"output_tokens_details":{"thinking_tokens":3}}}}`,
 		`{"type":"tool","timestamp":"2026-11-25T10:00:03Z","sessionId":"session-a","message":{"role":"tool","content":"` + private + `"}}`,
 		`{"type":"progress","timestamp":"2026-11-25T10:00:04Z","sessionId":"session-a","message":{"id":"msg-2","role":"assistant","usage":{"input_tokens":999}}}`,
 	}
@@ -43,7 +43,7 @@ func TestLocalClaudeStreamingUsageRolesAndPrivacy(t *testing.T) {
 		}
 	}
 	first, second := got.Records[1].Usage, got.Records[2].Usage
-	if first.Input == nil || *first.Input != 14 || first.CachedInput == nil || *first.CachedInput != 3 || first.Output == nil || *first.Output != 2 || second.Output == nil || *second.Output != 8 || second.Input == nil || *second.Input != 14 || second.Reasoning != nil {
+	if first.Input == nil || *first.Input != 14 || first.CachedInput == nil || *first.CachedInput != 3 || first.Output == nil || *first.Output != 2 || second.Output == nil || *second.Output != 8 || second.Input == nil || *second.Input != 14 || first.Reasoning != nil || second.Reasoning == nil || *second.Reasoning != 3 {
 		t.Fatal("message snapshot usage mismatch")
 	}
 	if got.Records[3].Role != "tool" || got.Records[3].Usage != nil || got.Records[0].Offset != 0 || got.Records[1].Offset != int64(len(lines[0])+1) || got.Records[2].Offset <= got.Records[1].Offset {
