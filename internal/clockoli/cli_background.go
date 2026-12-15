@@ -110,7 +110,7 @@ func (d *dailyRun) due(now time.Time) bool {
 		anchor = d.Matching
 	}
 	last := time.UnixMilli(anchor)
-	return d.Retry || d.Phase == "paused" || d.Phase == "waiting" || d.Matching == 0 || now.Before(last) || now.Sub(last) >= d.interval
+	return d.Retry || d.Groups["codex"].Reason == "source_selection_changed" || d.Phase == "paused" || d.Phase == "waiting" || d.Matching == 0 || now.Before(last) || now.Sub(last) >= d.interval
 }
 
 func (d *dailyRun) read() error {

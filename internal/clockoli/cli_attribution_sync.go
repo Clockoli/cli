@@ -392,7 +392,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		operation.Published = time.Now().UnixMilli()
 		// A source that changed before admission or lost its queue slot gets
 		// another opportunity on the next collection wake, not a full interval later.
-		d.Retry = operation.Missed > 0
+		d.Retry = operation.Missed > 0 || d.Groups["codex"].Reason == "source_selection_changed"
 		if !d.Retry {
 			d.CompletionSince = d.Started
 		}

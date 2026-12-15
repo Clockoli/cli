@@ -372,3 +372,44 @@ func TestAutomaticProgressSameDayPublicationAndFailure(t *testing.T) {
 		t.Fatalf("unchanged count=%d deferred=%d err=%v", len(unchanged), deferred, err)
 	}
 }
+
+func TestInitialInventoryIsolatesGrowingCodexSource(t *testing.T) {
+	ctx := context.Background()
+	root := automaticProgressRoot(t)
+	store, e := activitystore.Open(ctx, activitystore.Options{ConfigDir: root, DBPath: filepath.Join(root, "activity.sqlite")})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer store.Close()
+	allowed := map[string]bool{}
+	for _, name := range []string{"growing", "stable"} {
+		path := filepath.Join(root, name)
+		if e := os.WriteFile(path, []byte("{\"type\":\"session_meta\",\"payload\":{\"id\":\""+name+"\"}}\n"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := activitycollect.Collect(ctx, store, ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}); e != nil {
+			t.Fatal(e)
+		}
+		allowed["codex\x00"+path] = true
+	}
+	f, e := os.OpenFile(filepath.Join(root, "growing"), os.O_APPEND|os.O_WRONLY, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.WriteString("{}\n")
+	f.Close()
+	skipped := 0
+	p, e := automaticInventory(ctx, root, "scope", allowed, "", func(id string) { skipped++ })
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer p.close()
+	stable := "codex\x00" + filepath.Join(root, "stable")
+	if skipped != 1 || len(allowed) != 1 || !allowed[stable] || len(p.sourceInputs) != 1 || p.sourceInputs[stable] == "" {
+		t.Fatal("lost stable peer")
+	}
+	d := dailyRun{dailyHealth: dailyHealth{Matching: time.Now().UnixMilli()}, Groups: map[string]dailyMatch{"codex": {Reason: "source_selection_changed"}}, interval: 15 * time.Minute}
+	if !d.due(time.Now()) {
+		t.Fatal("selection failure lost until next interval")
+	}
+}

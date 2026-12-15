@@ -285,7 +285,17 @@ func runAutomaticAttributionSyncSelected(t clockolitime.TransportSnapshot, conse
 	progressScope := append(automaticMatchingProgressScope(t, c, executable, model), hex.EncodeToString(graphDigest[:]))
 	var progress *automaticProgress
 	if allowed != nil {
-		progress, err = newAutomaticProgress(context.Background(), root, progressScope, allowed, state, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
+		var skip func(string)
+		if operation != nil && len(selected) == 1 && selected["codex"] {
+			skip = func(id string) {
+				deferred++
+				operation.Growing++
+				if operation.fresh[id] > 0 {
+					operation.Missed++
+				}
+			}
+		}
+		progress, err = automaticInventory(context.Background(), root, progressScope, allowed, state, skip, c.prepare.CutoffUTC, c.prepare.CohortStartUTC)
 		// A malformed OpenCode part can leave a complete metadata cursor.
 		// Isolate that text projection before admitting unaffected peers.
 		if err != nil && selected["opencode"] && len(selected) > 1 {

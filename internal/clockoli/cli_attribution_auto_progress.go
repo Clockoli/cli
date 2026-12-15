@@ -31,6 +31,12 @@ type automaticProgress struct {
 }
 
 func newAutomaticProgress(ctx context.Context, root string, scope any, allowed map[string]bool, hermesState string, cutoffUTC ...string) (*automaticProgress, error) {
+	return automaticInventory(ctx, root, scope, allowed, hermesState, nil, cutoffUTC...)
+}
+
+// Only the initial queue may remove an unstable independent Codex file.
+// Once a batch is frozen, even a single changed input rejects that batch.
+func automaticInventory(ctx context.Context, root string, scope any, allowed map[string]bool, hermesState string, skip func(string), cutoffUTC ...string) (*automaticProgress, error) {
 	raw, err := json.Marshal(scope)
 	if err != nil {
 		return nil, err
@@ -110,6 +116,14 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 			// This version keeps the completion key tied to that physical
 			// revision even when date-range collection has no marker.
 			physical, e := runPhysicalInputVersion(path)
+			if skip != nil && harness == "codex" {
+				current, statErr := os.Stat(path)
+				if e != nil || statErr != nil || !current.Mode().IsRegular() || current.Size() != cursor.SourceSize {
+					delete(allowed, key)
+					skip(id)
+					continue
+				}
+			}
 			if e != nil {
 				return nil, e
 			}
@@ -168,6 +182,13 @@ func newAutomaticProgress(ctx context.Context, root string, scope any, allowed m
 		}
 		if harness != "hermes" {
 			if current, e := read(path); e != nil || current != physicalInputs[key] {
+				if skip != nil && harness == "codex" {
+					delete(allowed, key)
+					delete(p.fingerprints, key)
+					delete(p.sourceInputs, key)
+					skip(id)
+					continue
+				}
 				return nil, errors.New("selected physical input changed")
 			}
 		}
