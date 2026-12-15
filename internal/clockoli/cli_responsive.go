@@ -1,9 +1,12 @@
 package clockoli
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"path/filepath"
 	"time"
 
 	"github.com/Clockoli/cli/internal/clockolitime"
@@ -64,4 +67,38 @@ func catalogSignature(t clockolitime.TransportSnapshot) string {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// launchd counts StartInterval from process exit. When bridge or matching
+// work has already consumed most of a minute, close the gap before releasing
+// the sync lock. This is local collection only. A new completion remains
+// eligible for the next direct and semantic passes, never the old snapshot.
+func (d *dailyRun) catchUpBusyWake(op *syncOperation, now time.Time, diag io.Writer) {
+	if !op.responsive || op.Collected == 0 || now.UnixMilli()-op.Collected < 45000 {
+		return
+	}
+	op.CatchupStarted = now.UnixMilli()
+	window, err := automaticActivityWindow(d.root, now, "", "")
+	if err != nil {
+		d.Partial = true
+		return
+	}
+	var buf bytes.Buffer
+	var report collectionReport
+	if runPersistentCollect([]string{"collect", "--activity-start-utc", window.Start.Format(time.RFC3339Nano), "--activity-end-utc", window.End.Format(time.RFC3339Nano)}, &buf, diag) != 0 ||
+		json.Unmarshal(buf.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" && report.State != "partial" {
+		d.Partial = true
+		return
+	}
+	op.CatchupCollected = time.Now().UnixMilli()
+	d.Buffered = d.recordChanges(report.Harnesses, d.Sources)
+	d.Sources = report.Harnesses
+	d.Partial = d.Partial || report.State != "complete"
+	more := syncOperation{Started: op.CatchupStarted, Collected: op.CatchupCollected}
+	more.completions(filepath.Join(d.root, "activity.sqlite"), op.Collected)
+	if more.Fresh > 0 {
+		d.Pending["codex"] = true
+		d.Buffered["codex"] = true
+	}
+	d.Collection = op.CatchupCollected
 }

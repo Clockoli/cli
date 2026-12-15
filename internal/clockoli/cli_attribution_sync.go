@@ -264,6 +264,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 				d.Phase = "failed"
 				d.Partial = true
 			}
+			d.catchUpBusyWake(operation, time.Now(), diag)
 			d.Finished = time.Now().UnixMilli()
 			operation.Finished = d.Finished
 			if e := operation.save(d.root); e != nil {
@@ -310,6 +311,12 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		d.Partial = d.Partial || report.State != "complete"
 		if operation.responsive {
 			changed = d.recordChanges(report.Harnesses, priorSources)
+			for name := range d.Buffered {
+				if d.Pending[name] {
+					changed[name] = true
+				}
+			}
+			d.Buffered = nil
 			operation.completions(filepath.Join(d.root, "activity.sqlite"), previousCollection)
 			if operation.Fresh > 0 {
 				changed["codex"] = true

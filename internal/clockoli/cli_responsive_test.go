@@ -78,3 +78,16 @@ func TestScheduledPeerGetsIdleDirectSlot(t *testing.T) {
 		t.Fatal("unavailable source kept queue alive")
 	}
 }
+
+func TestBusyWakeChargesCollectionAndMatchingSeparately(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	op := syncOperation{Started: now.UnixMilli(), Collected: now.UnixMilli() + 5000, Bridge: now.UnixMilli() + 18000, Published: now.UnixMilli() + 68000, CatchupStarted: now.UnixMilli() + 69000, CatchupCollected: now.UnixMilli() + 75000, Finished: now.UnixMilli() + 75000}
+	if e := op.save(root); e != nil {
+		t.Fatal(e)
+	}
+	stats := readOperations(root, now)
+	if stats.Wakes != 1 || stats.Collections != 2 || stats.CollectionMS != 11000 || stats.MatchingMS != 51000 || stats.ProviderCalls != 0 {
+		t.Fatal(stats)
+	}
+}

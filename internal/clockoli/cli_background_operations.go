@@ -17,7 +17,9 @@ import (
 // Keep only numeric timings and wire digests in the private operations log.
 // No prompts, native paths, task ids or usage from development are recorded.
 type syncOperation struct {
-	Direct                                                                         bool `json:",omitempty"`
+	CatchupStarted                                                                 int64 `json:",omitempty"`
+	CatchupCollected                                                               int64 `json:",omitempty"`
+	Direct                                                                         bool  `json:",omitempty"`
 	responsive, moreRecent                                                         bool
 	EarlyPublication                                                               int64 `json:",omitempty"`
 	Started, Collected, Bridge, Selected, Eligible, Persisted, Published, Finished int64
@@ -138,9 +140,17 @@ func readOperations(root string, now time.Time) dailyOperations {
 			d.Collections++
 			d.CollectionMS += op.Collected - op.Started
 		}
+		matchEnd := op.Finished
+		if op.CatchupStarted >= op.Collected && op.CatchupStarted > 0 && op.CatchupStarted <= op.Finished {
+			matchEnd = op.CatchupStarted
+			if op.CatchupCollected >= op.CatchupStarted && op.CatchupCollected <= op.Finished {
+				d.Collections++
+				d.CollectionMS += op.CatchupCollected - op.CatchupStarted
+			}
+		}
 		if op.Bridge > 0 {
 			d.Matches++
-			d.MatchingMS += op.Finished - op.Bridge
+			d.MatchingMS += matchEnd - op.Bridge
 		}
 		if op.Published > 0 {
 			d.Publications++
