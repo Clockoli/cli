@@ -1030,10 +1030,21 @@ func TestClaudeNativeReplyChainAcrossCollections(t *testing.T) {
 func TestEnrichStoredClaudeThinkingOnce(t *testing.T) {
 	s, path, src := fixture(t)
 	src.Harness = "claude"
-	appendLines(t, src.Path, `{"type":"user","timestamp":"2026-11-25T10:00:00Z","sessionId":"session-a","message":{"role":"user","content":"fix a bug"}}`, `{"type":"assistant","timestamp":"2026-11-25T10:00:02Z","sessionId":"session-a","message":{"id":"msg-1","role":"assistant","usage":{"input_tokens":10,"output_tokens":8,"output_tokens_details":{"thinking_tokens":3}}}}`)
+	appendLines(t, src.Path, `{"type":"user","uuid":"prompt","timestamp":"2026-11-25T10:00:00Z","sessionId":"session-a","message":{"role":"user","content":"fix a bug"}}`,
+		`{"type":"attachment","timestamp":"2026-11-25T09:59:59.999Z","sessionId":"session-a","uuid":"meta","parentUuid":"prompt","attachment":{"type":"environment","text":"private"}}`,
+		`{"type":"attachment","isSidechain":true,"timestamp":"2026-11-25T10:00:01Z","sessionId":"session-a","uuid":"no","parentUuid":"meta"}`,
+		`{"type":"system","subtype":"informational","tag":"auto_compact_window","timestamp":"2026-11-25T10:00:01Z","sessionId":"session-a","uuid":"link","parentUuid":"meta"}`,
+		`{"type":"assistant","uuid":"response","parentUuid":"link","timestamp":"2026-11-25T10:00:02Z","sessionId":"session-a","message":{"id":"msg-1","role":"assistant","usage":{"input_tokens":10,"output_tokens":8,"output_tokens_details":{"thinking_tokens":3}}}}`)
 	ctx := context.Background()
 	legacy := func(ctx context.Context, src ai.LocalActivitySource, c ai.ClockoliJSONLCursor) (ai.LocalActivityRead, error) {
 		page, err := ai.ReadLocalClaudeSource(ctx, src, c)
+		old := page.Records[:0]
+		for _, v := range page.Records {
+			if v.Kind != "lineage" {
+				old = append(old, v)
+			}
+		}
+		page.Records = old
 		for _, v := range page.Records {
 			if v.Usage != nil {
 				v.Usage.Reasoning = nil
@@ -1055,6 +1066,9 @@ func TestEnrichStoredClaudeThinkingOnce(t *testing.T) {
 	}
 	defer db.Close()
 	var n, o, r int
+	if err = db.QueryRow("select count(*) from observations where kind='lineage' and node_id is not null and role=''").Scan(&n); err != nil || n != 2 {
+		t.Fatal("missing or duplicated links", n, err)
+	}
 	if err = db.QueryRow("select count(*),sum(output_tokens),sum(reasoning_tokens) from usage_events").Scan(&n, &o, &r); err != nil || n != 1 || o != 8 || r != 3 {
 		t.Fatal(err, n, o, r)
 	}

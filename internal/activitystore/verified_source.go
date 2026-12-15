@@ -105,7 +105,7 @@ func (s *Store) EnrichClaudeOutput(ctx context.Context, id string, expected Curs
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO reconciliation_cursors(scope_id,scope_revision,timestamp_ms,evidence_id) VALUES(?,0,0,?)`, s.ScopedID("claude-output-detail-v1", id), c.Fingerprint); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO reconciliation_cursors(scope_id,scope_revision,timestamp_ms,evidence_id) VALUES(?,0,0,?)`, s.ScopedID("claude-output-lineage-v2", id), c.Fingerprint); err != nil {
 		return err
 	}
 	return tx.Commit()

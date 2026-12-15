@@ -140,6 +140,10 @@ func localClaudeSourcesFromDirs(ctx context.Context, dirs []string, entryInfo fu
 // localClaudeLine deliberately has no content, tool-result, prompt, cwd, or
 // path fields. Only native event metadata enters the returned observations.
 type localClaudeLine struct {
+	Subtype string          `json:"subtype"`
+	Tag     string          `json:"tag"`
+	AgentID json.RawMessage `json:"agentId"`
+
 	UUID       string               `json:"uuid"`
 	ParentUUID string               `json:"parentUuid"`
 	IsMeta     bool                 `json:"isMeta"`
@@ -471,6 +475,22 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 		var role string
 		var mixedUserTool bool
 		switch event.Type {
+		case "attachment", "system":
+			// Metadata can be an actual link in the main UUID chain. Keep
+			// the edge only, never a prompt, tool invocation or completion.
+			informational := event.Type == "system" && event.Subtype == "informational" && event.Tag == "auto_compact_window"
+			if (event.Type == "attachment" || informational) && hasID && !mixedIDs && !event.IsMeta && !event.Sidechain &&
+				(len(event.AgentID) == 0 || string(event.AgentID) == "null" || string(event.AgentID) == `""`) &&
+				event.Message == nil && event.Usage == nil && event.UUID != "" && event.ParentUUID != "" &&
+				len(event.UUID) <= 256 && len(event.ParentUUID) <= 256 && event.UUID != event.ParentUUID &&
+				!strings.ContainsRune(event.UUID, 0) && !strings.ContainsRune(event.ParentUUID, 0) {
+				lineRecords = append(lineRecords, LocalActivityRecord{Offset: start, SessionID: sessionID, Timestamp: event.Timestamp, Kind: "lineage", NodeID: event.UUID, TurnID: event.ParentUUID})
+			}
+			if len(out.Records)+len(lineRecords) > budget.Records {
+				return ErrClockoliJSONLBudget
+			}
+			out.Records = append(out.Records, lineRecords...)
+			return nil
 		case "user":
 			role = "user"
 			if event.Message != nil {

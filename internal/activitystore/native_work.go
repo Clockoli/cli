@@ -368,21 +368,30 @@ func addMeasured(dest **int64, n sql.NullInt64) error {
 // completion. Parent intervals exclude the union of verified children. Delta
 // events and single-child cumulative counters are intentionally disjoint.
 const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?3='' OR d.scope_id=?3)),
+ -- A relocated transcript can leave an inactive file with identical
+ -- observations. Never treat its shadow as a second instruction. Two
+ -- live sources still conflict, as do divergent response counters.
+ boundaries AS NOT MATERIALIZED (
+ SELECT o.* FROM observations o JOIN sources s ON s.source_id=o.source_id
+ WHERE o.role='user' AND (s.harness<>'claude' OR s.status<>'missing')),
  -- Walk Claude assistant/tool UUID edges within one file, never through a
  -- new human message. OpenCode references the original user on every reply.
  roots AS (
  SELECT DISTINCT a.evidence_id,a.session_id,a.turn_id,a.timestamp_ms,a.harness,a.source_id,s.type
  FROM linked a JOIN sources s ON s.source_id=a.source_id
  WHERE a.harness IN ('claude','opencode') AND a.turn_id IS NOT NULL
- AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.turn_id=a.turn_id AND o.role='user' AND o.id<>a.evidence_id)),
+ AND NOT EXISTS(SELECT 1 FROM boundaries o WHERE o.turn_id=a.turn_id AND o.role='user' AND o.id<>a.evidence_id)),
  edges(ev,sid,src,node,at_ms) AS (
  SELECT evidence_id,session_id,source_id,turn_id,timestamp_ms FROM roots
  UNION
- SELECT e.ev,e.sid,e.src,o.node_id,o.timestamp_ms FROM edges e
+ -- Structural nodes carry no time. Their recorded timestamp may
+ -- precede the parent by a millisecond. The next real observation
+ -- must still be monotone relative to the last real observation.
+ SELECT e.ev,e.sid,e.src,o.node_id,CASE WHEN o.kind='lineage' THEN e.at_ms ELSE o.timestamp_ms END FROM edges e
  JOIN roots a ON e.ev=a.evidence_id AND a.harness='claude'
  JOIN observations o ON o.source_id=e.src AND o.session_id=e.sid AND o.turn_id=e.node
- WHERE o.role IN ('assistant','tool') AND o.node_id IS NOT NULL AND o.timestamp_ms>=e.at_ms
- AND NOT EXISTS(SELECT 1 FROM observations u WHERE u.session_id=e.sid AND u.role='user'
+ WHERE ((o.role IN ('assistant','tool') AND o.timestamp_ms>=e.at_ms) OR (o.kind='lineage' AND o.role='' AND o.completed_ms IS NULL)) AND o.node_id IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM boundaries u WHERE u.session_id=e.sid AND u.role='user'
  AND u.id<>e.ev AND (u.turn_id=o.node_id OR u.timestamp_ms BETWEEN a.timestamp_ms AND o.timestamp_ms))
  AND NOT EXISTS(SELECT 1 FROM observations dup WHERE dup.source_id=e.src AND dup.node_id=o.node_id AND dup.id<>o.id)),
  owners AS (
@@ -414,7 +423,7 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0
  FROM linked a JOIN terminal t ON t.ev=a.evidence_id
  WHERE t.finish>=?1 AND t.finish<?2 AND t.finish>a.timestamp_ms
- AND NOT EXISTS(SELECT 1 FROM observations z WHERE z.session_id=a.session_id AND z.role='user' AND z.id<>a.evidence_id AND z.timestamp_ms BETWEEN a.timestamp_ms AND t.finish)
+ AND NOT EXISTS(SELECT 1 FROM boundaries z WHERE z.session_id=a.session_id AND z.role='user' AND z.id<>a.evidence_id AND z.timestamp_ms BETWEEN a.timestamp_ms AND t.finish)
  UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0 FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
  SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,w.basis,
  coalesce(r.response_id,u.id),u.semantics,coalesce(r.input_tokens,u.input_tokens),coalesce(r.cached_tokens,u.cached_tokens),
@@ -432,8 +441,14 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
      AND ((w.operation_id IS NOT NULL AND u.timestamp_ms<=w.finished) OR
           (w.operation_id IS NULL AND NOT EXISTS (SELECT 1 FROM terminal t WHERE t.ev=w.evidence_id)))
      AND EXISTS(SELECT 1 FROM owners p WHERE p.ev=w.evidence_id AND p.src=u.source_id AND p.node=u.turn_id AND p.at_ms<=u.timestamp_ms)
-     AND NOT EXISTS(SELECT 1 FROM observations next WHERE next.session_id=w.session_id AND next.role='user' AND next.id<>w.evidence_id AND next.timestamp_ms BETWEEN w.timestamp_ms AND u.timestamp_ms)
-     AND NOT EXISTS (SELECT 1 FROM usage_events other WHERE other.scope_kind='message' AND other.scope_id=u.scope_id AND other.id<>u.id)))
+     AND NOT EXISTS(SELECT 1 FROM boundaries next WHERE next.session_id=w.session_id AND next.role='user' AND next.id<>w.evidence_id AND next.timestamp_ms BETWEEN w.timestamp_ms AND u.timestamp_ms)
+     AND NOT EXISTS (SELECT 1 FROM usage_events other WHERE other.scope_kind='message' AND other.scope_id=u.scope_id AND other.id<>u.id
+       AND NOT(w.harness='claude' AND other.session_id=u.session_id AND other.turn_id IS u.turn_id
+       AND other.ordinal=u.ordinal AND other.timestamp_ms=u.timestamp_ms AND other.model IS u.model
+       AND other.input_tokens IS u.input_tokens AND other.output_tokens IS u.output_tokens
+       AND other.cached_tokens IS u.cached_tokens AND other.cache_write_tokens IS u.cache_write_tokens
+       AND other.semantics=u.semantics AND (other.reasoning_tokens IS NULL OR other.reasoning_tokens IS u.reasoning_tokens)
+       AND EXISTS(SELECT 1 FROM sources gone WHERE gone.source_id=other.source_id AND gone.harness='claude' AND gone.status='missing')))))
  ORDER BY w.timestamp_ms,w.evidence_id,w.finished,w.operation_id,w.task_id,u.id`
 
 func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string) (*TaskWorkReport, error) {

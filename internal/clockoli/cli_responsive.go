@@ -22,8 +22,8 @@ func (d *dailyRun) recordChanges(current, prior []collectionHarness) map[string]
 	// its instruction. Queue the ordinary passes on upgrade even when
 	// the physical files have not advanced. Per-source proofs and
 	// incremental case keys still decide which work needs processing.
-	upgrade := d.EvidenceVersion < 1
-	d.EvidenceVersion = 1
+	previousVersion := d.EvidenceVersion
+	d.EvidenceVersion = 2
 	previous := map[string]collectionHarness{}
 	for _, h := range prior {
 		previous[h.Harness] = h
@@ -35,7 +35,7 @@ func (d *dailyRun) recordChanges(current, prior []collectionHarness) map[string]
 			delete(d.Pending, h.Harness)
 			continue
 		}
-		if upgrade && (h.Harness == "claude" || h.Harness == "codex") || h.Missing > 0 || old.Sources != h.Sources || old.State != h.State || h.Harness != "codex" && (h.Observations > 0 || h.UsageEvents > 0) {
+		if previousVersion < 2 && h.Harness == "claude" || previousVersion < 1 && h.Harness == "codex" || h.Missing > 0 || old.Sources != h.Sources || old.State != h.State || h.Harness != "codex" && (h.Observations > 0 || h.UsageEvents > 0) {
 			d.Pending[h.Harness] = true
 			changed[h.Harness] = true
 		}

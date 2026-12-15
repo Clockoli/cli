@@ -593,6 +593,10 @@ func project(store *activitystore.Store, sourceID, harness string, records []ai.
 				}
 				turn.EndedMS = &timestamp
 			}
+		case "lineage":
+			if harness == "claude" && r.NodeID != "" && tid != "" {
+				kind = "lineage"
+			}
 		case "usage", "token_count":
 			kind = "usage"
 		case "compacted":

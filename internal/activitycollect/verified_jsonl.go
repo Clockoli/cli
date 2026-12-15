@@ -23,7 +23,7 @@ func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, sour
 	if err != nil {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
 	}
-	marker := store.ScopedID("claude-output-detail-v1", id)
+	marker := store.ScopedID("claude-output-lineage-v2", id)
 	_, done, err := store.ReadReconciliationCursor(ctx, marker)
 	if err != nil {
 		return Outcome{Status: "unavailable", ErrorCode: "io"}, err
@@ -39,7 +39,7 @@ func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, sour
 	if err != nil || out.Status != "complete" {
 		return out, err
 	}
-	if err = upgradeClaudeCounters(ctx, store, source, id, existing); err != nil {
+	if err = upgradeClaudeCounters(ctx, store, source, id, existing, reader); err != nil {
 		return Outcome{Status: "partial", ErrorCode: "io"}, err
 	}
 	return out, nil
@@ -47,7 +47,7 @@ func collectVerifiedPolicy(ctx context.Context, store *activitystore.Store, sour
 
 // Only previously collected transcripts need enrichment. Use the native
 // paged reader, and require an identical authenticated EOF before writing.
-func upgradeClaudeCounters(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, id string, existing bool) error {
+func upgradeClaudeCounters(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, id string, existing bool, reader sourceReader) error {
 	c, ok, err := store.Cursor(ctx, id)
 	if err != nil {
 		return err
@@ -56,14 +56,20 @@ func upgradeClaudeCounters(ctx context.Context, store *activitystore.Store, sour
 		return activitystore.ErrConflict
 	}
 	var details []activitystore.UsageEvent
+	var edges []ai.LocalActivityRecord
 	var cursor ai.ClockoliJSONLCursor
 	for existing && cursor.Offset < c.Offset {
-		page, e := ai.ReadLocalClaudeSource(ctx, source, cursor)
+		page, e := reader(ctx, source, cursor)
 		if e != nil && !errors.Is(e, ai.ErrClockoliJSONLBudget) {
 			return e
 		}
 		if page.Cursor.Offset <= cursor.Offset || page.Cursor.SourceSize != c.SourceSize || page.Cursor.SourceID != c.SourceIdentity {
 			return activitystore.ErrConflict
+		}
+		for _, v := range page.Records {
+			if v.Kind == "lineage" {
+				edges = append(edges, v)
+			}
 		}
 		var b activitystore.Batch
 		if err = project(store, id, "claude", page.Records, &b); err != nil {
@@ -78,6 +84,16 @@ func upgradeClaudeCounters(ctx context.Context, store *activitystore.Store, sour
 	}
 	if existing && c.Offset > 0 && cursor != jsonlCursor(c) {
 		return activitystore.ErrConflict
+	}
+	if len(edges) > 0 {
+		// Stable source/offset IDs make replay after a crash idempotent.
+		batch := activitystore.Batch{Source: activitystore.Source{ID: id, Harness: "claude", Type: "jsonl", CursorState: c}, Expected: &c, Outcome: activitystore.ScanOutcome{Status: "complete"}}
+		if err = project(store, id, "claude", edges, &batch); err != nil {
+			return err
+		}
+		if err = store.Apply(ctx, batch); err != nil {
+			return err
+		}
 	}
 	return store.EnrichClaudeOutput(ctx, id, c, details)
 }

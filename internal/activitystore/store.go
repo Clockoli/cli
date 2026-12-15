@@ -1357,7 +1357,7 @@ func validate(b Batch) error {
 		turns[v.ID] = true
 	}
 	for _, v := range b.Observations {
-		if !digest(v.ID) || ids[v.ID] || !digest(v.SessionID) || (v.TurnID != "" && !digest(v.TurnID)) || (v.NodeID != "" && !digest(v.NodeID)) || v.CompletedMS < 0 || v.CompletedMS > 0 && (v.Role != "assistant" || v.CompletedMS < v.TimestampMS) || !oneOf(v.Kind, "message", "tool_call", "tool_result", "turn_start", "turn_end", "turn_completed", "turn_aborted", "session_start", "session_end", "usage", "compacted", "other") || !oneOf(v.Role, "", "user", "assistant", "tool") {
+		if !digest(v.ID) || ids[v.ID] || !digest(v.SessionID) || (v.TurnID != "" && !digest(v.TurnID)) || (v.NodeID != "" && !digest(v.NodeID)) || v.CompletedMS < 0 || v.CompletedMS > 0 && (v.Role != "assistant" || v.CompletedMS < v.TimestampMS) || !oneOf(v.Kind, "message", "tool_call", "tool_result", "turn_start", "turn_end", "turn_completed", "turn_aborted", "session_start", "session_end", "usage", "compacted", "lineage", "other") || !oneOf(v.Role, "", "user", "assistant", "tool") {
 			return errors.New("activitystore: invalid observation")
 		}
 		ids[v.ID] = true

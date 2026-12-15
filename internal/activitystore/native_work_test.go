@@ -550,10 +550,13 @@ func TestMessageExecutionNeedsFinalAndStopsAtAnotherUser(t *testing.T) {
 			sem, model := "delta", "gpt-5"
 			if agent == "claude" {
 				sem, model = "cumulative", "claude-opus-4"
+				metadata := s.ScopedID("uuid", "metadata")
+				exec("INSERT INTO turns(id,session_id,status) VALUES(?,?,'unknown')", metadata, sid)
+				exec("INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,node_id) VALUES(?,?,?,?,'lineage','',100,?)", s.ScopedID("metadata", "1"), source, sid, root, metadata)
 				first := s.ScopedID("uuid", "first")
 				edge = s.ScopedID("uuid", "tool")
 				exec("INSERT INTO turns(id,session_id,status) VALUES(?,?,'unknown'),(?,?,'unknown')", first, sid, edge, sid)
-				exec("INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,node_id) VALUES(?,?,?,?,'message','assistant',201,?),(?,?,?,?,'message','tool',211,?)", s.ScopedID("assistant", "1"), source, sid, root, first, s.ScopedID("tool", "1"), source, sid, first, edge)
+				exec("INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms,node_id) VALUES(?,?,?,?,'message','assistant',201,?),(?,?,?,?,'message','tool',211,?)", s.ScopedID("assistant", "1"), source, sid, metadata, first, s.ScopedID("tool", "1"), source, sid, first, edge)
 			}
 			exec("UPDATE usage_events SET turn_id=?,timestamp_ms=300,scope_kind='message',semantics=?,model=?,input_tokens=4,cached_tokens=2,cache_write_tokens=1,output_tokens=3,reasoning_tokens=2,native_total=12", edge, sem, model)
 			final := s.ScopedID("assistant", "final")
@@ -581,6 +584,26 @@ func TestMessageExecutionNeedsFinalAndStopsAtAnotherUser(t *testing.T) {
 				if agent == "claude" && *m.Tokens != 9 || agent == "opencode" && (*m.Tokens != 12 || *m.Output != 5) {
 					t.Fatalf("categories %+v", m)
 				}
+			}
+			if agent == "claude" {
+				old := s.ScopedID("old", "location")
+				exec("insert into sources select ?,harness,type,generation,offset,fingerprint,'missing',source_size,source_identity from sources where source_id=?", old, source)
+				exec("insert into observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms) values(?,?,?,?,'message','user',101)", s.ScopedID("old", "request"), old, sid, root)
+				exec(`insert into usage_events (id,source_id,session_id,turn_id,timestamp_ms,semantics,input_tokens,cached_tokens,output_tokens,scope_id,scope_kind,ordinal,cache_write_tokens,model,native_total)
+ select ?,?,session_id,turn_id,timestamp_ms,semantics,input_tokens,cached_tokens,output_tokens,scope_id,scope_kind,ordinal,cache_write_tokens,model,native_total from usage_events where source_id=?`, s.ScopedID("old", "usage"), old, source)
+				if m = work(); m.Duration == nil || *m.Duration != 300 || m.TokenEvents != 1 || *m.Tokens != 9 {
+					t.Fatal("missing copy blocked live usage")
+				}
+				exec("update usage_events set output_tokens=4 where source_id=?", old)
+				if m = work(); m.TokenEvents != 0 {
+					t.Fatal("conflicting shadow charged")
+				}
+				exec("update usage_events set output_tokens=3 where source_id=?", old)
+				exec("update sources set status='complete' where source_id=?", old)
+				if m = work(); m.TokenEvents != 0 || m.Duration != nil {
+					t.Fatal("live duplicate charged")
+				}
+				exec("update sources set status='missing' where source_id=?", old)
 			}
 			if agent == "opencode" {
 				exec("UPDATE usage_events SET native_total=10")
