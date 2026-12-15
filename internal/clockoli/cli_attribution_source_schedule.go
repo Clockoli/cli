@@ -160,10 +160,12 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		}
 		recent = first[:min(len(first), 4)]
 		operation.Missed += len(priority)
-	} else if operation != nil && operation.responsive && len(recent) > 1 {
-		// A publication can end this pass early. Return promptly for
-		// the remaining recent sources even if no files change again.
-		operation.moreRecent = true
+	}
+	if operation != nil && operation.responsive && operation.Direct && len(priority) == 0 {
+		// A catch-up wake can examine changed, recent peers. Never
+		// rotate through older history on a deterministic-only pass.
+		deferred += len(sources) - len(recent)
+		sources = append([]ai.LocalActivitySource(nil), recent...)
 	}
 	for attempt := 0; len(sources) > 0 && attempt < maxAttempts && time.Now().Before(deadline); attempt++ {
 		// Advance only the attempted source. A provider stop must leave
@@ -189,6 +191,11 @@ func automaticCodexPasses(out io.Writer, eligible map[string]bool, p *automaticP
 		}
 		if operation != nil && (operation.Selected == 0 || priority[source.Path] > 0) {
 			operation.Selected = time.Now().UnixMilli()
+		}
+		if operation != nil && operation.responsive {
+			// Only the attempted slot was consumed. Leave any unattempted
+			// recent peer queued, even when the first was a fresh completion.
+			operation.moreRecent = attempt+1 < len(recent)
 		}
 		var result bytes.Buffer
 		code := run("codex\x00"+source.Path, deferred+len(sources), &result)

@@ -45,7 +45,7 @@ func (d *dailyRun) planFast(retry bool, changed map[string]bool) (bool, bool) {
 	if due && (len(d.Pending) > 0 || d.maintenanceDue() || d.Matching == 0) {
 		return true, false
 	}
-	if len(changed) > 0 {
+	if len(changed) > 0 || (d.Recent && d.Pending["codex"]) {
 		return true, true
 	}
 	return false, false

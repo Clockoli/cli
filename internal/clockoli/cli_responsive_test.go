@@ -62,3 +62,19 @@ func TestScheduledActionLookupHasSeparateCompletion(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduledPeerGetsIdleDirectSlot(t *testing.T) {
+	d := dailyRun{interval: 3 * time.Minute, Started: 160000, ScheduledMatch: 100000, Maintenance: 100000, Recent: true, Pending: map[string]bool{"codex": true}}
+	d.Matching = 101000
+	if run, fast := d.planFast(false, nil); !run || !fast {
+		t.Fatal("lost queued peer")
+	}
+	d.Started = 280000
+	if run, fast := d.planFast(false, nil); !run || fast {
+		t.Fatal("peer blocked due inference")
+	}
+	d.recordChanges([]collectionHarness{{Harness: "codex", State: "unavailable"}}, nil)
+	if run, _ := d.planFast(false, nil); run {
+		t.Fatal("unavailable source kept queue alive")
+	}
+}

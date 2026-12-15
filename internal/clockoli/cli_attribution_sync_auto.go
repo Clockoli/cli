@@ -663,6 +663,9 @@ func (batch automaticAttributionBatch) run(deferred int, out io.Writer, progress
 		_, _ = out.Write(result.Bytes())
 		return code
 	}
+	if operation != nil && operation.Direct && report["state"] == "no_eligible_activity" {
+		return automaticIdleDeferredSyncReport(out, deferred+len(inventory), "sources_deferred_retryable")
+	}
 	if report["state"] == "no_eligible_activity" {
 		if progress == nil || !automaticFrozenSourceMap(context.Background(), progress, inventory) {
 			return partial("source_map_changed")

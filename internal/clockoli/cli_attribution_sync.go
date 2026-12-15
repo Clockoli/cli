@@ -385,7 +385,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
 		}
 		operation.Bridge = time.Now().UnixMilli()
-		if !d.Direct || len(operation.fresh) == 0 {
+		if !d.Direct || len(operation.fresh) == 0 && !d.Recent {
 			operation.completions(filepath.Join(d.root, "activity.sqlite"), d.CompletionSince)
 		}
 		if operation.responsive {
@@ -394,7 +394,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			if !maintenance || d.Direct {
 				d.Partial = true
 				for agent := range selected {
-					if !d.Pending[agent] || d.Direct && len(changed) > 0 && !changed[agent] {
+					if !d.Pending[agent] || d.Direct && len(changed) > 0 && !changed[agent] && !(agent == "codex" && d.Recent) {
 						delete(selected, agent)
 					}
 				}
@@ -462,7 +462,10 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 					}
 				}
 			}
-			if d.Retry || operation.moreRecent {
+			if selected["codex"] && (!d.Direct || len(operation.fresh) == 0) {
+				d.Recent = operation.moreRecent
+			}
+			if d.Retry || operation.moreRecent || d.Recent {
 				d.Pending["codex"] = true
 			}
 		}

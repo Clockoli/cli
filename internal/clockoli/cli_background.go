@@ -41,6 +41,7 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
+	Recent      bool            `json:"recent_peers,omitempty"`
 	Pending     map[string]bool `json:"pending_agents,omitempty"`
 	Catalog     string          `json:"catalog_digest,omitempty"`
 	Maintenance int64           `json:"maintenance_ms,omitempty"`
