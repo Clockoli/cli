@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
+
 	"path/filepath"
 	"strings"
 	"sync"
@@ -350,11 +350,10 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
-	rel, err := filepath.Rel(cwd, base)
-	if err != nil || rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if !outsideCheckout(cwd, base) {
 		return BatchResult{}, ErrUnavailable
 	}
-	work, err := os.MkdirTemp(base, "clockoli-attribution-")
+	work, err := privateWorkspace(base)
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
@@ -372,21 +371,16 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 		return BatchResult{}, ErrUnavailable
 	}
 	command.Dir = work
-	home, err := filepath.EvalSymlinks(os.Getenv("HOME"))
+	command.Env, err = commandEnv(work)
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
-	node, err := exec.LookPath("node")
-	if err != nil || !filepath.IsAbs(node) {
-		return BatchResult{}, ErrUnavailable
-	}
-	command.Env = []string{"HOME=" + home, "PATH=" + filepath.Dir(node) + ":/usr/bin:/bin", "TMPDIR=" + work, "TMP=" + work, "TEMP=" + work, "NO_COLOR=1"}
 	command.Stdin = bytes.NewReader(r.Prompt)
 	command.Stderr = io.Discard
 	out := &batchOutput{kill: func() { killSandboxGroup(command) }}
 	command.Stdout = out
 	start := time.Now()
-	err = command.Run()
+	err = runSandbox(command)
 	if ctx.Err() != nil {
 		return BatchResult{}, ctx.Err()
 	}

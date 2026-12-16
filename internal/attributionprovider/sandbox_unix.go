@@ -1,10 +1,12 @@
-//go:build darwin
+//go:build darwin || linux
 
 package attributionprovider
 
 import (
 	"context"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"syscall"
 )
 
@@ -14,15 +16,10 @@ import (
 // advertise this command as credential isolation. The empty workspace and
 // prompt prohibition are defense in depth, not security guarantees.
 func sandboxedCommand(ctx context.Context, exe, work, model, schema string) (*exec.Cmd, error) {
-	args := []string{"exec"}
-	if model != CodexCLIDefaultModel {
-		args = append(args, "--model", model)
+	if runtime.GOOS == "linux" && !filepath.IsAbs(exe) {
+		return nil, ErrUnavailable
 	}
-	args = append(args, "--sandbox", "read-only",
-		"--config", `approval_policy="never"`,
-		"--config", `forced_login_method="chatgpt"`, "--ephemeral",
-		"--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
-		"--json", "--output-schema", schema, "--cd", work, "-")
+	args := invocationArgs(work, model, schema)
 	command := exec.CommandContext(ctx, exe, args...)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// CommandContext otherwise kills only the leader; a tool-spawned child
