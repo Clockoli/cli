@@ -244,6 +244,11 @@ func (g GenericSource) classify(rows []GenericEvent) error {
 		if r.Table == "messages" && !sessions[r.Session] {
 			return errGenericObservation
 		}
+		// Kimi writes this replay marker as a complete wire turn even
+		// when the import itself involved no model request.
+		if g.provider == "kimi" && r.Begin && strings.HasPrefix(r.Text, "[Imported context from ") && strings.HasSuffix(r.Text, "]") {
+			r.Generated = true
+		}
 		origin := UnknownInput
 		switch {
 		case r.Child:
@@ -254,10 +259,10 @@ func (g GenericSource) classify(rows []GenericEvent) error {
 			origin = ServiceInput
 		case r.Text != "" && !r.Invalid && !r.At.IsZero():
 			origin = ProbableInput
-			if r.Begin && g.history[sha256.Sum256([]byte(r.Text))] == 1 {
+			if g.provider == "kimi" && r.Begin && g.history[sha256.Sum256([]byte(r.Text))] == 1 {
 				origin = DirectInput
 			}
-			if r.Kind == "user_feedback" && r.Facts["response"] == "resume" {
+			if g.provider == "kilocode" && r.Kind == "user_feedback" && r.Facts["response"] == "resume" {
 				origin = DirectInput
 			}
 		}
