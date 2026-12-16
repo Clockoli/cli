@@ -86,6 +86,12 @@ had been autocommitting every segment, chunk and prior-context update.
 For N one-chunk requests these alone required 3N separate commits.
 Build the private output in a single transaction with rollback on
 failure. The independent read-only source snapshot, durability settings,
-package timeout and native checks remain unchanged. This affects corpus
-preparation time. The published dense measurements predate this last
-transaction change.
+package timeout and native checks remain unchanged. See the [additional measurements](PERFORMANCE.md#atomic-corpus-replay) after this change.
+
+A separate local run under `umask 077` exposed a Unix fixture
+assumption in `TestExistingDBParentPermissionsUnchanged`. A request
+to create the caller's directory as 0755 yielded 0700 before the
+store ever opened. The test now explicitly sets the shared directory
+mode before opening the store and still requires 0755 afterward.
+The targeted tests passed with masks 022 and 077. The full local Go
+suite passed with mask 077. No application permission rule changed.

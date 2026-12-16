@@ -80,3 +80,27 @@ of a WAL-mode database when no sidecar exists. SQLite can materialize
 an empty WAL. The first mismatched snapshot is discarded. One retry is
 allowed only for that transition after rechecking the unchanged main
 file. The new snapshot must match the full observed fingerprint.
+
+## Atomic corpus replay
+
+The Windows stack led to a second change. [478c1ac](https://github.com/Clockoli/cli/commit/478c1acda62fce467305d7fde477e516cc5b62c9)
+also commits the new searchable corpus in one transaction.
+[All 36 new observations](dense-atomic.csv) follow the same protocol.
+The rows above remain available to isolate the earlier change.
+
+| Native rows | Path | Cold ms | Unchanged ms | One append ms | Ten appends ms | Old edit + DB mutation ms | Restart ms |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 10000 | collect | 780 | 15 | 18 | 39 | 143 | 15 |
+| 10000 | full | 949 | 178 | 181 | 216 | 274 | 179 |
+| 100000 | collect | 5288 | 31 | 42 | 64 | 250 | 30 |
+| 100000 | full | 5370 | 445 | 449 | 488 | 601 | 467 |
+| 500000 | collect | 23508 | 62 | 67 | 100 | 442 | 61 |
+| 500000 | full | 24427 | 1759 | 1479 | 1563 | 2018 | 1535 |
+
+At 500k, the unchanged segmentation and corpus stage took 198 ms,
+down from 1,459 ms. Full replay used 1.829 CPU seconds and 85,917,696
+bytes peak RSS. It hashed 245,078,576 bytes, decoded 18,400 records
+and reused all 100 links. The isolated fingerprint medians were 5.545,
+14.799 and 51.243 ms. Cold collection also varied across these trials
+even though it never invokes the corpus writer. Host load and caches
+affect comparisons.
