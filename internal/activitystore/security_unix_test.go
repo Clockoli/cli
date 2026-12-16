@@ -47,6 +47,11 @@ func TestExistingDBParentPermissionsUnchanged(t *testing.T) {
 	if err := os.Mkdir(parent, 0755); err != nil {
 		t.Fatal(err)
 	}
+	// A restrictive umask can turn the requested 0755 into 0700. Set up
+	// a genuinely shared parent before checking that Open leaves it alone.
+	if err := os.Chmod(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
 	s, err := Open(context.Background(), Options{ConfigDir: filepath.Join(dir, "private"), DBPath: filepath.Join(parent, "activity.sqlite")})
 	if err != nil {
 		t.Fatal(err)
