@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"math"
 	"os"
@@ -802,7 +803,7 @@ func loadReconcileTaskAllowlist(path string, snapshot clockolitime.AttributionSn
 		return nil, nil
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 16384 || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 16384 || privatefs.Perm(path, info)&0077 != 0 {
 		return nil, errors.New("invalid task allowlist")
 	}
 	file, err := os.Open(path)

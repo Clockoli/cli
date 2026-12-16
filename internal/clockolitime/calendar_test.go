@@ -1,6 +1,7 @@
 package clockolitime
 
 import (
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,7 +32,7 @@ func TestLocalCalendarOnlyWritesOnePrivateResult(t *testing.T) {
 			t.Fatal(e)
 		}
 		info, e := os.Stat(filepath.Join(dir, CalendarFile))
-		if e != nil || info.Mode().Perm() != 0600 {
+		if e != nil || privatefs.Perm(filepath.Join(dir, CalendarFile), info) != 0600 {
 			t.Fatal("unsafe result")
 		}
 		if _, e = LoadTransport(dir, transportNonce); e != nil {

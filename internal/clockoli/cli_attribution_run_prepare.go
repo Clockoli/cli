@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"net/url"
 	"os"
@@ -165,7 +166,7 @@ func runPreparationArtifacts(root string) (map[string]string, error) {
 			return nil
 		}
 		info, err := os.Lstat(path)
-		if err != nil || info.Mode().Perm()&0077 != 0 {
+		if err != nil || privatefs.Perm(path, info)&0077 != 0 {
 			return errors.New("unsafe workspace entry")
 		}
 		if entry.IsDir() {
@@ -519,7 +520,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		return fail("absolute Hermes state required")
 	}
 	parent, err := os.Lstat(filepath.Dir(c.Output))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+	if err != nil || !parent.IsDir() || privatefs.Perm(filepath.Dir(c.Output), parent)&0077 != 0 {
 		return fail("owner-only output parent required")
 	}
 	snapshot, err := c.readSnapshot()
@@ -601,7 +602,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	sealPath := filepath.Join(c.Output, "complete.json")
 	if _, err = os.Lstat(c.Output); err == nil {
 		info, err := os.Lstat(c.Output)
-		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if err != nil || !info.IsDir() || privatefs.Perm(c.Output, info)&0077 != 0 {
 			return fail("unsafe existing output")
 		}
 		data, err := os.ReadFile(sealPath)
@@ -664,7 +665,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fail("output unavailable")
 	}
-	if err = os.Mkdir(c.Output, 0700); err != nil {
+	if err = privatefs.Mkdir(c.Output, 0700); err != nil {
 		return fail("create-once output unavailable")
 	}
 	if filepath.Clean(c.DB) == filepath.Clean(filepath.Join(c.Output, "activitystore.sqlite")) || strings.HasPrefix(filepath.Clean(c.DB), filepath.Clean(c.Output)+string(filepath.Separator)) {

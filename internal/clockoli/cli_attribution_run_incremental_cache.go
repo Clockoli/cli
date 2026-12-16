@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 
 	"io"
 	"os"
@@ -102,11 +103,11 @@ func incrementalBatchMatches(p *attributionRunPublication, index incrementalInde
 func incrementalIndexDir(root string) string { return filepath.Join(root, ".incremental-index-v1") }
 
 func incrementalPrivateDir(path string) error {
-	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+	if err := privatefs.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
 		return err
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() || privatefs.Perm(path, info)&0077 != 0 {
 		return errors.New("unsafe incremental cache directory")
 	}
 	return nil
@@ -434,7 +435,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 	}
 	dir := incrementalIndexDir(root)
 	if info, e := os.Lstat(dir); e == nil {
-		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if !info.IsDir() || privatefs.Perm(dir, info)&0077 != 0 {
 			return nil, errors.New("unsafe incremental cache directory")
 		}
 	} else if !os.IsNotExist(e) {
@@ -528,7 +529,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			if !ok {
 				continue
 			}
-			if info, err := os.Lstat(old.Workspace); err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			if info, err := os.Lstat(old.Workspace); err != nil || !info.IsDir() || privatefs.Perm(old.Workspace, info)&0077 != 0 {
 				continue
 			}
 			seal, err := runPrivateJSON(filepath.Join(old.Workspace, "complete.json"))

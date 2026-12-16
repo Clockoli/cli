@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Clockoli/cli/internal/activitycollect"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"net/url"
 	"os"
@@ -145,7 +146,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 		return "", errAutomaticHermesSeal
 	}
 	dir, err := os.Lstat(root)
-	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0700 {
+	if err != nil || !dir.IsDir() || privatefs.Perm(root, dir) != 0700 {
 		return "", errAutomaticHermesSeal
 	}
 	temp, err := os.CreateTemp(root, ".hermes-snapshot-*")
@@ -268,7 +269,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	}
 	if err != nil { // Existing digest: revalidate content, ownership and sidecars.
 		existing, e := os.Lstat(destination)
-		if e != nil || !existing.Mode().IsRegular() || existing.Mode().Perm() != 0600 || existing.Size() != n || ai.CheckHermesSourceSealed(destination) != nil {
+		if e != nil || !existing.Mode().IsRegular() || privatefs.Perm(destination, existing) != 0600 || existing.Size() != n || ai.CheckHermesSourceSealed(destination) != nil {
 			return "", errAutomaticHermesSeal
 		}
 		r, e := os.Open(destination)
@@ -286,7 +287,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 		if e != nil {
 			return "", errAutomaticHermesSeal
 		}
-		e = d.Sync()
+		e = privatefs.SyncDirectory(d)
 		_ = d.Close()
 		if e != nil {
 			_ = os.Remove(destination)

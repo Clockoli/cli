@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -228,7 +229,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		return 1
 	}
 	info, err := os.Lstat(c.cacheRoot)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() || privatefs.Perm(c.cacheRoot, info)&0077 != 0 {
 		fmt.Fprintln(diag, "Run requires an existing owner-only cache root")
 		return 2
 	}
@@ -285,7 +286,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 			c.prepare.Output = candidate
 			break
 		}
-		if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if e != nil || !info.IsDir() || privatefs.Perm(candidate, info)&0077 != 0 {
 			break
 		}
 		seal, e := os.Lstat(filepath.Join(candidate, "complete.json"))
@@ -311,7 +312,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 			}
 			continue
 		}
-		if e != nil || !seal.Mode().IsRegular() || seal.Mode().Perm()&0077 != 0 {
+		if e != nil || !seal.Mode().IsRegular() || privatefs.Perm(filepath.Join(candidate, "complete.json"), seal)&0077 != 0 {
 			break
 		}
 		c.prepare.Output = candidate
@@ -488,7 +489,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		if c.provider == "codex" {
 			path := filepath.Join(inferPort, "batch", "validated-results.json")
 			info, fileErr := os.Lstat(path)
-			if fileErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			if fileErr != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info)&0077 != 0 {
 				fmt.Fprintln(diag, "Persisted batch context conflicts with current inputs; no reinference")
 				return 1
 			}

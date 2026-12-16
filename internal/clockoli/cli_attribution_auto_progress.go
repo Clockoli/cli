@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -247,7 +248,7 @@ func (p *automaticProgress) name(e attributionsource.Entry) (string, error) {
 
 func (p *automaticProgress) done(e attributionsource.Entry) (bool, error) {
 	if dir, err := os.Lstat(p.root); err == nil {
-		if !dir.IsDir() || dir.Mode().Perm() != 0700 {
+		if !dir.IsDir() || privatefs.Perm(p.root, dir) != 0700 {
 			return false, errors.New("unsafe completion directory")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -261,7 +262,7 @@ func (p *automaticProgress) done(e attributionsource.Entry) (bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != 1 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(name, info) != 0600 || info.Size() != 1 {
 		return false, errors.New("unsafe completion marker")
 	}
 	body, err := os.ReadFile(name)
@@ -280,11 +281,11 @@ func (p *automaticProgress) done(e attributionsource.Entry) (bool, error) {
 }
 
 func (p *automaticProgress) commit(entries map[string]attributionsource.Entry) error {
-	if err := os.Mkdir(p.root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := privatefs.Mkdir(p.root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	info, err := os.Lstat(p.root)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || privatefs.Perm(p.root, info) != 0700 {
 		return errors.New("unsafe completion directory")
 	}
 	for _, e := range entries {
@@ -351,5 +352,5 @@ func (p *automaticProgress) commit(entries map[string]attributionsource.Entry) e
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return privatefs.SyncDirectory(dir)
 }

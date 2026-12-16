@@ -3,6 +3,7 @@ package clockoli
 import (
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -70,11 +71,11 @@ func (op *syncOperation) completions(path string, since int64) {
 
 func (op *syncOperation) save(root string) error {
 	dir := filepath.Join(root, "operations")
-	if e := os.Mkdir(dir, 0700); e != nil && !os.IsExist(e) {
+	if e := privatefs.Mkdir(dir, 0700); e != nil && !os.IsExist(e) {
 		return e
 	}
 	info, e := os.Lstat(dir)
-	if e != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if e != nil || !info.IsDir() || privatefs.Perm(dir, info) != 0700 {
 		return os.ErrPermission
 	}
 	stamp := time.UnixMilli(op.Started).Format("2006-01-02")
@@ -110,7 +111,7 @@ func readOperations(root string, now time.Time) dailyOperations {
 	if os.IsNotExist(e) {
 		return d
 	}
-	if e != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if e != nil || !info.IsDir() || privatefs.Perm(dir, info) != 0700 {
 		d.Incomplete = true
 		return d
 	}
@@ -125,7 +126,7 @@ func readOperations(root string, now time.Time) dailyOperations {
 			continue
 		}
 		info, e := file.Info()
-		if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 1<<20 {
+		if e != nil || !info.Mode().IsRegular() || privatefs.Perm(filepath.Join(dir, file.Name()), info) != 0600 || info.Size() > 1<<20 {
 			d.Incomplete = true
 			continue
 		}

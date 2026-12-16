@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,7 +33,7 @@ func syncPortBatchDir(path string) error {
 	if err != nil {
 		return err
 	}
-	err = dir.Sync()
+	err = privatefs.SyncDirectory(dir)
 	if closeErr := dir.Close(); err == nil {
 		err = closeErr
 	}
@@ -54,14 +55,14 @@ func runAttributionPortInfer(args []string, stdout, stderr io.Writer) int {
 	batchDir := filepath.Join(*prepared, "batch")
 	for _, dir := range []string{*prepared, batchDir} {
 		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if err != nil || !info.IsDir() || privatefs.Perm(dir, info)&0077 != 0 {
 			fmt.Fprintln(stderr, "Port-infer requires owner-only prepared directories")
 			return 2
 		}
 	}
 	wirePath := filepath.Join(batchDir, "provider-wire-stdin.txt")
 	info, err := os.Lstat(wirePath)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(wirePath, info)&0077 != 0 {
 		fmt.Fprintln(stderr, "Port-infer requires an owner-only offline batch wire")
 		return 2
 	}
@@ -83,7 +84,7 @@ func runAttributionPortInfer(args []string, stdout, stderr io.Writer) int {
 	}
 	resultPath := filepath.Join(batchDir, "validated-results.json")
 	if info, err := os.Lstat(resultPath); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		if !info.Mode().IsRegular() || privatefs.Perm(resultPath, info)&0077 != 0 {
 			fmt.Fprintln(stderr, "Existing provider result is not an owner-only regular file")
 			return 1
 		}

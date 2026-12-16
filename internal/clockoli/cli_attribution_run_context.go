@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +62,7 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 	}
 	root := filepath.Dir(c.Output)
 	dir := incrementalIndexDir(root)
-	if st, e := os.Lstat(dir); e != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+	if st, e := os.Lstat(dir); e != nil || !st.IsDir() || privatefs.Perm(dir, st)&0077 != 0 {
 		return out
 	}
 	files, e := os.ReadDir(dir)

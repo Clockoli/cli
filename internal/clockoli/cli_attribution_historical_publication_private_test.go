@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -266,7 +267,7 @@ func historicalPrivateOutsideGit(path string) bool {
 		return false
 	}
 	info, err := os.Stat(real)
-	if err != nil || info.Mode().Perm()&0077 != 0 {
+	if err != nil || privatefs.Perm(real, info)&0077 != 0 {
 		return false
 	}
 	for dir := real; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {

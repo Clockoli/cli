@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,11 +46,11 @@ func automaticMapRoot(root string) error {
 	if !filepath.IsAbs(root) {
 		return errAutomaticSourceMap
 	}
-	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := privatefs.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return errAutomaticSourceMap
 	}
 	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || privatefs.Perm(root, info) != 0700 {
 		return errAutomaticSourceMap
 	}
 	return nil
@@ -68,7 +69,7 @@ func automaticMapLoad(path string, target any) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > mapStateLimit(target) {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() > mapStateLimit(target) {
 		return errAutomaticSourceMap
 	}
 	raw, err := os.ReadFile(path)
@@ -84,7 +85,7 @@ func automaticMapSave(root, path string, value any) error {
 		return errAutomaticSourceMap
 	}
 	if info, e := os.Lstat(path); e == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		if !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 {
 			return errAutomaticSourceMap
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
@@ -101,7 +102,7 @@ func automaticMapSave(root, path string, value any) error {
 	if e := f.Close(); err == nil {
 		err = e
 	}
-	if err != nil || os.Rename(f.Name(), path) != nil {
+	if err != nil || privatefs.Replace(f.Name(), path) != nil {
 		return errAutomaticSourceMap
 	}
 	dir, err := os.Open(root)
@@ -109,7 +110,7 @@ func automaticMapSave(root, path string, value any) error {
 		return errAutomaticSourceMap
 	}
 	defer dir.Close()
-	if dir.Sync() != nil {
+	if privatefs.SyncDirectory(dir) != nil {
 		return errAutomaticSourceMap
 	}
 	return nil

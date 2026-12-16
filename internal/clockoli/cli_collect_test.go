@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/testfs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,7 +184,7 @@ func TestCollectCustomDBRejectsSharedParentWithoutChmod(t *testing.T) {
 	if err := os.Mkdir(parent, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(parent, 0755); err != nil {
+	if err := testfs.Chmod(parent, 0755); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(parent)

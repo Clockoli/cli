@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"net/url"
 	"os"
@@ -134,7 +135,7 @@ func readTaskProof(root string) (p taskProjectionProof) {
 	// in the header, before the large task list.
 	path := filepath.Join(root, "port", "batch", "retrieval-frozen-v2.json")
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info)&0077 != 0 {
 		return taskProjectionProof{}
 	}
 	f, err := os.Open(path)

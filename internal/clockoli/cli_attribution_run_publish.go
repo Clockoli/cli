@@ -3,6 +3,7 @@ package clockoli
 import (
 	"context"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 
 	"errors"
 	"fmt"
@@ -49,7 +50,7 @@ type attributionRunPublication struct {
 
 func runPrivateJSON(path string) ([]byte, error) {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 8<<20 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info)&0077 != 0 || info.Size() > 8<<20 {
 		return nil, errors.New("private attribution artifact unavailable")
 	}
 	return os.ReadFile(path)

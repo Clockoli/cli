@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -105,7 +106,7 @@ func TestPortPrepareBuildsSourceCorpusActivityAndOneBatch(t *testing.T) {
 		t.Fatalf("port-prepare code %d stderr %q", code, stderr.String())
 	}
 	for _, name := range []string{"index.sqlite", "titles.sqlite", "segments.sqlite", "activity.sqlite", filepath.Join("batch", "provider-wire-stdin.txt")} {
-		if info, err := os.Stat(filepath.Join(out, name)); err != nil || info.Mode().Perm()&0077 != 0 {
+		if info, err := os.Stat(filepath.Join(out, name)); err != nil || privatefs.Perm(filepath.Join(out, name), info)&0077 != 0 {
 			t.Fatalf("missing or exposed %s: %v", name, err)
 		}
 	}

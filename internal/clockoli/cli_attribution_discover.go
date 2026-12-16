@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func runAttributionDiscover(args []string, out, diag io.Writer) int {
 		return 2
 	}
 	parent, err := os.Lstat(filepath.Dir(*output))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+	if err != nil || !parent.IsDir() || privatefs.Perm(filepath.Dir(*output), parent)&0077 != 0 {
 		fmt.Fprintln(diag, "Discover requires an existing owner-only output directory")
 		return 2
 	}

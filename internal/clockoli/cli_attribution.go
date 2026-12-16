@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -186,7 +187,7 @@ func runAttributionInit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	parent, err := os.Lstat(filepath.Dir(*db))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+	if err != nil || !parent.IsDir() || privatefs.Perm(filepath.Dir(*db), parent)&0077 != 0 {
 		fmt.Fprintln(stderr, "Init requires an existing owner-only directory")
 		return 2
 	}

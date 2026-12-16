@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -275,7 +276,7 @@ func reconcileCollectedSources(ctx context.Context, store *activitystore.Store, 
 	if errors.Is(err, os.ErrNotExist) {
 		return activitycollect.ReconcileMissing(ctx, store, harness, discovered)
 	}
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || privatefs.Perm(root, info) != 0700 {
 		return activitycollect.ReconcileOutcome{}, errors.New("unsafe private seal directory")
 	}
 	entries, err := os.ReadDir(root)
@@ -308,7 +309,7 @@ func reconcileCollectedSources(ctx context.Context, store *activitystore.Store, 
 			continue
 		}
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() <= 0 || info.Size() > automaticHermesMaxBytes {
+		if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() <= 0 || info.Size() > automaticHermesMaxBytes {
 			return activitycollect.ReconcileOutcome{}, errors.New("unsafe stored Hermes seal")
 		}
 		actual, err := sealedHermesDigest(path)

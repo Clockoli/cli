@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
+
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
@@ -33,15 +34,15 @@ func genericWorkspace(root string) bool {
 		return false
 	}
 	marker := filepath.Join(root, ".clockoli-generic-v1")
-	if e = os.Mkdir(root, 0700); e == nil {
-		return os.Mkdir(filepath.Join(root, "store"), 0700) == nil && os.WriteFile(marker, []byte("isolated\n"), 0600) == nil
+	if e = privatefs.Mkdir(root, 0700); e == nil {
+		return privatefs.Mkdir(filepath.Join(root, "store"), 0700) == nil && os.WriteFile(marker, []byte("isolated\n"), 0600) == nil
 	}
 	if !os.IsExist(e) {
 		return false
 	}
 	for _, dir := range []string{root, filepath.Join(root, "store")} {
 		info, e := os.Lstat(dir)
-		if e != nil || !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		if e != nil || !info.IsDir() || privatefs.Perm(dir, info)&0077 != 0 {
 			return false
 		}
 	}

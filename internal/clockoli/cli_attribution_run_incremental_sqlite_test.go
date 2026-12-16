@@ -43,7 +43,7 @@ func TestAttributionRunIncrementalHermesSQLiteAppend(t *testing.T) {
 	cache := filepath.Join(root, "cache")
 	storeDB := filepath.Join(root, "store", "activity.sqlite")
 	args := []string{"attribution", "run", "--db", storeDB, "--directory", export, "--source-map", put("map.json", string(selected)), "--identity-key", put("identity.key", "synthetic-identity"), "--alias-key", put("alias.key", "synthetic-alias"), "--hermes-state", state, "--graph", put("graph.json", `{"nodes":[],"edges":[]}`), "--cache-root", cache, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered"}
-	review := append(append([]string{}, args...), "--provider", "codex", "--codex-executable", "/bin/false", "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
+	review := append(append([]string{}, args...), "--provider", "codex", "--codex-executable", filepath.Join(t.TempDir(), "never-execute"), "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
 	var out, diag bytes.Buffer
 	run := func(argv []string, want int) {
 		t.Helper()

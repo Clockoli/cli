@@ -3,6 +3,7 @@ package clockoli
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -261,12 +262,12 @@ func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testin
 		}
 		for _, name := range []string{"history-inference-consent-v2.json", "identity.key", "alias.key", "activity.sqlite"} {
 			info, err := os.Lstat(filepath.Join(root, name))
-			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+			if err != nil || !info.Mode().IsRegular() || privatefs.Perm(filepath.Join(root, name), info) != 0600 {
 				t.Fatalf("pass %d: private %s unavailable", pass, name)
 			}
 		}
 		info, err := os.Lstat(filepath.Join(root, "cache"))
-		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		if err != nil || !info.IsDir() || privatefs.Perm(filepath.Join(root, "cache"), info) != 0700 {
 			t.Fatalf("pass %d: private cache unavailable", pass)
 		}
 		key, err := os.ReadFile(filepath.Join(root, "alias.key"))

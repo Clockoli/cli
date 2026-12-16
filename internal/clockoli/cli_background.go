@@ -8,9 +8,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -126,7 +128,7 @@ func (d *dailyRun) read() error {
 	if os.IsNotExist(e) {
 		return nil
 	}
-	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
+	if e != nil || !info.Mode().IsRegular() || privatefs.Perm(p, info) != 0600 || info.Size() > 4096 {
 		return errors.New("invalid progress")
 	}
 	raw, e := os.ReadFile(p)
@@ -153,7 +155,7 @@ func (d *dailyRun) persist() error {
 	if e != nil {
 		return e
 	}
-	if e = os.Rename(f.Name(), filepath.Join(d.root, "background.json")); e != nil {
+	if e = privatefs.Replace(f.Name(), filepath.Join(d.root, "background.json")); e != nil {
 		return e
 	}
 	if d.Repo != 0 {
@@ -193,7 +195,7 @@ func backgroundPlist(binary, bridge, path string, collect, match time.Duration) 
 <key>ProcessType</key><string>Background</string>
 <key>Umask</key><integer>63</integer>
 </dict></plist>
-`, dailyLabel, esc(filepath.Dir(binary)), esc(binary), match, esc(path), env, int(collect.Seconds()))
+`, dailyLabel, esc(pathpkg.Dir(binary)), esc(binary), match, esc(path), env, int(collect.Seconds()))
 }
 
 func runBackground(args []string, out, diag io.Writer) int {
@@ -282,7 +284,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 		}
 		path := strings.Join([]string{filepath.Dir(provider), "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, ":")
 		body := backgroundPlist(binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, *collect, *match)
-		if os.MkdirAll(filepath.Dir(file), 0700) != nil {
+		if privatefs.MkdirAll(filepath.Dir(file), 0700) != nil {
 			return 1
 		}
 		f, e := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

@@ -8,11 +8,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
+
 	"strconv"
 	"strings"
 	"time"
@@ -32,13 +33,11 @@ func attributionConsentPath() (string, error) {
 }
 
 func attributionHistoryConsent(path string, grant bool) (bool, error) {
-	if runtime.GOOS == "windows" {
-		return false, errors.New("consent storage requires a protected local directory")
-	}
+
 	parent := filepath.Dir(path)
 	for _, directory := range []string{filepath.Dir(parent), parent} {
 		if dir, err := os.Lstat(directory); err == nil {
-			if !dir.IsDir() || dir.Mode().Perm() != 0700 {
+			if !dir.IsDir() || privatefs.Perm(directory, dir) != 0700 {
 				return false, errors.New("unsafe history consent directory")
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -47,7 +46,7 @@ func attributionHistoryConsent(path string, grant bool) (bool, error) {
 	}
 	info, err := os.Lstat(path)
 	if err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		if !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 {
 			return false, errors.New("unsafe history consent")
 		}
 		data, err := os.ReadFile(path)
@@ -62,12 +61,12 @@ func attributionHistoryConsent(path string, grant bool) (bool, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := os.MkdirAll(parent, 0700); err != nil {
+	if err := privatefs.MkdirAll(parent, 0700); err != nil {
 		return false, err
 	}
 	for _, directory := range []string{filepath.Dir(parent), parent} {
 		dir, err := os.Lstat(directory)
-		if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0700 {
+		if err != nil || !dir.IsDir() || privatefs.Perm(directory, dir) != 0700 {
 			return false, errors.New("unsafe history consent directory")
 		}
 	}
@@ -117,7 +116,7 @@ func attributionPrivateKey(path string) error {
 		}
 		info, err = os.Lstat(path)
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != 32 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() != 32 {
 		return errors.New("unsafe private key")
 	}
 	return nil
@@ -136,11 +135,11 @@ func attributionPrivateDefaults(consentPath string) error {
 		return err
 	}
 	cache := filepath.Join(root, "cache")
-	if err := os.Mkdir(cache, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := privatefs.Mkdir(cache, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	info, err := os.Lstat(cache)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || privatefs.Perm(cache, info) != 0700 {
 		return errors.New("unsafe private cache")
 	}
 	return nil
@@ -583,7 +582,7 @@ func automaticActivityWindow(root string, now time.Time, backfillStart, backfill
 		return activityWindow{start, end.Add(24 * time.Hour)}, nil
 	}
 	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || privatefs.Perm(root, info) != 0700 {
 		return activityWindow{}, errors.New("unsafe activity window directory")
 	}
 	path := filepath.Join(root, activityWindowFile)
@@ -606,7 +605,7 @@ func automaticActivityWindow(root string, now time.Time, backfillStart, backfill
 			if openErr != nil {
 				return activityWindow{}, openErr
 			}
-			openErr = directory.Sync()
+			openErr = privatefs.SyncDirectory(directory)
 			if closeErr := directory.Close(); openErr == nil {
 				openErr = closeErr
 			}
@@ -618,7 +617,7 @@ func automaticActivityWindow(root string, now time.Time, backfillStart, backfill
 		}
 		info, err = os.Lstat(path)
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() < 21 || info.Size() > 36 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() < 21 || info.Size() > 36 {
 		return activityWindow{}, errors.New("unsafe activity window")
 	}
 	data, err := os.ReadFile(path)

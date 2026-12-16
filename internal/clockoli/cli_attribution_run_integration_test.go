@@ -62,7 +62,7 @@ func TestAttributionRunMultiTaskAbstentionAndReplay(t *testing.T) {
 	db := filepath.Join(storeDir, "activity.sqlite")
 	base := []string{"attribution", "run", "--db", db, "--directory", export, "--source-map", selected, "--identity-key", put("identity.key", "synthetic-identity-key"), "--alias-key", put("alias.key", "synthetic-alias-key"), "--graph", put("graph.json", `{"nodes":[],"edges":[]}`), "--cache-root", cache, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered"}
 	var out, diag bytes.Buffer
-	review := append(append([]string(nil), base...), "--provider", "codex", "--codex-executable", "/bin/false", "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
+	review := append(append([]string(nil), base...), "--provider", "codex", "--codex-executable", filepath.Join(t.TempDir(), "never-execute"), "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
 	if code := Run(review, &out, &diag); code != 1 || !strings.Contains(out.String(), `"state":"review_required"`) {
 		t.Fatalf("synthetic preparation code=%d state=%q diag=%q", code, out.String(), diag.String())
 	}

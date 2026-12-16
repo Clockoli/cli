@@ -12,18 +12,18 @@ import (
 func TestReconcileCodexRequiresExplicitOptInAndModel(t *testing.T) {
 	root := t.TempDir()
 	base := []string{"--db", filepath.Join(root, "activity.sqlite"), "--directory", filepath.Join(root, "snapshot"), "--source", filepath.Join(root, "codex.jsonl"), "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--complete", "--attest-unfiltered", "--provider", "codex"}
-	good := append(append([]string{}, base...), "--codex-executable", "/usr/local/bin/codex", "--codex-model", "gpt-6.2-sol", "--task-allowlist", filepath.Join(root, "authorized.json"), "--ack-codex-read-only-risk")
-	if v, ok := parseReconcile(good); !ok || v.codexExecutable != "/usr/local/bin/codex" || v.codexModel != "gpt-6.2-sol" {
+	good := append(append([]string{}, base...), "--codex-executable", filepath.Join(root, "bin", "codex"), "--codex-model", "gpt-6.2-sol", "--task-allowlist", filepath.Join(root, "authorized.json"), "--ack-codex-read-only-risk")
+	if v, ok := parseReconcile(good); !ok || v.codexExecutable != filepath.Join(root, "bin", "codex") || v.codexModel != "gpt-6.2-sol" {
 		t.Fatal("explicit Codex opt-in rejected")
 	}
 	for _, args := range [][]string{
 		base,
-		append(append([]string{}, base...), "--codex-executable", "/usr/local/bin/codex", "--codex-model", "gpt-6.2-sol"),
-		append(append([]string{}, base...), "--codex-executable", "/usr/local/bin/codex", "--codex-model", "gpt-6.2-sol", "--ack-codex-read-only-risk"),
-		append(append([]string{}, base...), "--codex-executable", "/usr/local/bin/codex", "--ack-codex-read-only-risk"),
+		append(append([]string{}, base...), "--codex-executable", filepath.Join(root, "bin", "codex"), "--codex-model", "gpt-6.2-sol"),
+		append(append([]string{}, base...), "--codex-executable", filepath.Join(root, "bin", "codex"), "--codex-model", "gpt-6.2-sol", "--ack-codex-read-only-risk"),
+		append(append([]string{}, base...), "--codex-executable", filepath.Join(root, "bin", "codex"), "--ack-codex-read-only-risk"),
 		append(append([]string{}, base...), "--codex-executable", "codex", "--codex-model", "gpt-6.2-sol", "--ack-codex-read-only-risk"),
-		append(append([]string{}, base...), "--codex-executable", "/usr/local/bin/codex", "--codex-model", "../../unsafe", "--ack-codex-read-only-risk"),
-		append(append([]string{}, base...), "--codex-executable", "/usr/local/bin/codex", "--codex-model", "gpt-6.2-sol", "--ack-codex-read-only-risk", "--provider", "test"),
+		append(append([]string{}, base...), "--codex-executable", filepath.Join(root, "bin", "codex"), "--codex-model", "../../unsafe", "--ack-codex-read-only-risk"),
+		append(append([]string{}, base...), "--codex-executable", filepath.Join(root, "bin", "codex"), "--codex-model", "gpt-6.2-sol", "--ack-codex-read-only-risk", "--provider", "test"),
 	} {
 		if _, ok := parseReconcile(args); ok {
 			t.Fatal("unsafe provider selection accepted")
