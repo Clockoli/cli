@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Clockoli/cli/internal/clockolitime"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -236,7 +237,19 @@ func TestAttributionPreviewAndUsageNoArgumentDefaults(t *testing.T) {
 }
 
 func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testing.T) {
-	home := t.TempDir()
+	// No extension answers either request in this isolated profile. Use the
+	// missing-bridge fixture deadline while still exercising both handshakes.
+	previous := attributionBridgeWait
+	attributionBridgeWait = 100 * time.Millisecond
+	t.Cleanup(func() { attributionBridgeWait = previous })
+	t.Setenv("CLOCKOLI_BRIDGE_DIR", "")
+	if err := os.Unsetenv("CLOCKOLI_BRIDGE_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
@@ -267,8 +280,15 @@ func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testin
 			Histories         []string `json:"histories"`
 			InferenceProvider string   `json:"inference_provider"`
 		}
-		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "partial" || report.InferenceProvider != "codex" || strings.Join(report.Histories, ",") != "codex,claude,hermes,opencode" {
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "partial" || report.Reason != "time_snapshot_unavailable" || report.InferenceProvider != "codex" || strings.Join(report.Histories, ",") != "codex,claude,hermes,opencode" {
 			t.Fatalf("pass %d: report=%q err=%v", pass, out.String(), err)
+		}
+		base, err := os.UserConfigDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(filepath.Join(base, "clockoli", "bridge", "request.json")); err != nil {
+			t.Fatalf("pass %d: missing private bridge request: %v", pass, err)
 		}
 		for _, name := range []string{"history-inference-consent-v2.json", "identity.key", "alias.key", "activity.sqlite"} {
 			info, err := os.Lstat(filepath.Join(root, name))

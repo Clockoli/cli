@@ -124,8 +124,33 @@ private, durable, on-disk workflows. These are cumulative package
 deadlines across many tests. Weakening durable writes to speed up a
 runner would invalidate the recovery checks.
 
-After reproducing this twice, the Windows Go package test step gets a
-17-minute cumulative deadline and verbose individual timings. The job
-budget stays at 25 minutes. The separate 120-second WAL checks, individual
-timeouts, Linux and macOS package deadlines and product behavior are
-unchanged. No tests were removed or retried by the workflow.
+A [fourth run at a6eaa59](https://github.com/Clockoli/cli/actions/runs/49886629366)
+exhausted the same budget with zero assertion failures during a third
+test, this time preparing the holdout. These stacks locate where the
+deadline interrupted the suite. They do not measure where most of the
+preceding time went.
+
+## Identifying and eliminating the six-minute wait
+
+A diagnostic Windows run enabled verbose timing and a temporary 17-minute
+package budget to obtain complete measurements. The [bef19f0 log](https://github.com/Clockoli/cli/actions/runs/49889286492/job/153745602540)
+shows a 644.649-second CLI package and 360.35 seconds in one test,
+`TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys`.
+The two sync calls reached the default local browser challenge and
+waited three minutes each without an extension. This explains the
+dominant delay. Subtracting the fixture leaves about 284 seconds
+including all disk waits. Both the original stale Claude seed test
+and the new rapid-write regression passed. This run failed a later
+workflow contract assertion because options had been inserted between
+`go test` and its package list. [f3d7feb](https://github.com/Clockoli/cli/actions/runs/49890757692)
+places options after the entire package list. All nine contract tests
+remain intact.
+
+The final fixture uses a canonical private profile and a 100 ms
+test-only bridge wait on both passes. It still runs both real CLI
+sync paths, checks the exact missing-snapshot reason and persisted
+challenge, verifies permissions and validates consent and key reuse.
+The independent production wait assertion remains. The product still
+allows three minutes. The CI package timeout is back to Go's ten-minute
+default on all platforms. Windows retains per-test timing. No job,
+WAL check, native target, durability setting or test has been removed.

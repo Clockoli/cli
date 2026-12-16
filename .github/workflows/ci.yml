@@ -19,10 +19,8 @@ jobs:
             binary: clockoli
           - os: windows-latest
             binary: clockoli.exe
-            # Two native CLI runs reached the package deadline on separate
-            # durable SQLite flushes (see docs/native-generic/phase4b/CI.md).
-            # Keep the job and individual operation deadlines unchanged.
-            test_args: '-timeout=17m -v'
+            # Keep per-test timing to distinguish waits from storage overhead.
+            test_args: '-v'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
