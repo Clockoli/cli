@@ -186,3 +186,41 @@ func TestDenseNative(t *testing.T) {
 		}
 	}
 }
+
+// Separate input verification from discovery, ledger reads and indexing.
+// The timed loop uses complete cursors obtained from the native parser.
+func TestDenseFingerprintCost(t *testing.T) {
+	if os.Getenv("CLOCKOLI_DENSE") != "synthetic" {
+		t.Skip("opt-in dense synthetic benchmark")
+	}
+	for _, count := range []int{10000, 100000, 500000} {
+		home, e := filepath.EvalSymlinks(t.TempDir())
+		gcheck(t, e)
+		denseFixture(t, home, count)
+		var sources []ai.GenericSource
+		var cursors []ai.ClockoliJSONLCursor
+		for _, grant := range denseGrants(home) {
+			list, e := ai.DiscoverGeneric(grant)
+			gcheck(t, e)
+			for _, src := range list {
+				first, e := src.Read(t.Context(), ai.ClockoliJSONLCursor{})
+				gcheck(t, e)
+				sources = append(sources, src)
+				cursors = append(cursors, first.Cursor)
+			}
+		}
+		for run := 0; run < 3; run++ {
+			var hashed int64
+			begin := time.Now()
+			for i, src := range sources {
+				read, e := src.Read(t.Context(), cursors[i])
+				gcheck(t, e)
+				if !read.Unchanged || read.Records != 0 {
+					t.Fatal("unchanged source decoded")
+				}
+				hashed += read.HashedBytes
+			}
+			t.Logf("records=%d check=%d hash_bytes=%d us=%d", count, run, hashed, time.Since(begin).Microseconds())
+		}
+	}
+}
