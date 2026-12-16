@@ -70,3 +70,22 @@ A suspended child joins a kill-on-close job before it can start tools.
 Timeout and output guards terminate the job. Tests exercise synthetic
 executables only. CLI sandbox options do not guarantee host isolation.
 No production inference or authentication was tested.
+
+On this second run Linux and macOS passed. Windows passed the native
+WAL probe and every other tested package, including the parser tests.
+The CLI reported one assertion before its cumulative ten-minute test
+deadline. The seal check compared a Windows relative path to a slash
+literal before normalization, so a valid runtime receipt was counted
+as a new immutable input. Normalize first, after checking regular file
+type and permissions. All other artifacts remain sealed.
+
+The [Windows stack](https://github.com/Clockoli/cli/actions/runs/49881974818/job/153719728138)
+shows a five-second-old generic replay inside SQLite's
+`FlushFileBuffers` during an individual FTS insert. The corpus writer
+had been autocommitting every segment, chunk and prior-context update.
+For N one-chunk requests these alone required 3N separate commits.
+Build the private output in a single transaction with rollback on
+failure. The independent read-only source snapshot, durability settings,
+package timeout and native checks remain unchanged. This affects corpus
+preparation time. The published dense measurements predate this last
+transaction change.
