@@ -1,0 +1,72 @@
+# Native runner investigation
+
+The comparison used the same workflow, unmodified native matrix and
+test timeout. The separate [format-only baseline](https://github.com/Clockoli/cli/actions/runs/49875138794)
+used [d5bad78](https://github.com/Clockoli/cli/commit/d5bad78d9589e87fd19f558c8b9842926f7f5e04)
+over [1249c2c](https://github.com/Clockoli/cli/commit/1249c2c06ec1d71701cc36554a17d65d57786257).
+No baseline ref was rewritten. The original
+[Phase 4A run](https://github.com/Clockoli/cli/actions/runs/49870088356)
+tested [d279669](https://github.com/Clockoli/cli/commit/d27966992f265c9b327683d17fc86a011969ae92).
+
+| Top-level failures | MVP + gofmt | Phase 4A | [First fix, 52d3c74](https://github.com/Clockoli/cli/actions/runs/49878289101) |
+|---|---:|---:|---:|
+| macOS | 0 | 0 | 0 |
+| Linux | 4 | 4 | 0 |
+| Windows | 137 | 139 | 32 |
+
+These are sets of test names, excluding nested subtests. All 137 Windows
+MVP failures recur in Phase 4A. The two added tests encounter the
+inherited permissions problem. No timing budget was raised, no OS was
+removed, and no existing failure was converted into a skip.
+
+## Linux
+
+All four failures predate generic integration.
+
+| Test | Fault and fix |
+|---|---|
+| `TestReconcileCodexSubprocessCacheAndUsage` | Runtime compatibility. The old non-Darwin adapter unconditionally rejected the explicitly authorized executable. Linux now uses the Unix process group, sanitized environment, private empty workspace and ephemeral read-only CLI arguments. The test uses a synthetic subprocess. |
+| `TestAutomaticMapDefersOversizedCodexWithoutBlockingIndependentSource` | Scheduling and filesystem granularity. A timestamp tie could spend the single-source pass on the large file first. Prefer the smaller file on this tie and exercise an explicit tie. Existing cursor rotation remains. |
+| `TestOpenCodeLegacyFilesAlongsideSQLite` | Runtime identity. Inode reuse on recreation could make a missing file look unchanged. A previously missing source starts a new generation. |
+| `TestTransportRejectsReplacementDuringDecode` | Runtime race. Reopening by path after closing the last descriptor allowed immediate inode reuse. Hold the original through the identity comparison. |
+
+## Windows
+
+[All 139 test names](windows.csv) are grouped by primary failure
+family. A failed workspace setup can mask a later defect. The follow-up
+column records the next failure family where the first fixes exposed
+more code. These groups are diagnostic classifications, not 139
+independent bug claims.
+
+| First failure family | Count | Classification and remedy |
+|---|---:|---|
+| private-root | 65 | Inherited native storage and CLI compatibility, plus Unix test assumptions. Validate actual Windows owners and DACLs, including inherited entries back to a protected anchor. Require private creation for stores and keys. Exercise actual insecure ACLs. |
+| generic-private-root | 2 | New tests `TestGenericExplicitCLI` and `TestGenericInterruptedTransaction` hit the same inherited setup defect. Test private state and child-process recovery on native storage. |
+| file-version | 46 | Inherited cursor and mapping compatibility. Bind the open volume/file index, size, write and change clocks, prefix digest and path recheck. Never turn unavailable evidence into success. Verify JSONL, sparse files, restored mtimes, compaction and WAL changes. |
+| handles | 6 | Inherited Windows sharing restrictions and replacement fixtures. Pin share-delete source handles, release SQLite after commit before final comparison and close fixture writers. Windows tests detach the open original and put new bytes at its path. |
+| bridge | 6 | Inherited directory and file-mode assumptions. Use private ACL checks for request lifecycle, bridge and calendar, including marker identity. |
+| consent | 8 | Inherited Windows rejection and shared test profile. Use validated private parents, explicit grant and isolated profile directories. |
+| sqlite-snapshot | 3 | Inherited file URI and flush assumptions. Place the drive inside an absolute URI path, keep WAL visible, verify the physical file and flush the temporary output from a writable descriptor. |
+| absolute-path | 2 | Unix-only path assumptions in test inputs. Use native absolute executable paths. |
+| plist | 1 | Test of a macOS artifact generated on Windows. Use slash-based launchd paths independent of the build host. |
+
+The first fix left 31 of those names failing and exposed one additional
+opening-window test. For `TestOpenCodeSQLiteRejectsOpeningWindowReplacement`,
+SQLite itself can deny moving the second file while it is open.
+The test must still reject its handle, publish no rows and restore the
+original only after release. The independent driver tests cover physical
+identity, substitution and cross-process WAL. Runtime paths use
+write-through replacement where supported. Windows directory sync
+validates the directory and relies on flushed data and write-through
+moves. It cannot promise POSIX directory fsync semantics.
+
+The [second native run](https://github.com/Clockoli/cli/actions/runs/49881974818)
+tested [45382eb](https://github.com/Clockoli/cli/commit/45382eb43b73854b7651220b064ae21210e4032f).
+It includes drive-qualified SQLite URI fixes for preparation, scheduling,
+progress, ledger and replay, real ACL fixtures, independent roaming
+profiles, and restored authenticated progress on Linux and Windows.
+Windows process execution is restricted to explicit native executables.
+A suspended child joins a kill-on-close job before it can start tools.
+Timeout and output guards terminate the job. Tests exercise synthetic
+executables only. CLI sandbox options do not guarantee host isolation.
+No production inference or authentication was tested.
