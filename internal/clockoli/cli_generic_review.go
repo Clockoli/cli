@@ -160,7 +160,35 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 		k.Decisions = append(k.Decisions, d)
 		g.links[d.EvidenceID] = d.TaskID
 	}
+	// Eligibility can disappear without a source edit (a newly discovered
+	// fork, for example). Supersede only this offline namespace, inside the
+	// reviewed window. Never withdraw older or specialized publications.
 	var publish []store.ReconciliationCandidateSet
+	seen := map[string]bool{}
+	for _, r := range items {
+		if seen[r.Source] {
+			continue
+		}
+		seen[r.Source] = true
+		old, err := s.ListCurrentReconciliationPublications(ctx, r.Source, scope, input.AlgorithmVersion, input.ModelID, input.PromptVersion)
+		if err != nil {
+			return err
+		}
+		for _, prior := range old {
+			if sets[prior.EvidenceID] != nil {
+				continue
+			}
+			o, ok, err := s.ReconciliationObservationByID(ctx, prior.EvidenceID)
+			if err != nil || !ok || o.SourceCursor != r.Cursor || o.SourceID != r.Source {
+				return store.ErrConflict
+			}
+			if o.TimestampMS < start.UnixMilli() || o.TimestampMS >= now.UnixMilli() {
+				continue
+			}
+			empty := s.ScopedID("generic-empty", scope, prior.EvidenceID)
+			publish = append(publish, store.ReconciliationCandidateSet{ScopeID: scope, ScopeRevision: rev, SourceID: r.Source, SourceCursor: r.Cursor, EvidenceID: prior.EvidenceID, AlgorithmVersion: input.AlgorithmVersion, ModelID: input.ModelID, PromptVersion: input.PromptVersion, ExpectedVersion: prior.Version, ContextID: empty, CandidateSetID: empty})
+		}
+	}
 	for _, k := range sets {
 		k.ExpectedVersion, e = s.ReconciliationCandidateSetVersion(ctx, *k)
 		if e != nil {
@@ -190,14 +218,23 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 	if e != nil {
 		return e
 	}
-	g.CalendarRequests = len(g.calendar.Work)
-	report, e := s.TimeReport(ctx, start.UnixMilli(), now.UnixMilli())
-	if e != nil {
-		return e
+	// Use only the authenticated scope. Each operation appears once even
+	// when shared by multiple tasks. Unknown measurements remain nil.
+	requests := map[int]bool{}
+	add := func(dst **int64, v *int64) {
+		if v == nil {
+			return
+		}
+		if *dst == nil {
+			*dst = new(int64)
+		}
+		**dst += *v
 	}
-	if report.AIWork != nil {
-		g.ExecutionMS = report.AIWork.Total.Duration
-		g.Tokens = report.AIWork.Total.Tokens
+	for _, w := range g.calendar.Work {
+		requests[w.Request] = true
+		add(&g.ExecutionMS, w.Duration)
+		add(&g.Tokens, w.Tokens)
 	}
+	g.CalendarRequests = len(requests)
 	return nil
 }

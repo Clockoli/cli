@@ -305,7 +305,7 @@ func (o *profileObserver) observe(path, table, row string, pos int64, m, parent 
 			if r.When != "" && r.When != kind || r.Role != "" && r.Role != role || r.FirstOnly && pos != 0 {
 				continue
 			}
-			service := profileBlocked(m) || profileBlocked(profileObject(m["message"])) || profileBlocked(profileObject(m["payload"])) || m["partial"] == true
+			service := profileBlocked(m) || profileBlocked(profileObject(m["message"])) || profileBlocked(profileObject(m["payload"])) || profileBlocked(profileObject(field("message.payload").get(m))) || m["partial"] == true
 			generated := m["synthetic"] == true || m["isSynthetic"] == true || m["background"] == true
 			e := GenericEvent{Agent: o.profile.Parser.Name(), Path: path, Table: table, Row: row, Position: pos, Kind: kind, Role: role, At: s.Clock.read(m), ID: r.ID.str(m), Model: r.Model.str(m), Begin: r.Begin, Finish: r.End, Interrupted: r.Interrupt, Facts: map[string]string{"agent": "derived", "position": "derived"}}
 			e.Service = service
@@ -490,7 +490,7 @@ func profileObject(v any) map[string]any { m, _ := genericAIDecodedValue(v).(map
 // Only look in an explicitly typed envelope. Recursive search would treat
 // historical conversations, tool results and API titles as fresh input.
 func profileBlocked(m map[string]any) bool {
-	for _, k := range []string{"synthetic", "isSynthetic", "is_meta", "isMeta", "ignored", "tool_call_id", "tool_use_id", "isSidechain"} {
+	for _, k := range []string{"synthetic", "background", "isSynthetic", "is_meta", "isMeta", "ignored", "tool_call_id", "tool_use_id", "isSidechain"} {
 		if v := m[k]; v != nil && v != false && v != float64(0) && v != int64(0) {
 			return true
 		}

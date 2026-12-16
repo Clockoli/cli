@@ -209,6 +209,12 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 				return errGenericObservation
 			}
 			out.Cursor = result.Cursor
+			// The strict reader hashes the committed prefix plus suffix and
+			// revalidates the entire consumed image again before release.
+			out.HashedBytes = 2 * result.Cursor.Offset
+			if result.Reset && prior.SourceID == result.Cursor.SourceID && prior.SourceSize <= result.Cursor.SourceSize {
+				out.HashedBytes += prior.Offset
+			}
 			out.Appended = !result.Reset && prior.SourceID != "" && prior.Offset > 0
 			out.Unchanged = out.Appended && out.Cursor == prior
 			return nil
