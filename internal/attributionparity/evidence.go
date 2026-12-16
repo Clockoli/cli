@@ -10,7 +10,7 @@ import (
 const instructionBudget = 6144
 
 var (
-	personalWork    = regexp.MustCompile(`(?i)\b(?:my (?:own )?personal (?:side )?(?:project|account|repo|store|app)|in my free time|private (?:side )?project|personal (?:side )?project|personal repository)\b|личн(?:ый|ого|ом) проект`)
+	personalWork    = regexp.MustCompile(`(?i)\b(?:(?:personal (?:side )?|my (?:own )?(?:side|private|hobby) |private (?:side )?)(?:project|account|repo(?:sitory)?|store|app)|in my free time)\b|личн(?:ый|ого|ом) проект`)
 	sensitiveClause = regexp.MustCompile(`(?i)\b(?:personal (?:note|account|project|repo|work)|unrelated personal|private (?:aside|note)|in parallel (?:with|since)|in my free time|authorization\s*:|context:\s*selection|pasted text contains the user)\b|(?:BEGIN [A-Z ]*PRIVATE KEY)`)
 	opaqueValue     = regexp.MustCompile(`[^\s]{300,}`)
 	supporting      = regexp.MustCompile(`(?i)\b(?:examples?|for instance|such as|illustration|reference only|as (?:a )?reference|supporting material|validation (?:target|case|demonstrates?|only|ground truth)|(?:validation|attribution|review|result) (?:is |was |has been )?(?:accepted|verified|completed|confirmed)|(?:already|previously) validated|(?:do not|don't|never) (?:hardcode|tune|optimi[sz]e|use|work on|change|modify)|test (?:fixture|case|input)|ground truth only)\b|например|для примера|образец`)
@@ -200,3 +200,84 @@ func instructionEvidence(chunks []string, budget int) ([]string, bool) {
 }
 
 var section = regexp.MustCompile(`(?i)#{1,4} |\b(?:implement|investigate|verify|fix|support|preserve|correct|recover|avoid|report|ensure|optimi[sz]e|test|install|do not)\b`)
+
+// Admission applies to the instruction. Once its current, verified work
+// context qualifies, a competing catalog reference is a choice, not a
+// second disclosure. A mention can never authorize transmission by itself.
+func admitWork(rows map[string]activity, offers map[string]map[string]any, tasks map[string]any, continuations map[string]continuationEvidence) int {
+	removed := 0
+	for id, choices := range offers {
+		row := rows[id]
+		contextTask := continuations[id].task
+		verified := false
+		for task, v := range choices {
+			offer := v.(map[string]any)
+			if !workCandidate(row, tasks[task].(map[string]any), offer) {
+				delete(choices, task)
+				removed++
+			} else if task == contextTask && offer["evidence"] == "verified_continuation" {
+				verified = true
+			}
+		}
+		if len(choices) == 0 {
+			delete(offers, id)
+			continue
+		}
+		if !verified {
+			continue
+		}
+		for task := range referencedTasks(row, tasks) {
+			if task == contextTask {
+				continue
+			}
+			// A directive near a URL can describe the previous task. Let the
+			// provider see both choices, including the actual prior instruction.
+			choices[task] = map[string]any{"status": "model_candidate", "evidence": "reference_mention"}
+		}
+	}
+	return removed
+}
+
+var qualifiedNumber = regexp.MustCompile(`(?i)\b([a-z0-9_.-]+(?:/[a-z0-9_.-]+)?)\s+(pr|issue)\s*#([0-9]+)\b`)
+
+// Use canonical links or an unambiguous repository, kind and number in
+// the authorized catalog. Never expand a bare number across repositories.
+func referencedTasks(row activity, tasks map[string]any) map[string]bool {
+	refs := stringSet(stringsJSON(row.Refs))
+	mentions := qualifiedNumber.FindAllStringSubmatch(strings.ToLower(directText(row)), -1)
+	found := map[string]bool{}
+	if len(refs) == 0 && len(mentions) == 0 {
+		return found
+	}
+	unique := map[string]string{}
+	for id, raw := range tasks {
+		link := raw.(map[string]any)["canonical_url"].(string)
+		if refs[link] {
+			found[id] = true
+		}
+		u, err := url.Parse(strings.ToLower(link))
+		if err != nil || u.Hostname() != "github.com" {
+			continue
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) != 4 {
+			continue
+		}
+		for _, m := range mentions {
+			if m[3] != parts[3] || m[1] != parts[1] && m[1] != parts[0]+"/"+parts[1] || !(m[2] == "pr" && parts[2] == "pull" || m[2] == "issue" && parts[2] == "issues") {
+				continue
+			}
+			if seen, ok := unique[m[0]]; ok && seen != id {
+				unique[m[0]] = ""
+			} else {
+				unique[m[0]] = id
+			}
+		}
+	}
+	for _, id := range unique {
+		if id != "" {
+			found[id] = true
+		}
+	}
+	return found
+}

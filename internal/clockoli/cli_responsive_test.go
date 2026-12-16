@@ -95,7 +95,12 @@ func TestBusyWakeChargesCollectionAndMatchingSeparately(t *testing.T) {
 func TestEvidenceUpgradeSchedulesQuietSourcesOnce(t *testing.T) {
 	d := dailyRun{}
 	prior := []collectionHarness{{Harness: "claude", State: "complete", Sources: 1}, {Harness: "codex", State: "complete", Sources: 2}, {Harness: "hermes", State: "complete", Sources: 3}}
-	if changed := d.recordChanges(prior, prior); !changed["claude"] || !changed["codex"] || changed["hermes"] {
+	if changed := d.recordChanges(prior, prior); !changed["claude"] || !changed["codex"] || !changed["hermes"] {
+		t.Fatal("missing upgrade", changed)
+	}
+	d.EvidenceVersion = 2
+	d.Pending = nil
+	if changed := d.recordChanges(prior, prior); changed["claude"] || !changed["codex"] || !changed["hermes"] {
 		t.Fatal("missing or overly broad upgrade", changed)
 	}
 	d.Pending = nil

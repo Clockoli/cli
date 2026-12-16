@@ -149,6 +149,17 @@ func automaticInventory(ctx context.Context, root string, scope any, allowed map
 				return nil, e
 			}
 			body = strconv.AppendInt(body, eligible, 10)
+			// Only conversations with a previous link can gain candidates
+			// from the new continuity rules. Leave unrelated markers intact.
+			if harness == "codex" || harness == "hermes" {
+				var linked bool
+				if e := evidence.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN reconciliation_links l ON l.decision_id=d.id WHERE d.source_id=?)`, id).Scan(&linked); e != nil {
+					return nil, e
+				}
+				if linked {
+					body = append(body, "verified-conversation-v1"...)
+				}
+			}
 		}
 		h := sha256.Sum256(body)
 		p.fingerprints[key] = hex.EncodeToString(h[:])

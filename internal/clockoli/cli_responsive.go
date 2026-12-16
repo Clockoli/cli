@@ -18,12 +18,10 @@ func (d *dailyRun) recordChanges(current, prior []collectionHarness) map[string]
 	if d.Pending == nil {
 		d.Pending = map[string]bool{}
 	}
-	// Old completion markers may cover a Claude reminder instead of
-	// its instruction. Queue the ordinary passes on upgrade even when
-	// the physical files have not advanced. Per-source proofs and
-	// incremental case keys still decide which work needs processing.
+	// Revisit quiet conversation sources after admission changes. The
+	// per-case receipts still decide whether any provider work is due.
 	previousVersion := d.EvidenceVersion
-	d.EvidenceVersion = 2
+	d.EvidenceVersion = 3
 	previous := map[string]collectionHarness{}
 	for _, h := range prior {
 		previous[h.Harness] = h
@@ -35,7 +33,7 @@ func (d *dailyRun) recordChanges(current, prior []collectionHarness) map[string]
 			delete(d.Pending, h.Harness)
 			continue
 		}
-		if previousVersion < 2 && h.Harness == "claude" || previousVersion < 1 && h.Harness == "codex" || h.Missing > 0 || old.Sources != h.Sources || old.State != h.State || h.Harness != "codex" && (h.Observations > 0 || h.UsageEvents > 0) {
+		if previousVersion < 2 && h.Harness == "claude" || previousVersion < 3 && (h.Harness == "codex" || h.Harness == "hermes") || h.Missing > 0 || old.Sources != h.Sources || old.State != h.State || h.Harness != "codex" && (h.Observations > 0 || h.UsageEvents > 0) {
 			d.Pending[h.Harness] = true
 			changed[h.Harness] = true
 		}

@@ -84,3 +84,71 @@ func TestLocalPrivacyBeforeProvider(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedWorkCanMentionAnotherTarget(t *testing.T) {
+	const priorURL = "https://github.com/acme/lagoon/issues/89"
+	const otherURL = "https://github.com/acme/harbor/pull/74"
+	tasks := map[string]any{
+		"alpha": map[string]any{"canonical_url": priorURL, "title": "Restore invoice dates"},
+		"beta":  map[string]any{"canonical_url": otherURL, "title": "Import currency rates"},
+		"noise": map[string]any{"canonical_url": "https://github.com/acme/harbor/issues/74", "title": "Render icon"},
+	}
+	makeRow := func(id, stamp, text string) activity {
+		chunks, _ := json.Marshal([]string{text})
+		a := activity{Alias: id, Agent: "codex", Logical: "L", Repository: sql.NullString{String: "work-lagoon", Valid: true}, Status: "completed", UTC: "2026-05-17T" + stamp + ":00Z", Chunks: string(chunks)}
+		if strings.Contains(text, otherURL) {
+			a.Refs = `["` + otherURL + `"]`
+		}
+		return a
+	}
+	for _, tt := range []struct {
+		text           string
+		carry, compete bool
+	}{
+		{"Invoice timestamps attached to another issue can cause rounding errors. Reconcile invoice timestamps before posting transactions.", true, false},
+		{"For Harbor PR #74, the invoice timestamps show rounding errors. Reconcile transactions before posting.", true, true},
+		{"Check the invoice timestamps and rounding errors. " + otherURL + " shows the transactions.", true, true},
+		{"Review " + otherURL, false, false},
+		{"Switch to Harbor PR #74. Check invoice timestamps and rounding errors before posting transactions.", false, false},
+		{"Move the invoice timestamps and rounding errors to my private side project.", false, false},
+		{"Implement anonymous checkout for a personal store.", false, false},
+		{"Share the invoice timestamps and rounding errors with my personal app.", false, false},
+		{"Continue", true, false},
+	} {
+		rows := map[string]activity{
+			"a": makeRow("a", "10:00", "Investigate invoice timestamps and rounding errors before posting transactions."),
+			"b": makeRow("b", "10:02", tt.text)}
+		result := map[string]continuationEvidence{}
+		offers := map[string]map[string]any{}
+		carryVerified(ContinuationContext{Tasks: map[string]string{"a": "alpha"}}, map[string]string{"a": "team", "b": "team"}, rows, offers, tasks, nil, result)
+		admitWork(rows, offers, tasks, result)
+		if (offers["b"]["alpha"] != nil) != tt.carry || (offers["b"]["beta"] != nil) != tt.compete || offers["b"]["noise"] != nil {
+			t.Errorf("%q: %#v", tt.text, offers["b"])
+		}
+		if tt.carry && (result["b"].previous == "" || offers["b"]["alpha"].(map[string]any)["status"] != "model_candidate") {
+			t.Fatal("missing verified context or automatic assignment")
+		}
+	}
+}
+
+func TestCrossProjectMentionCannotAuthorizePersonalWork(t *testing.T) {
+	tasks := map[string]any{"a": map[string]any{"canonical_url": "https://github.com/team/lake/issues/1", "title": "Tune telemetry"}, "b": map[string]any{"canonical_url": "https://github.com/team/wharf/pull/3", "title": "Improve scheduling"}}
+	for _, repo := range []string{"side-business", "other/lake", "lake"} {
+		row := activity{Repository: sql.NullString{String: repo, Valid: true}, Chunks: `["Move my hobby app to Wharf PR #3 and tune telemetry."]`}
+		if repo != "lake" {
+			row.Chunks = `["Continue the telemetry work for Wharf PR #3."]`
+		}
+		offers := map[string]map[string]any{"x": {"a": map[string]any{"status": "model_candidate", "evidence": "verified_continuation"}}}
+		admitWork(map[string]activity{"x": row}, offers, tasks, map[string]continuationEvidence{"x": {task: "a"}})
+		if len(offers) > 0 {
+			t.Fatal("disclosed unrelated activity", repo)
+		}
+	}
+	tasks["fork"] = map[string]any{"canonical_url": "https://github.com/vendor/wharf/pull/3"}
+	if got := referencedTasks(activity{Chunks: `["Wharf PR #3"]`}, tasks); len(got) != 0 {
+		t.Fatal("ambiguous owner", got)
+	}
+	if got := referencedTasks(activity{Chunks: `["team/Wharf PR #3"]`}, tasks); len(got) != 1 || !got["b"] {
+		t.Fatal("owner omitted", got)
+	}
+}

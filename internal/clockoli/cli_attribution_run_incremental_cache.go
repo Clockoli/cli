@@ -606,6 +606,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			if err != nil || !exists || !incrementalBatchMatches(p, old, indexedCases, stored) {
 				continue
 			}
+			var verifiedHermes map[string]bool
 			legacy := !sameRetrievalPolicy(p.input.AlgorithmVersion, old.Policy)
 			if legacy && directivePredecessor(p.input.AlgorithmVersion, old.Policy) {
 				// Keep the existing publication under its original policy.
@@ -618,7 +619,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					continue
 				}
 			} else {
-				replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget, keys)
+				verifiedHermes = replay.consider(context.Background(), p, old, indexedCases, proofs, &prefixBudget, keys)
 			}
 			for _, c := range p.fullCases {
 				if prior, ok := picked[c.ID]; ok && file.Name() >= prior {
@@ -633,7 +634,14 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 					continue
 				}
 				path, size, digest, err := incrementalSource(p, inventory, hermes, ev.SourceID)
-				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || (ev.Cursor.Offset == 0 && digest != entry.SourceSHA) || path != entry.SourcePath || !(ev.SourceID == hermesID && p.live != nil && ev.Cursor.SourceIdentity == entry.SourceIdentity || incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget, proofs)) {
+				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || path != entry.SourcePath {
+					continue
+				}
+				if ev.SourceID == hermesID && p.live != nil {
+					if !verifiedHermes[c.ID] && (replay != nil || ev.Cursor.SourceIdentity != entry.SourceIdentity) {
+						continue
+					}
+				} else if ev.Cursor.Offset == 0 && digest != entry.SourceSHA || !incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, ev.SourceID == hermesID, &prefixBudget, proofs) {
 					continue
 				}
 				match := true

@@ -68,7 +68,15 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 	if e != nil {
 		return out
 	}
-	prefixes := map[string]bool{}
+	// An append creates another signed prefix of the same file. Read the
+	// shared bytes once so filename order cannot crowd out recent anchors.
+	type anchor struct {
+		id, task   string
+		contextual bool
+		proof      prefixProof
+	}
+	var anchors []anchor
+	pending := map[prefixProof]bool{}
 	budget := int64(256 << 20)
 	for _, f := range files {
 		if !strings.HasSuffix(f.Name(), ".json") || !f.Type().IsRegular() {
@@ -101,24 +109,26 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 			if tasks[task] == "" || old.TaskRevisions[task] <= 0 {
 				continue
 			}
+			if !s.VerifiedPredecessor(ctx, scope, old.SourceID, old.SourceIdentity, old.EvidenceID, tasks[task], ix.Batch.ID, old.TaskRevisions[task], agent == "codex") {
+				continue
+			}
+			a := anchor{id: id, task: task, contextual: contextTasks[id] == task}
 			if agent == "codex" {
-				k := old.SourcePath + "\x00" + old.SourceSHA
-				if _, ok := prefixes[k]; !ok {
-					if old.SourceSize <= 0 || old.SourceSize > budget {
-						continue
-					}
-					budget -= old.SourceSize
-					digest, err := hashSelectedExtent(ctx, old.SourcePath, old.SourceSize, false)
-					prefixes[k] = err == nil && digest == old.SourceSHA
-				}
-				if !prefixes[k] {
+				if old.SourceSize <= 0 || !portDigest(old.SourceSHA) {
 					continue
 				}
+				a.proof = prefixProof{old.SourcePath, old.SourceSize, old.SourceSHA}
+				pending[a.proof] = true
 			}
-			if s.VerifiedPredecessor(ctx, scope, old.SourceID, old.SourceIdentity, old.EvidenceID, tasks[task], ix.Batch.ID, old.TaskRevisions[task], agent == "codex") {
-				out.Tasks[id] = task
-				out.Contextual[id] = contextTasks[id] == task
-			}
+			anchors = append(anchors, a)
+		}
+	}
+	proofs := map[prefixProof]bool{}
+	verifyPrefixes(pending, proofs, &budget)
+	for _, a := range anchors {
+		if a.proof.path == "" || proofs[a.proof] {
+			out.Tasks[a.id] = a.task
+			out.Contextual[a.id] = a.contextual
 		}
 	}
 	return out

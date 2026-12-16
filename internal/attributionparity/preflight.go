@@ -390,17 +390,7 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 		if len(history) == 1 {
 			verifiedActionOffers(records, offers, tasks, history[0])
 		}
-		for id, choices := range offers {
-			for task, v := range choices {
-				if !workCandidate(records[id], tasks[task].(map[string]any), v.(map[string]any)) {
-					delete(choices, task)
-					pruned["no_authorized_work_context"]++
-				}
-			}
-			if len(choices) == 0 {
-				delete(offers, id)
-			}
-		}
+		pruned["no_authorized_work_context"] += admitWork(records, offers, tasks, continuations)
 		boundGeneralOffers(offers)
 		if len(history) == 1 && history[0].DirectOnly {
 			for alias, options := range offers {

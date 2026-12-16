@@ -2,12 +2,16 @@ package clockoli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
-	"github.com/Clockoli/cli/internal/activitystore"
-	"github.com/Clockoli/cli/internal/clockolitime"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionprovider"
+	"github.com/Clockoli/cli/internal/attributionsource"
+	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
 func TestReplayRequiresOwnNativeDependencyChain(t *testing.T) {
@@ -173,4 +177,67 @@ func TestLegacyCodexProjectionRequiresExactClauses(t *testing.T) {
 	if sameProjection(x, y) {
 		t.Fatal("ignored changed evidence")
 	}
+}
+
+// A different collection cutoff changes the Hermes cursor, not the
+// instruction. Only the verified case is reusable, never its neighbours.
+func TestLiveWindowReceiptIsPerCase(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "private")
+	if err := os.MkdirAll(filepath.Join(root, "port"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := activitystore.Open(ctx, attributionOptions(filepath.Join(root, "activity.sqlite")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	db, err := sql.Open("sqlite", filepath.Join(root, "port", "activity.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE activities(activity_alias,agent,logical_alias,utc,native_start,native_end,native_status,native_turn_alias,title,repository,branch,chunks_json,typed_refs_json,partial,prior_events_json);
+ INSERT INTO activities VALUES ('a','hermes','thread','t1',NULL,NULL,'completed',NULL,NULL,NULL,NULL,'["Improve spooler"]','[]',0,'[]'),
+ ('b','hermes','thread','t2',NULL,NULL,'completed',NULL,NULL,NULL,NULL,'["Check its tests"]','[]',0,'["a"]');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	current, err := readRequestIndex(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := &stableReplay{current: current, byEvidence: map[string]string{"one": "a", "two": "b"}}
+	p := &attributionRunPublication{store: store, live: &attributionsource.HermesInputs{}, selection: AttributionRunPreparation{HermesState: "path"}}
+	cursor := activitystore.CursorState{SourceIdentity: "next-day", Status: "complete"}
+	p.input.Evidence = map[string]PortActivityEvidence{"a": {ID: "one", SourceID: "src", Cursor: cursor}, "b": {ID: "two", SourceID: "src", Cursor: cursor}}
+	ix := incrementalIndex{Workspace: root, Entries: map[string]incrementalEntry{
+		"a": {SourceIdentity: "yesterday", SourcePath: "path", SourceID: "src", EvidenceID: "one", Key: "first", Decision: attributionprovider.BatchDecision{ID: "a", SelectedTaskIDs: []string{"choice"}}},
+		"b": {SourceIdentity: "yesterday", SourcePath: "path", SourceID: "src", EvidenceID: "two", Key: "second", Decision: attributionprovider.BatchDecision{ID: "b", Confidence: "abstain"}},
+	}}
+	cases := []attributionprovider.BatchCase{{ID: "b"}, {ID: "a"}}
+	keys := map[string]string{"b": "second", "a": "first"}
+	check := func(a, b bool) {
+		t.Helper()
+		got := replay.consider(ctx, p, ix, cases, nil, nil, keys)
+		if got["a"] != a || got["b"] != b {
+			t.Fatal(got)
+		}
+	}
+	check(true, true)
+	keys["a"] = "different-offer"
+	check(false, true)
+	keys["a"] = "first"
+	orig := current["a"]
+	changed := orig
+	changed.Chunks = "changed"
+	current["a"] = changed
+	check(false, false)
+	current["a"] = orig
+	delete(current, "b")
+	check(true, false)
+	p.selection.HermesState = "unrelated"
+	check(false, false)
 }

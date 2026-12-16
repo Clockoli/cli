@@ -61,16 +61,13 @@ func differentTarget(r activity, url string) bool {
 func (c conversation) related(r activity, url string) bool {
 	s := directText(r)
 	gap := parseTime(r.UTC).Sub(parseTime(c.last.UTC))
-	if c.task == "" || gap <= 0 || c.steps >= 8 || parseTime(r.UTC).Sub(parseTime(c.anchor.UTC)) > 48*time.Hour || changedSubject(s) || personalWork.MatchString(s) {
+	if c.task == "" || gap <= 0 || c.steps >= 8 || parseTime(r.UTC).Sub(parseTime(c.anchor.UTC)) > 48*time.Hour || realSwitch.MatchString(s) || personalWork.MatchString(s) {
 		return false
 	}
 	if r.Repository.Valid && c.last.Repository.Valid && r.Repository != c.last.Repository || r.Branch.Valid && c.last.Branch.Valid && r.Branch != c.last.Branch {
 		return false
 	}
 	if r.Turn.Valid && r.Turn == c.last.Turn {
-		return false
-	}
-	if differentTarget(r, url) {
 		return false
 	}
 	if m := namedProject.FindStringSubmatch(s); m != nil && strings.HasPrefix(s, "# ") && !projectMatches(m[1], url) && !supporting.MatchString(m[2]) {
@@ -89,7 +86,7 @@ func (c conversation) related(r activity, url string) bool {
 		}
 	}
 	if gap > 24*time.Hour {
-		return c.resumeHeading(r, url) != ""
+		return !differentTarget(r, url) && !changedSubject(s) && c.resumeHeading(r, url) != ""
 	}
 	if resumeOnly.MatchString(s) || progressQuestion.MatchString(directText(c.last)) && timedFeedback.MatchString(s) && utf8.RuneCountInString(s) < 180 {
 		return true
@@ -100,6 +97,11 @@ func (c conversation) related(r activity, url string) bool {
 	n := intersection(shared, allTokens(s, 6))
 	if n >= 4 {
 		return true
+	}
+	// A competing reference requires independent evidence of the subject.
+	// It cannot veto a substantive follow-up, or inherit a terse directive.
+	if differentTarget(r, url) || changedSubject(s) {
+		return false
 	}
 	if utf8.RuneCountInString(s) > 300 {
 		return n >= 2 && feedback.MatchString(s)

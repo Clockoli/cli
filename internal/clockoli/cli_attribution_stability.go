@@ -229,7 +229,7 @@ func keepPublishedDirectiveOwner(want, got activitystore.ReconciliationDecision)
 		got.Outcome == want.Outcome && slices.Equal(got.Links, want.Links)
 }
 
-func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublication, ix incrementalIndex, cases []attributionprovider.BatchCase, proofs map[prefixProof]bool, budget *int64, keys map[string]string) {
+func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublication, ix incrementalIndex, cases []attributionprovider.BatchCase, proofs map[prefixProof]bool, budget *int64, keys map[string]string) (verifiedHermes map[string]bool) {
 	if r == nil {
 		return
 	}
@@ -262,6 +262,15 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 		case "hermes":
 			if p.live == nil || entry.SourcePath != p.selection.HermesState {
 				continue
+			}
+			// A live SQLite cursor identifies a time window. Its boundary
+			// rolls at midnight, even for an identical native instruction.
+			// Bind reuse to this receipt and its exact projected case only.
+			if alias == c.ID && entry.Key != "" && entry.Key == keys[alias] {
+				if verifiedHermes == nil {
+					verifiedHermes = map[string]bool{}
+				}
+				verifiedHermes[alias] = true
 			}
 		default:
 			continue
@@ -360,6 +369,7 @@ func (r *stableReplay) consider(ctx context.Context, p *attributionRunPublicatio
 			r.currentOwner[alias] = owner == key.ContextID
 		}
 	}
+	return
 }
 func replayTargets(k activitystore.ReconciliationCandidateSet) []string {
 	var a []string
