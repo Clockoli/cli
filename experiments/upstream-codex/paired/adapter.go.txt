@@ -1,0 +1,218 @@
+package ai
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"sync"
+)
+
+// Optional diagnostic signal. Treat a page as speculative until its reader
+// returns an authenticated cursor. Never substitute this for response.Model.
+type pairedPageKey struct{}
+type pairedPoint struct {
+	Offset int64
+	Model  string
+	Type   string
+}
+
+// Only the verified reader supplies a capture. Ordinary heartbeat parsing
+// retains the original decoding target (including all original JSON tags).
+type pairedDiscard bool
+
+func (p *pairedDiscard) UnmarshalJSON([]byte) error { *p = true; return nil }
+
+var warnOpaque sync.Once
+
+type pairedCapture struct {
+	codexLogLine
+	Payload *struct {
+		codexPayload
+		// Only heartbeat construction needs raw tool output and status. The
+		// collection view validates the JSON without retaining these blobs.
+		Output   pairedDiscard   `json:"output"`
+		Status   pairedDiscard   `json:"status"`
+		Turn     string          `json:"turn_id"`
+		Root     string          `json:"root_turn_id"`
+		Thread   string          `json:"thread_id"`
+		Session  string          `json:"session_id"`
+		Response string          `json:"response_id"`
+		Duration *int64          `json:"duration_ms"`
+		Model    optionalModel   `json:"model"`
+		Usage    *pairedCounters `json:"usage"`
+		Latest   *struct {
+			Thread *pairedCounters `json:"thread_token_usage"`
+		} `json:"latest_token_usage_record"`
+		Info *struct {
+			codexPayloadTokenCountInfo
+			Total *pairedCounters `json:"total_token_usage"`
+			Last  *pairedCounters `json:"last_token_usage"`
+		} `json:"info"`
+	} `json:"payload"`
+	decoded, accepted, inherited bool
+}
+type pairedCounters struct {
+	codexPayloadTokenCountInfoUsage
+	Write *int64 `json:"cache_write_input_tokens"`
+}
+
+func (s *codexParseState) decodeTarget(original *codexLogLine) any {
+	if s.capture != nil {
+		return s.capture
+	}
+	return original
+}
+func (p *pairedCounters) original() *codexPayloadTokenCountInfoUsage {
+	if p == nil {
+		return nil
+	}
+	return &p.codexPayloadTokenCountInfoUsage
+}
+func (c *pairedCapture) bind() codexLogLine {
+	c.decoded = true
+	if p := c.Payload; p != nil {
+		c.codexLogLine.Payload = &p.codexPayload
+		if p.Model != "" {
+			p.codexPayload.Model = (*string)(&p.Model)
+		}
+		if i := p.Info; i != nil {
+			i.TotalTokenUsage = i.Total.original()
+			i.LastTokenUsage = i.Last.original()
+			p.codexPayload.Info = &i.codexPayloadTokenCountInfo
+		}
+	}
+	return c.codexLogLine
+}
+func (p *pairedCounters) local() *localCodexCounters {
+	if p == nil {
+		return nil
+	}
+	widen := func(n *int) *int64 {
+		if n == nil {
+			return nil
+		}
+		v := int64(*n)
+		return &v
+	}
+	return &localCodexCounters{Input: widen(p.InputTokens), Cached: widen(p.CachedInputTokens), CacheWrite: p.Write, Output: widen(p.OutputTokens), Reasoning: widen(p.ReasoningOutputTokens)}
+}
+func pairedDecode(state *codexParseState, session *codexSessionState, line []byte) (localCodexLine, bool, bool, error) {
+	var result localCodexLine
+	c := new(pairedCapture)
+	state.capture = c
+	(Codex{}).handleTranscriptLine(nil, "", line, session, state)
+	state.capture = nil
+	// Never advance a committed cursor if the decoder silently bypassed the sink.
+	if !c.decoded || c.accepted == c.inherited {
+		return result, false, false, errors.New("invalid Codex record")
+	}
+	result.Type, result.Timestamp = c.Type, c.Timestamp
+	switch c.Type {
+	case "session_meta", "world_state", "turn_context", "response_item", "event_msg", "compacted", "token_usage_record":
+	default:
+		// Preserve paging across padding and opaque metadata. Any known
+		// payload signal in a new family requires an explicit schema review.
+		if bytes.Equal(bytes.TrimSpace(line), []byte("{}")) {
+			return result, false, c.inherited, nil
+		}
+		if c.Type != "" && c.Payload != nil && reflect.ValueOf(*c.Payload).IsZero() {
+			warnOpaque.Do(func() { fmt.Fprintln(os.Stderr, "Codex overlay: opaque record family skipped, review schema") })
+			return result, false, c.inherited, nil
+		}
+		return result, false, false, errors.New("unreviewed Codex record family")
+	}
+	p := c.Payload
+	if p == nil {
+		return result, false, false, errors.New("missing Codex payload")
+	}
+	x := &result.Payload
+	if p.Type != nil {
+		x.Type = *p.Type
+	}
+	switch c.Type {
+	case "event_msg":
+		switch x.Type {
+		case "task_started", "task_complete", "turn_aborted", "token_count", "user_message", "agent_message", "item_completed", "thread_settings_applied", "raw_response_completed":
+		default:
+			return result, false, false, errors.New("unreviewed Codex event")
+		}
+	case "response_item":
+		switch x.Type {
+		case "reasoning", "message", "custom_tool_call", "custom_tool_call_output", "function_call", "function_call_output", "additional_tools", "configuration_update", "compaction", "web_search_call", "image_generation_call", "local_shell_call":
+		default:
+			return result, false, false, errors.New("unreviewed Codex response item")
+		}
+	}
+	if p.Role != nil {
+		x.Role = *p.Role
+	}
+	x.TurnID, x.ThreadID, x.RootTurn, x.SessionID = p.Turn, p.Thread, p.Root, p.Session
+	x.DurationMS, x.Model, x.ResponseID = p.Duration, p.Model, p.Response
+	x.Response = p.Usage.local()
+	if p.Latest != nil {
+		x.Latest = &struct {
+			Thread *localCodexCounters `json:"thread_token_usage"`
+		}{p.Latest.Thread.local()}
+	}
+	if i := p.Info; i != nil {
+		x.Info = &struct {
+			Total *localCodexCounters `json:"total_token_usage"`
+			Last  *localCodexCounters `json:"last_token_usage"`
+		}{i.Total.local(), i.Last.local()}
+	}
+	contextOnly := false
+	if c.Type == "response_item" && x.Type == "message" && x.Role == "user" {
+		blocks := make([]struct{ Type, Text string }, len(p.Content))
+		for i, b := range p.Content {
+			blocks[i].Type, blocks[i].Text = b.Type, b.Text
+		}
+		contextOnly = codexContextOnly(blocks)
+	}
+	return result, contextOnly, c.inherited, nil
+}
+
+// The audit caller retains one checkpoint per immutable source. Publish
+// points only after the reader validates the prefix and accepts the page.
+// An empty model at the start of a new page is not a change of context.
+type pairedTimeline struct {
+	Cursor ClockoliJSONLCursor
+	Last   string
+}
+
+func (t *pairedTimeline) accept(before ClockoliJSONLCursor, page LocalActivityRead, points []pairedPoint, readErr error) ([]pairedPoint, error) {
+	if readErr != nil && !errors.Is(readErr, ErrClockoliJSONLBudget) {
+		return nil, readErr
+	}
+	if before != t.Cursor {
+		return nil, errors.New("non-contiguous evidence")
+	}
+	last := t.Last
+	start := before.Offset
+	if page.Reset {
+		start = 0
+		last = ""
+	}
+	if page.Cursor.Offset < start || page.Cursor.PrefixSHA256 == "" || (start > 0 && before.SourceID != page.Cursor.SourceID) {
+		return nil, errors.New("stale evidence")
+	}
+	ready := points[:0]
+	for _, p := range points {
+		if p.Offset >= page.Cursor.Offset {
+			break
+		}
+		if p.Offset < start {
+			return nil, errors.New("unexpected replay")
+		}
+		start = p.Offset + 1
+		if p.Model != "" {
+			last = p.Model
+		}
+		p.Model = last
+		ready = append(ready, p)
+	}
+	t.Cursor = page.Cursor
+	t.Last = last
+	return ready, nil
+}

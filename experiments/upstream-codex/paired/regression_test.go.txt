@@ -1,0 +1,114 @@
+package ai
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const headerLine = `{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"fixture"}}`
+const contextLine = `{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"model":"first"}}`
+const replyLine = `{"timestamp":"2026-01-01T00:00:02Z","type":"token_usage_record","payload":{"turn_id":"turn","thread_id":"fixture","response_id":"response","usage":{"input_tokens":12,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":7,"reasoning_output_tokens":3,"total_tokens":19}}}`
+
+func pairedFixture(t *testing.T, lines ...string) LocalActivitySource {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}
+}
+func TestPairedCompaction(t *testing.T) {
+	large := `{"type":"compacted","timestamp":"2026-01-01T00:00:01Z","payload":{"replacement_history":["` + strings.Repeat("a", maxTranscriptLineSize+10) + `"],"latest_token_usage_record":{"thread_token_usage":{"input_tokens":17,"cached_input_tokens":10,"output_tokens":8,"reasoning_output_tokens":3}}}}`
+	src := pairedFixture(t, headerLine, large, replyLine)
+	info, err := os.Stat(src.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := ReadCodexCommittedPage(t.Context(), src, ClockoliJSONLCursor{}, info.Size())
+	if err != nil || len(page.Records) != 2 || page.Cursor.Offset != info.Size() {
+		t.Fatal("compaction or following response lost", err)
+	}
+	a, b := page.Records[0], page.Records[1]
+	if a.Kind != "compacted" || a.Usage.Semantics != "cumulative" || *a.Usage.Input != 7 || b.Kind != "token_usage_record" || b.Usage.Semantics != "delta" || *b.Usage.Input != 2 || *b.Usage.Output != 7 || *b.Usage.Reasoning != 3 {
+		t.Fatal("overlapping counter streams")
+	}
+}
+func TestPairedModelResume(t *testing.T) {
+	src := pairedFixture(t, headerLine, contextLine)
+	var cursor pairedTimeline
+	read := func(m string) {
+		t.Helper()
+		var points []pairedPoint
+		ctx := context.WithValue(t.Context(), pairedPageKey{}, &points)
+		info, e := os.Stat(src.Path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		before := cursor.Cursor
+		page, e := ReadCodexCommittedPage(ctx, src, before, info.Size())
+		if before.Offset > info.Size() {
+			if e == nil {
+				t.Fatal("truncation passed committed range guard")
+			}
+			page, e = ReadLocalCodexSource(ctx, src, before)
+			if !page.Reset {
+				t.Fatal("replacement failed to reset")
+			}
+		}
+		out, err := cursor.accept(before, page, points, e)
+		if err != nil || len(out) == 0 || out[len(out)-1].Model != m {
+			t.Fatal("context missing or changed", err)
+		}
+		if _, e := cursor.accept(before, page, points, nil); e == nil {
+			t.Fatal("replayed stale page")
+		}
+		for _, r := range page.Records {
+			if r.Kind == "token_usage_record" && r.Model != "" {
+				t.Fatal("derived model treated as explicit")
+			}
+		}
+	}
+	appendLine := func(s string) {
+		f, err := os.OpenFile(src.Path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.WriteString(s + "\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read("first")
+	appendLine(replyLine)
+	read("first")
+	appendLine(strings.Replace(contextLine, "first", "second", 1))
+	read("second")
+	if err := os.WriteFile(src.Path, []byte(headerLine+"\n"+replyLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	read("")
+}
+func TestPairedSchemaAndFailure(t *testing.T) {
+	for _, line := range []string{`{"type":"new_lifecycle","payload":{"duration_ms":500}}`, `{"type":"event_msg","payload":{"type":"new_counter"}}`, `{"type":"response_item","payload":{"type":"new_response"}}`, `{"type":"event_msg"`} {
+		src := pairedFixture(t, headerLine, line, replyLine)
+		page, e := ReadLocalCodexSource(t.Context(), src, ClockoliJSONLCursor{})
+		if !errors.Is(e, ErrClockoliJSONLCallback) || page.Cursor.Offset > int64(len(headerLine)+1) {
+			t.Fatal("silently advanced", e)
+		}
+	}
+}
+func TestPairedReorderedBoundaries(t *testing.T) {
+	src := pairedFixture(t, headerLine,
+		`{"type":"event_msg","timestamp":"2026-01-01T00:00:08Z","payload":{"type":"task_complete","turn_id":"a"}}`,
+		`{"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"task_started","turn_id":"a"}}`)
+	p, e := ReadLocalCodexSource(t.Context(), src, ClockoliJSONLCursor{})
+	if e != nil || len(p.Records) != 2 || p.Records[0].Kind != "task_complete" || p.Records[1].Kind != "task_started" {
+		t.Fatal("physical ordering lost", e)
+	}
+}
