@@ -1,0 +1,184 @@
+package ai
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// These names are absent from codexPayload at the pinned revision. Embed in
+// the existing decoder, never unmarshal the transcript line a second time.
+type observationFields struct {
+	Turn     string         `json:"turn_id"`
+	Root     string         `json:"root_turn_id"`
+	Duration *int64         `json:"duration_ms"`
+	Response string         `json:"response_id"`
+	Thread   string         `json:"thread_id"`
+	Session  string         `json:"session_id"`
+	Usage    *responseUsage `json:"usage"`
+	Latest   *struct {
+		Thread *responseUsage `json:"thread_token_usage"`
+	} `json:"latest_token_usage_record"`
+}
+
+type responseUsage struct {
+	codexPayloadTokenCountInfoUsage
+	Write *int `json:"cache_write_input_tokens"`
+}
+
+// Deliberately serial, one Codex.Parse per isolated test process.
+type observationRun struct {
+	headers                                                                     map[string]header
+	Bytes, Decoded, Malformed, Oversize, Events, RejectedOwners, NoFinalNewline int64
+	sink                                                                        func(any) error
+	current                                                                     *meter
+	offset                                                                      int64
+	err                                                                         error
+}
+
+var capture observationRun
+
+// Measure actual bytes returned to upstream, including metadata probes,
+// overlap and discarded records. Buffered bytes are not logical offsets.
+type meter struct {
+	file *os.File
+	pos  int64
+}
+
+func meterSource(f *os.File) io.Reader {
+	pos, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		capture.err = err
+	}
+	capture.current = &meter{f, pos}
+	return capture.current
+}
+func (m *meter) Read(p []byte) (int, error) {
+	n, e := m.file.Read(p)
+	m.pos += int64(n)
+	capture.Bytes += int64(n)
+	return n, e
+}
+func markPosition(r *bufio.Reader) { capture.offset = capture.current.pos - int64(r.Buffered()) }
+
+func fingerprint(s string) string {
+	if s == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(s)))[:32]
+}
+func ptrString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+func nativeValues(u *responseUsage) any {
+	if u == nil {
+		return nil
+	}
+	return []any{u.InputTokens, u.CachedInputTokens, u.Write, u.OutputTokens, u.ReasoningOutputTokens, u.TotalTokens}
+}
+
+// Already past the internal-session and pre-fork filters, still before
+// heartbeat-only suppression. Repeated offsets on overlap are intentional.
+func observeDecoded(path string, session *codexSessionState, state *codexParseState, line codexLogLine) {
+	if capture.sink == nil || capture.err != nil || line.Payload == nil || line.Timestamp.IsZero() {
+		return
+	}
+	p := line.Payload
+	kind, sub := line.Type, ptrString(p.Type)
+	var role, text, id, turn string
+	var usage any
+	switch kind {
+	case "session_meta", "turn_context":
+		turn = p.Turn
+	case "event_msg":
+		kind = sub
+		switch sub {
+		case "task_started", "task_complete", "turn_aborted":
+			turn = p.Turn
+		case "user_message":
+			kind, role, text = "message", "user", ptrString(p.Message)
+		case "agent_message":
+			kind, role = "message", "assistant"
+		case "token_count":
+			if p.Info == nil {
+				return
+			}
+			counts := p.Info.TotalTokenUsage
+			if counts == nil {
+				counts = p.Info.LastTokenUsage
+			}
+			if counts == nil {
+				return
+			}
+			usage = nativeValues(&responseUsage{codexPayloadTokenCountInfoUsage: *counts})
+		default:
+			return
+		}
+	case "response_item":
+		role = ptrString(p.Role)
+		if sub != "message" || (role != "user" && role != "assistant") {
+			return
+		}
+		kind = sub
+		if role == "user" {
+			var blocks []string
+			for _, item := range p.Content {
+				if item.Type == "input_text" {
+					blocks = append(blocks, item.Text)
+				}
+			}
+			text = strings.Join(blocks, " ")
+		}
+	case "token_usage_record":
+		if session.id == "" || state.usageOwner != session.id || p.Thread != session.id ||
+			(p.Session != "" && p.Session != session.id) || p.Turn == "" || (p.Root != "" && p.Root != p.Turn) {
+			capture.RejectedOwners++
+			return
+		}
+		turn, id, usage = p.Turn, p.Response, nativeValues(p.Usage)
+		if id == "" || usage == nil || p.Usage.InputTokens == nil || p.Usage.OutputTokens == nil {
+			capture.Malformed++
+			return
+		}
+	case "compacted":
+		if p.Latest != nil {
+			usage = nativeValues(p.Latest.Thread)
+		}
+	default:
+		return
+	}
+	capture.err = capture.sink([]any{
+		fingerprint(path), capture.offset, line.Timestamp.UnixMilli(), kind, role,
+		fingerprint(session.id), fingerprint(turn), fingerprint(id), usage,
+		fingerprint(ptrString(p.Model)), p.Duration, fingerprint(state.usageOwner),
+		fingerprint(session.parentID), fingerprint(text), fingerprint(state.model), fingerprint(session.cwd),
+	})
+	capture.Events++
+}
+
+// Capture the metadata-only parent edge before internal sessions are skipped.
+// Discovery and parsing may inspect the same header several times.
+type header struct {
+	Session, Parent  string
+	Internal, Native bool
+}
+
+func observeHeader(path string, s codexSessionState, meta *codexSessionMeta) {
+	if capture.headers == nil || capture.err != nil {
+		return
+	}
+	native := meta != nil && meta.Type == "session_meta" && meta.Payload != nil && meta.Payload.ID != nil && *meta.Payload.ID != ""
+	v := header{fingerprint(s.id), fingerprint(s.parentID), s.internal, native}
+	key := fingerprint(path)
+	if old, ok := capture.headers[key]; ok && old != v {
+		capture.err = fmt.Errorf("header changed during scan")
+		return
+	}
+	capture.headers[key] = v
+}
