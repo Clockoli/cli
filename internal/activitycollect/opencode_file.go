@@ -117,7 +117,8 @@ func collectOpenCodeFileWithReaderWindow(ctx context.Context, store *activitysto
 			return invalid, errors.New("OpenCode file metadata reconciliation failed")
 		}
 		next := activitystore.CursorState{Generation: 1, Offset: read.Cursor.Offset, SourceSize: read.Cursor.SourceSize, Fingerprint: store.ScopedID("opencode-file-content", read.Cursor.PrefixSHA256), SourceIdentity: store.ScopedID("opencode-file-identity", read.Cursor.SourceID), Status: "complete"}
-		unchanged := exists && old.Fingerprint == next.Fingerprint && old.SourceIdentity == next.SourceIdentity && old.Offset == next.Offset
+		// A disappeared file can return with identical content and a reused inode.
+		unchanged := exists && old.Status != "missing" && old.Fingerprint == next.Fingerprint && old.SourceIdentity == next.SourceIdentity && old.Offset == next.Offset
 		if unchanged && old.Status == "complete" {
 			// Earlier windowed runs could have certified this raw fingerprint
 			// while publishing no record. Check the exact projected observation
