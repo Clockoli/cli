@@ -309,15 +309,23 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, e = db.ExecContext(ctx, schema); e != nil {
+	// Build the new, private corpus atomically. Autocommitting each segment,
+	// FTS chunk and context update forces a durable journal flush per row.
+	// The live source snapshot below uses its own read-only connection.
+	out, e := db.BeginTx(ctx, nil)
+	if e != nil {
 		return result, e
 	}
-	insert, e := db.PrepareContext(ctx, "insert into segments values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+	defer out.Rollback()
+	if _, e = out.ExecContext(ctx, schema); e != nil {
+		return result, e
+	}
+	insert, e := out.PrepareContext(ctx, "insert into segments values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if e != nil {
 		return result, e
 	}
 	defer insert.Close()
-	fts, e := db.PrepareContext(ctx, "insert into fts values(?,?)")
+	fts, e := out.PrepareContext(ctx, "insert into fts values(?,?)")
 	if e != nil {
 		return result, e
 	}
@@ -710,7 +718,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		alias string
 	}
 	history := map[string][]previous{}
-	ordered, e := db.QueryContext(ctx, "select event_alias,logical_alias,utc from segments order by logical_alias,utc,event_alias")
+	ordered, e := out.QueryContext(ctx, "select event_alias,logical_alias,utc from segments order by logical_alias,utc,event_alias")
 	if e != nil {
 		return result, e
 	}
@@ -730,7 +738,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	if e != nil {
 		return result, e
 	}
-	update, e := db.PrepareContext(ctx, "update segments set prior_events_json=? where event_alias=?")
+	update, e := out.PrepareContext(ctx, "update segments set prior_events_json=? where event_alias=?")
 	if e != nil {
 		return result, e
 	}
@@ -759,6 +767,9 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			return result, e
 		}
 		history[v.logical] = append(prior, previous{stamp, v.alias})
+	}
+	if e = out.Commit(); e != nil {
+		return result, e
 	}
 	if _, e = db.ExecContext(ctx, "pragma optimize"); e != nil {
 		return result, e
