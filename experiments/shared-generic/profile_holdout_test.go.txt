@@ -1,0 +1,50 @@
+package ai
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestTrialCodebuff(t *testing.T) {
+	r, err := fixtureProfile(t, Codebuff{}, ".config/manicode/chats/tx/chat-messages.json", `[{"id":"a","variant":"user","content":"a","timestamp":"2026-05-01T10:00:00.123Z","blocks":[]},{"id":"b","variant":"assistant","content":"b"}]`)
+	sharedOK(t, err)
+	if len(r) != 1 || r[0].ID != "a" || r[0].Session != "tx" || r[0].At.IsZero() || r[0].Text != "a" || r[0].Usage != nil {
+		t.Fatal("chat history")
+	}
+}
+func TestTrialOMP(t *testing.T) {
+	r, err := fixtureProfile(t, OMP{}, ".omp/agent/sessions/path/x.jsonl", `{"type":"title","title":"local"}
+{"type":"session","id":"s","version":3,"timestamp":"2026-02-16T10:20:30.000Z"}
+{"type":"message","id":"a","parentId":null,"timestamp":"2026-02-16T10:20:31.000Z","message":{"role":"user","content":"x"}}
+{"type":"message","id":"b","parentId":"a","timestamp":"2026-02-16T10:20:32.000Z","message":{"role":"assistant","model":"m","usage":{"input":50,"output":10,"cacheRead":4,"cacheWrite":2,"totalTokens":66}}}
+`)
+	sharedOK(t, err)
+	if len(r) != 3 || r[1].Text != "x" || r[1].ID != "a" || r[2].Model != "m" || r[2].Session != "s" {
+		t.Fatal("entry")
+	}
+	n := ptrTrial
+	expectUsage(t, r[2], n(50), n(4), n(2), n(10), n(66))
+}
+func TestTrialCrush(t *testing.T) {
+	home := sharedHome(t)
+	t.Setenv("CRUSH_DATA_DIR", filepath.Join(home, "crush"))
+	sharedOK(t, os.MkdirAll(filepath.Join(home, "crush"), 0700))
+	db, err := sql.Open("sqlite", filepath.Join(home, "crush", "crush.db"))
+	sharedOK(t, err)
+	_, err = db.Exec(`CREATE TABLE messages(id TEXT PRIMARY KEY,session_id TEXT,role TEXT,parts TEXT,model TEXT,created_at INTEGER);
+ CREATE TABLE sessions(id TEXT PRIMARY KEY,prompt_tokens INTEGER,completion_tokens INTEGER);
+ INSERT INTO sessions VALUES('s',5000,0);
+ INSERT INTO messages VALUES('u','s','user','[{"type":"text","data":{"text":"x"}}]',NULL,1776162400),('a','s','assistant','[]','m',1776162401)`)
+	sharedOK(t, err)
+	sharedOK(t, db.Close())
+	r, err := ObserveTrial(t.Context(), home, t.TempDir(), Crush{}.Name())
+	sharedOK(t, err)
+	if len(r) != 2 || r[0].Session != "s" || r[0].At.IsZero() || r[0].ID != "u" || r[1].Model != "m" || r[1].Usage != nil {
+		t.Fatal("SQL identity or context leak")
+	}
+	if r[0].Text != "" {
+		t.Fatal("nested data.text requires a block selector")
+	}
+}

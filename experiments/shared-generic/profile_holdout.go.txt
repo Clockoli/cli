@@ -1,0 +1,22 @@
+package ai
+
+func init() {
+	trialProfiles = append(trialProfiles, trialProfile{Codebuff{}, []sourceRule{
+		{File: "chat-messages.json", Folder: true, Role: "variant", Clock: clock{"timestamp", iso}, Rules: []eventRule{
+			{Role: "user", ID: "id", Text: "content"},
+		}},
+	}})
+	trialProfiles = append(trialProfiles, trialProfile{OMP{}, []sourceRule{
+		{File: ".jsonl", Header: "session", Kind: "type", Role: "message.role", Clock: clock{"timestamp", iso}, Rules: []eventRule{
+			{When: "session", ID: "id"},
+			{When: "message", Role: "user", ID: "id", Text: "message.content"},
+			{When: "message", Role: "assistant", ID: "id", Model: "message.model", Usage: counterRule{Mode: step, Root: "message.usage", Input: "input", Read: "cacheRead", Write: "cacheWrite", Output: "output", Total: "totalTokens", Layout: separate}},
+		}},
+	}})
+	trialProfiles = append(trialProfiles, trialProfile{Crush{}, []sourceRule{
+		{Table: "messages", Session: "session_id", Role: "role", Clock: clock{"created_at", seconds}, Rules: []eventRule{
+			{Role: "user", ID: "id", Text: "parts"},
+			{Role: "assistant", ID: "id", Model: "model"},
+		}},
+	}})
+}
