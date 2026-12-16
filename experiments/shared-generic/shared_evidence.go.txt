@@ -1,0 +1,304 @@
+package ai
+
+import (
+	"reflect"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Private in-memory companion to LocalActivityRecord. No value here is
+// permission to publish, persist text, or call an inference provider.
+type sharedProof uint8
+
+const (
+	unavailable sharedProof = iota // zero value for any absent key
+	native
+	derived
+	ambiguous
+)
+
+type sharedEvidence struct {
+	source                                 LocalActivitySource
+	table, row                             string
+	record                                 LocalActivityRecord
+	request, parent, repository, cwd, body string
+	start, end                             time.Time
+	cacheIncluded                          bool
+	proof                                  map[string]sharedProof
+}
+
+func sharedObject(v any) map[string]any { m, _ := genericAIDecodedValue(v).(map[string]any); return m }
+
+// Only look in an explicitly typed envelope. Recursive search would treat
+// historical conversations, tool results and API titles as fresh input.
+func sharedBlocked(m map[string]any) bool {
+	for _, k := range []string{"synthetic", "isSynthetic", "is_meta", "isMeta", "ignored", "tool_call_id", "tool_use_id", "isSidechain"} {
+		if v := m[k]; v != nil && v != false && v != float64(0) && v != int64(0) {
+			return true
+		}
+	}
+	for _, k := range []string{"role", "type"} {
+		switch genericAIKey(genericAIString(m[k])) {
+		case "tool", "toolresult", "tooloutput", "function", "system", "developer", "attachment", "image", "thinking", "reasoning":
+			return true
+		}
+	}
+	return false
+}
+
+var unsafeEnvelope = regexp.MustCompile("(?i)<[/]?(system-reminder|environment_context|tool[-_]result|attachment|image|local-command-stdout|local-command-stderr)\\b")
+
+func sharedContent(v any) string {
+	list, ok := v.([]any)
+	if !ok {
+		list = []any{v}
+	}
+	var parts []string
+	for _, item := range list {
+		if obj, ok := item.(map[string]any); ok {
+			if sharedBlocked(obj) || obj["role"] != nil || (obj["type"] != "text" && obj["type"] != "input_text") {
+				continue
+			}
+			item = obj["text"]
+		}
+		if s, ok := item.(string); ok {
+			s = strings.TrimSpace(s)
+			if s != "" && !syntheticHermesUser(s) && !unsafeEnvelope.MatchString(s) {
+				parts = append(parts, s)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func sharedNormalize(p genericAIProvider, raw, parent map[string]any, parsed genericAIEvent) sharedEvidence {
+	e := sharedEvidence{proof: map[string]sharedProof{}}
+	r := &e.record
+	mark := e.proof
+	if sharedBlocked(raw) {
+		mark["instruction"] = ambiguous
+		return e
+	}
+	inner := sharedObject(raw["message"])
+	if sharedBlocked(inner) {
+		mark["instruction"] = ambiguous
+		return e
+	}
+	if text, ok := inner["text"].(map[string]any); ok && text["role"] != nil {
+		inner = text
+	}
+	if sharedBlocked(inner) {
+		mark["instruction"] = ambiguous
+		return e
+	}
+	pick := func(field string, keys ...string) string {
+		a, b := genericAITopLevelString(raw, keys...), genericAITopLevelString(inner, keys...)
+		if a != "" && b != "" && a != b {
+			mark[field] = ambiguous
+			return ""
+		}
+		if a == "" {
+			a = b
+		}
+		if a != "" {
+			mark[field] = native
+		}
+		return a
+	}
+	r.Role = strings.ToLower(pick("role", "role"))
+	r.Kind = pick("kind", "type", "event_type")
+	r.SessionID = pick("session", genericAISessionKeys()...)
+	if r.SessionID == "" && r.Kind == "session" {
+		r.SessionID = pick("session", "id")
+	}
+	r.Model = pick("model", genericAIModelKeys()...)
+	e.cwd = pick("cwd", genericAICWDKeys()...)
+	// Inherit only an unambiguous *container* field confirmed by upstream.
+	for _, f := range []struct {
+		name   string
+		dst    *string
+		actual string
+		keys   []string
+	}{
+		{"session", &r.SessionID, parsed.sessionID, genericAISessionKeys()},
+		{"model", &r.Model, parsed.model, genericAIModelKeys()},
+		{"cwd", &e.cwd, parsed.cwd, genericAICWDKeys()},
+	} {
+		if mark[f.name] != unavailable || f.actual == "" {
+			continue
+		}
+		if genericAITopLevelString(parent, f.keys...) == f.actual {
+			*f.dst = f.actual
+			mark[f.name] = derived
+		} else {
+			mark[f.name] = ambiguous
+		}
+	}
+	e.repository = pick("repository", "repository_url", "repo_url", "repository")
+	e.parent = pick("parent", "parent_session_id", "parent_thread_id")
+	e.request = pick("request", "request_id")
+	r.TurnID = pick("turn", "turn_id")
+	r.NativeKey = pick("event", "event_id", "response_id")
+	timeField := func(name string, keys ...string) time.Time {
+		for _, key := range keys {
+			for _, m := range []map[string]any{raw, inner} {
+				if t := genericAITime(m[key]); !t.IsZero() {
+					mark[name] = native
+					return t
+				}
+			}
+		}
+		return time.Time{}
+	}
+	r.Timestamp = timeField("time", genericAITimestampKeys()...)
+	if r.Timestamp.IsZero() && !parsed.timestamp.IsZero() {
+		mark["time"] = ambiguous
+	}
+	e.start = timeField("start", "started_at", "startedAt", "start_time")
+	e.end = timeField("end", "ended_at", "completed_at", "end_time")
+	if !e.start.IsZero() && !e.end.IsZero() {
+		if (r.TurnID != "" || e.request != "") && !e.end.Before(e.start) && r.Kind == "execution" {
+			n := e.end.Sub(e.start).Milliseconds()
+			r.DurationMS = &n
+			mark["duration"] = derived
+		} else {
+			mark["duration"] = ambiguous
+		}
+	}
+	if v, exists := raw["duration_ms"]; exists {
+		n, ok := genericAIInt64Value(v)
+		switch x := v.(type) {
+		case float64:
+			ok = ok && x <= 1<<53-1 && x == float64(n)
+		case int64, int:
+		default:
+			ok = false
+		}
+		if ok && r.Kind == "execution" && n >= 0 && (r.TurnID != "" || e.request != "") && (r.DurationMS == nil || n == *r.DurationMS) && mark["duration"] != ambiguous {
+			r.DurationMS = &n
+			mark["duration"] = native
+		} else {
+			r.DurationMS = nil
+			mark["duration"] = ambiguous
+		}
+	}
+	if r.Kind == "" || r.Kind == "message" || r.Kind == "user_message" || r.Kind == "turn.prompt" {
+		direct := raw["is_user_input"] == true || raw["isUserInput"] == true
+		if r.Role == "user" || r.Role == "human" || (direct && r.Role == "" && mark["role"] != ambiguous) {
+			for _, m := range []map[string]any{inner, raw} {
+				for _, key := range []string{"content", "text", "user_input", "message"} {
+					if e.body = sharedContent(m[key]); e.body != "" {
+						break
+					}
+				}
+				if e.body != "" {
+					break
+				}
+			}
+			mark["instruction"] = ambiguous
+			if e.body != "" {
+				mark["text"] = native
+				if direct {
+					mark["instruction"] = native
+				}
+			}
+		}
+	}
+	if parsed.prompt != "" && mark["instruction"] == unavailable {
+		mark["instruction"] = ambiguous
+	}
+	if (parsed.tokensFound || raw["usage"] != nil || inner["usage"] != nil) && r.Role != "user" && r.Role != "human" && mark["role"] != ambiguous {
+		e.usage(p, raw, inner)
+	}
+	return e
+}
+
+// Raw observations only. Missing keys stay nil. Avoid total_tokens, bare
+// input/output fields, recursive searches and estimated counters.
+func (e *sharedEvidence) usage(p genericAIProvider, raw, inner map[string]any) {
+	candidates := []map[string]any{raw, inner, sharedObject(raw["usage"]), sharedObject(inner["usage"]), sharedObject(raw["stats"])}
+	counter := func(field string, keys []string) *int64 {
+		var n *int64
+		for _, m := range candidates {
+			if sharedBlocked(m) {
+				continue
+			}
+			for _, k := range keys {
+				if k == "total_tokens" || k == "input" || k == "output" || m[k] == nil {
+					continue
+				}
+				v := m[k]
+				if obj, ok := v.(map[string]any); ok {
+					v = obj["actual"]
+					if v == nil {
+						v = obj["Actual"]
+					}
+				}
+				q, ok := genericAIInt64Value(v)
+				if x, isFloat := v.(float64); isFloat && (x != float64(q) || x > 1<<53-1) {
+					ok = false
+				}
+				if !ok || q < 0 || (n != nil && q != *n) {
+					e.proof[field] = ambiguous
+					return nil
+				}
+				n = &q
+			}
+		}
+		if n != nil {
+			e.proof[field] = native
+		}
+		return n
+	}
+	u := &LocalActivityUsage{Input: counter("input", genericAIInputKeys()), CachedInput: counter("cached", genericAICachedInputKeys()), CacheWrite: counter("write", genericAICacheCreationKeys()), Output: counter("output", genericAIOutputKeys()), Reasoning: counter("reasoning", []string{"reasoning_tokens", "reasoning_output_tokens"})}
+	if u.Input == nil && u.CachedInput == nil && u.CacheWrite == nil && u.Output == nil && u.Reasoning == nil {
+		e.proof["usage"] = ambiguous
+		return
+	}
+	e.proof["usage"] = native
+	if p.inputIncludesCache {
+		e.cacheIncluded = true
+		e.proof["cache_inclusion"] = derived
+	}
+	u.Semantics = "unknown"
+	e.proof["mode"] = ambiguous
+	if p.tokenCounterMode == genericAICumulativeCounters {
+		u.Semantics = "cumulative"
+		e.proof["mode"] = derived
+	}
+	if e.cacheIncluded && u.CachedInput != nil && u.Input != nil && *u.CachedInput > *u.Input {
+		e.proof["usage"] = ambiguous
+	}
+	e.record.Usage = u
+}
+
+// Without a native event identity a repeated body can be intentional.
+// Keep both observations and withhold additive accounting in that case.
+func sharedDistinct(state sharedState) ([]sharedEvidence, error) {
+	type identity struct{ agent, session, id string }
+	ids := map[identity]int{}
+	var out []sharedEvidence
+	for _, img := range state {
+		for _, ev := range img.events {
+			r := ev.record
+			if r.NativeKey != "" && r.SessionID != "" {
+				k := identity{ev.source.Harness, r.SessionID, r.NativeKey}
+				if i, ok := ids[k]; ok {
+					previous := out[i]
+					previous.record.Offset = ev.record.Offset
+					previous.source = ev.source
+					previous.row = ev.row
+					previous.table = ev.table
+					if !reflect.DeepEqual(previous, ev) {
+						return nil, sharedIncomplete
+					}
+					continue
+				}
+				ids[k] = len(out)
+			}
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}

@@ -1,0 +1,280 @@
+package ai
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Clockoli/cli/pkg/ini"
+)
+
+// Only present in the disposable overlay. Never enter the sync pipeline.
+type sharedKey struct{}
+
+var sharedIncomplete = errors.New("incomplete private source")
+
+type sharedImage struct {
+	agent   string
+	version string
+	line    ClockoliJSONLCursor
+	events  []sharedEvidence
+	offsets []int64
+}
+type sharedState map[string]*sharedImage
+type sharedWatch struct {
+	root                            string
+	previous, next                  sharedState
+	current                         *sharedImage
+	provider                        genericAIProvider
+	path, table, key                string
+	parents                         map[string]any
+	originals                       []map[string]any
+	at                              int
+	failed                          bool
+	interrupt                       func()
+	decoded, changed                int
+	guardBytes, fileBytes, sqlBytes int64
+}
+
+func (w *sharedWatch) scan(ctx context.Context, p Parser, scratch string) (Heartbeats, error) {
+	// A private, empty cursor directory per attempt. SQLite can otherwise
+	// checkpoint a partial scan independently of the in-memory evidence.
+	entries, e := os.ReadDir(scratch)
+	if e != nil || len(entries) != 0 || w.root == "" || w.next != nil {
+		return nil, sharedIncomplete
+	}
+	w.next = sharedState{}
+	committed := false
+	defer func() {
+		if !committed {
+			w.next = nil
+		}
+	}()
+	ctx = aiSQLiteBudgetContext(ini.WithResourcesDir(ctx, scratch))
+	beats, e := p.Parse(context.WithValue(ctx, sharedKey{}, w))
+	w.sqlBytes = ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).bytes
+	if e != nil || ctx.Err() != nil || w.failed {
+		return nil, sharedIncomplete
+	}
+	for path, img := range w.next {
+		if img == w.previous[path] {
+			continue
+		}
+		if img.line.Offset > 0 && len(img.events) != len(img.offsets) {
+			return nil, sharedIncomplete
+		}
+		version, err := w.version(path)
+		if err != nil || version != img.version {
+			return nil, sharedIncomplete
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, sharedIncomplete
+	}
+	if _, e := sharedDistinct(w.next); e != nil {
+		return nil, e
+	}
+	committed = true
+	return beats, nil
+}
+
+// Bounded experiment on immutable test inputs. Hash the DB and its WAL,
+// including physical identity, even when size and mtime are preserved.
+func (w *sharedWatch) version(path string) (string, error) {
+	h := sha256.New()
+	for _, name := range []string{path, path + "-wal"} {
+		info, err := os.Lstat(name)
+		if name != path && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxTranscriptLineSize {
+			return "", sharedIncomplete
+		}
+		f, err := os.Open(name)
+		if err != nil {
+			return "", err
+		}
+		id, err := clockoliJSONLFileID(f, info)
+		if err != nil {
+			f.Close()
+			return "", err
+		}
+		fmt.Fprintf(h, "%q/%d/", id, info.Size())
+		n, err := io.CopyN(h, f, info.Size())
+		w.guardBytes += n
+		f.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func (w *sharedWatch) begin(ctx context.Context, p genericAIProvider, path string, sql bool) bool {
+	actual, err := filepath.EvalSymlinks(path)
+	if err != nil || actual != path || !strings.HasPrefix(path, w.root+string(os.PathSeparator)) ||
+		p.sqliteEvents != nil || w.next[path] != nil || ctx.Err() != nil {
+		w.failed = true
+		return false
+	}
+	version, err := w.version(path)
+	if err != nil {
+		w.failed = true
+		return false
+	}
+	old := w.previous[path]
+	if old != nil && old.version == version && old.agent == p.parser.Name() {
+		w.next[path] = old
+		return false
+	}
+	img := &sharedImage{version: version, agent: p.parser.Name()}
+	w.next[path] = img
+	w.current = img
+	w.changed++
+	w.provider = p
+	w.path = path
+	w.row("", "")
+	if sql {
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			w.failed = true
+			return false
+		}
+		var header [16]byte
+		n, readErr := io.ReadFull(f, header[:])
+		f.Close()
+		w.guardBytes += int64(n)
+		if readErr != nil || string(header[:]) != "SQLite format 3\x00" {
+			w.failed = true
+			return false
+		}
+		return true
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		w.failed = true
+		return false
+	}
+	w.fileBytes += info.Size()
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jsonl":
+		// The stock reader silently skips malformed lines and reads a bounded
+		// tail. Enforce a complete prefix, record offsets, then let it decode.
+		var before ClockoliJSONLCursor
+		if old != nil {
+			before = old.line
+			img.offsets = append([]int64(nil), old.offsets...)
+		}
+		result, err := ReadClockoliJSONLSource(ctx, path, before, func(pos int64, reset bool, b []byte) error {
+			if pos == 0 && reset {
+				img.offsets = nil
+			}
+			if len(bytes.TrimSpace(b)) > 0 {
+				if !json.Valid(b) {
+					return sharedIncomplete
+				}
+				img.offsets = append(img.offsets, pos)
+			}
+			return nil
+		})
+		if err != nil || result.Partial || result.Cursor.Offset != info.Size() {
+			w.failed = true
+			return false
+		}
+		if result.Reset && info.Size() == 0 {
+			img.offsets = nil
+		}
+		img.line = result.Cursor
+	case ".json":
+		b, e := os.ReadFile(path)
+		w.guardBytes += int64(len(b))
+		if e != nil || !json.Valid(b) {
+			w.failed = true
+			return false
+		}
+	default:
+		// Plain text estimates cannot prove instruction authorship or usage.
+		w.failed = true
+		return false
+	}
+	return true
+}
+
+func (w *sharedWatch) row(table, key string) {
+	w.table = table
+	w.key = key
+	w.at = 0
+	w.originals = nil
+	w.parents = nil
+}
+
+// The upstream container helper fills missing fields in place. Retain only
+// a shallow view for this row to distinguish original from inherited data.
+func (w *sharedWatch) container(parent map[string]any, values []any) {
+	w.parents = parent
+	w.originals = make([]map[string]any, len(values))
+	for i, v := range values {
+		child, _ := v.(map[string]any)
+		w.originals[i] = maps.Clone(child)
+	}
+}
+
+// The only event observation point for both files and standard SQL rows.
+// Call the real decoder once. Return its event unchanged to WakaTime.
+func (w *sharedWatch) decode(value any) genericAIEvent {
+	parsed := genericAIEventFromValue(value)
+	if w == nil {
+		return parsed
+	}
+	raw, _ := value.(map[string]any)
+	if w.originals != nil {
+		if w.at >= len(w.originals) {
+			w.failed = true
+			return parsed
+		}
+		raw = w.originals[w.at]
+	}
+	if w.provider.containerKey != "" && w.originals == nil {
+		w.failed = true
+		return parsed
+	}
+	if raw == nil {
+		w.failed = true
+		return parsed
+	}
+	pos := int64(w.at)
+	if len(w.current.offsets) > 0 {
+		if w.at >= len(w.current.offsets) {
+			w.failed = true
+			return parsed
+		}
+		pos = w.current.offsets[w.at]
+	}
+	e := sharedNormalize(w.provider, raw, w.parents, parsed)
+	e.record.Offset = pos
+	e.source = LocalActivitySource{Harness: w.provider.parser.Name(), Type: "json", Path: w.path}
+	if w.table != "" {
+		e.source.Type = "sqlite"
+	} else if len(w.current.offsets) > 0 {
+		e.source.Type = "jsonl"
+	}
+	e.table, e.row = w.table, w.key
+	e.proof["agent"] = derived
+	e.proof["source"] = derived
+	e.proof["position"] = derived
+	w.current.events = append(w.current.events, e)
+	w.at++
+	w.decoded++
+	if w.interrupt != nil {
+		w.interrupt()
+	}
+	return parsed
+}

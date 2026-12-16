@@ -1,0 +1,9 @@
+package ai
+
+// Explicit test-only permissions. An inventory result never enters this list.
+var sharedTrials = []sharedTrial{
+	{Droid{}, ".factory/sessions/test.jsonl", "lines", ""},
+	{ClineCLI{}, ".cline/data/sessions/test.messages.json", "document", "messages"},
+	{Forge{}, ".forge/.forge.db", "sqlite", "messages"},
+	{MistralVibe{}, ".vibe/logs/session/test/messages.jsonl", "lines", ""},
+}

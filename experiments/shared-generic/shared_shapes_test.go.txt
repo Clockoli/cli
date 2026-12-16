@@ -1,0 +1,91 @@
+package ai
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// Sanitized schemas adapted from upstream unit tests. No conversation data.
+// The common mutation protocol deliberately uses a separate synthetic schema.
+func (f sharedTrial) shape(t *testing.T, values ...any) []sharedEvidence {
+	home := sharedHome(t)
+	path := filepath.Join(home, f.path)
+	f.write(t, path, values, false)
+	return f.observe(t, home, len(values))
+}
+func (f sharedTrial) observe(t *testing.T, home string, count int) []sharedEvidence {
+	w := sharedWatch{root: home}
+	beats, err := w.scan(t.Context(), f.p, t.TempDir())
+	sharedOK(t, err)
+	rows, err := sharedDistinct(w.next)
+	sharedOK(t, err)
+	if len(rows) != count {
+		t.Fatal("shape cardinality", len(rows))
+	}
+	var text, usage, sessions, models, when, duration int
+	for _, e := range rows {
+		if e.body != "" {
+			text++
+		}
+		if e.record.Usage != nil {
+			usage++
+		}
+		if e.record.SessionID != "" {
+			sessions++
+		}
+		if e.record.Model != "" {
+			models++
+		}
+		if !e.record.Timestamp.IsZero() {
+			when++
+		}
+		if e.record.DurationMS != nil {
+			duration++
+		}
+	}
+	t.Logf("shape %s events=%d text=%d usage=%d sessions=%d models=%d dated=%d durations=%d beats=%d", f.p.Name(), len(rows), text, usage, sessions, models, when, duration, len(beats))
+	return rows
+}
+
+func TestSharedFirstShapes(t *testing.T) {
+	const ts = "2025-01-01T00:00:00Z"
+	val := string('1')
+	t.Run("Droid", func(t *testing.T) {
+		r := sharedTrials[0].shape(t,
+			map[string]any{"type": "session", "id": "s", "timestamp": ts},
+			map[string]any{"type": "message", "timestamp": ts, "message": map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": val}}}},
+			map[string]any{"type": "message", "timestamp": ts, "message": map[string]any{"role": "assistant", "model": "m", "usage": map[string]int{"input_tokens": 120, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 20, "output_tokens": 30}}})
+		u := r[2].record.Usage
+		if r[0].record.SessionID != "s" || r[1].body != val || r[1].proof["instruction"] != ambiguous || u == nil || *u.Input != 120 || *u.CacheWrite != 5 || *u.CachedInput != 20 || *u.Output != 30 {
+			t.Fatal("message schema")
+		}
+	})
+	t.Run("ClineCLI", func(t *testing.T) {
+		r := sharedTrials[1].shape(t, map[string]any{"usage": map[string]int{"input_tokens": 12}})
+		if r[0].proof["session"] != derived || r[0].proof["time"] != ambiguous || !r[0].record.Timestamp.IsZero() || *r[0].record.Usage.Input != 12 {
+			t.Fatal("container inheritance")
+		}
+	})
+	t.Run("Forge", func(t *testing.T) {
+		r := sharedTrials[2].shape(t,
+			map[string]any{"message": map[string]any{"text": map[string]any{"role": "User", "content": val, "model": "m"}}},
+			map[string]any{"message": map[string]any{"text": map[string]any{"role": "Assistant", "model": "m"}}, "usage": map[string]any{"prompt_tokens": map[string]int{"actual": 100}, "cached_tokens": map[string]int{"Actual": 40}, "completion_tokens": map[string]int{"actual": 25}}})
+		if r[0].body != val || r[0].proof["time"] != ambiguous || r[0].record.SessionID != "s" || !r[1].cacheIncluded || *r[1].record.Usage.Input != 100 || *r[1].record.Usage.CachedInput != 40 {
+			t.Fatal("sqlite container")
+		}
+	})
+	t.Run("MistralVibe", func(t *testing.T) {
+		f := sharedTrials[3]
+		home := sharedHome(t)
+		dir := filepath.Dir(filepath.Join(home, f.path))
+		sharedOK(t, os.MkdirAll(dir, 0700))
+		b := sharedBytes(map[string]any{"session_id": "s", "end_time": ts, "stats": map[string]int{"session_prompt_tokens": 2000, "session_completion_tokens": 3000, "session_cached_tokens": 400}, "config": map[string]any{"active_model": "m"}})
+		sharedOK(t, os.WriteFile(filepath.Join(dir, "meta.json"), b, 0600))
+		e := f.observe(t, home, 1)[0]
+		u := e.record.Usage
+		if u == nil || u.Semantics != "cumulative" || *u.Input != 2000 || *u.CachedInput != 400 || *u.Output != 3000 || e.record.DurationMS != nil || !e.cacheIncluded {
+			t.Fatal("session counters")
+		}
+	})
+}

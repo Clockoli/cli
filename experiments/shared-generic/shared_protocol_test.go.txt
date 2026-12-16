@@ -1,0 +1,288 @@
+package ai
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Clockoli/cli/pkg/ini"
+)
+
+type sharedTrial struct {
+	p                       Parser
+	path, format, container string
+}
+
+func sharedHome(t *testing.T) string {
+	t.Helper()
+	home, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal("temp root")
+	}
+	for _, pair := range os.Environ() {
+		name, _, _ := strings.Cut(pair, "=")
+		if strings.HasPrefix(name, "XDG_") || strings.HasPrefix(name, "WAKATIME_") || strings.HasSuffix(name, "_HOME") || strings.HasSuffix(name, "_DIR") || strings.HasSuffix(name, "_ROOT") || strings.HasSuffix(name, "_PATHS") {
+			t.Setenv(name, "")
+		}
+	}
+	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"} {
+		t.Setenv(k, home)
+	}
+	return home
+}
+
+func sharedOK(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal("unexpected fixture failure")
+	}
+}
+func sharedBytes(v any) []byte {
+	b, e := json.Marshal(v)
+	if e != nil {
+		panic("invalid fixture")
+	}
+	return b
+}
+
+func (f sharedTrial) write(t *testing.T, path string, values []any, appendOnly bool) {
+	t.Helper()
+	sharedOK(t, os.MkdirAll(filepath.Dir(path), 0700))
+	var body []byte
+	switch f.format {
+	case "sqlite":
+		db, e := sql.Open("sqlite", path)
+		sharedOK(t, e)
+		_, e = db.Exec("CREATE TABLE IF NOT EXISTS conversations(conversation_id TEXT PRIMARY KEY,context TEXT,updated_at TEXT)")
+		sharedOK(t, e)
+		_, e = db.Exec("INSERT OR REPLACE INTO conversations VALUES(?,?,?)", "s", string(sharedBytes(map[string]any{f.container: values})), "2025-01-01T00:00:00Z")
+		sharedOK(t, e)
+		sharedOK(t, db.Close())
+		return
+	case "document":
+		if f.container == "" {
+			body = sharedBytes(values)
+		} else {
+			body = sharedBytes(map[string]any{"session_id": "s", f.container: values, "updated_at": "2025-01-01T00:00:00Z"})
+		}
+	case "lines":
+		if appendOnly {
+			values = values[len(values)-1:]
+		}
+		for _, v := range values {
+			body = append(body, sharedBytes(v)...)
+			body = append(body, '\n')
+		}
+	default:
+		t.Fatal("unreviewed fixture format")
+	}
+	flag := os.O_TRUNC
+	if appendOnly && f.format == "lines" {
+		flag = os.O_APPEND
+	}
+	file, e := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|flag, 0600)
+	sharedOK(t, e)
+	_, e = file.Write(body)
+	sharedOK(t, e)
+	sharedOK(t, file.Close())
+}
+
+func TestSharedProtocol(t *testing.T) {
+	for _, f := range sharedTrials {
+		t.Run(f.p.Name(), func(t *testing.T) {
+			home := sharedHome(t)
+			path := filepath.Join(home, f.path)
+			var prior sharedState
+			scan := func(stage string, want int, interrupt bool) []sharedEvidence {
+				t.Helper()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w := sharedWatch{root: home, previous: prior}
+				if interrupt {
+					w.interrupt = cancel
+				}
+				scratch := t.TempDir()
+				start := time.Now()
+				got, e := w.scan(ctx, f.p, scratch)
+				elapsed := time.Since(start).Microseconds()
+				if want < 0 {
+					if e == nil || w.next != nil {
+						t.Fatal("incomplete data committed", stage)
+					}
+					return nil
+				}
+				if e != nil {
+					t.Fatal("unexpected scan failure", stage)
+				}
+				rows, e := sharedDistinct(w.next)
+				sharedOK(t, e)
+				if len(rows) != want || len(w.next) != 1 {
+					t.Fatal("cardinality", stage, len(rows), len(w.next))
+				}
+				if w.changed > 0 {
+					// Use a separate cursor directory so neither side sees a warm SQL cursor.
+					control, e := f.p.Parse(ini.WithResourcesDir(t.Context(), t.TempDir()))
+					sharedOK(t, e)
+					if !reflect.DeepEqual(control, got) {
+						t.Fatal("heartbeat change", stage)
+					}
+				} else if w.decoded != 0 || len(got) != 0 {
+					t.Fatal("unchanged replay")
+				}
+				if stage == "warm" && w.changed != 0 {
+					t.Fatal("unnecessary reparse")
+				}
+				t.Logf("metric %s %d %d %d %d %d %d %d", stage, elapsed, w.guardBytes, w.fileBytes, w.sqlBytes, w.decoded, len(rows), len(got))
+				prior = w.next
+				return rows
+			}
+			// Synthetic boundary tests. The schema here does not assert that this
+			// product normally writes any of these optional fields.
+			atom := func(id string, n int) map[string]any {
+				return map[string]any{"event_id": id, "session_id": "s", "type": "message", "timestamp": "2025-01-01T00:00:00Z", "role": "assistant", "usage": map[string]any{"input_tokens": n, "output_tokens": 1, "cached_input_tokens": 2, "reasoning_output_tokens": 1}}
+			}
+			a := atom("a", 10)
+			b := atom("b", 15)
+			values := []any{a}
+			f.write(t, path, values, false)
+			rows := scan("initial", 1, false)
+			if u := rows[0].record.Usage; u == nil || *u.Input != 10 || *u.CachedInput != 2 || *u.Output != 1 || *u.Reasoning != 1 || u.CacheWrite != nil {
+				t.Fatal("native usage")
+			}
+			if rows[0].proof["duration"] != unavailable || rows[0].record.DurationMS != nil || rows[0].record.Model != "" || rows[0].proof["repository"] != unavailable {
+				t.Fatal("invented fields")
+			}
+			for i := 0; i < 10; i++ {
+				scan("warm", 1, false)
+			}
+			values = append(values, b)
+			f.write(t, path, values, true)
+			scan("interrupted", -1, true)
+			rows = scan("append", 2, false)
+			if *rows[1].record.Usage.Input != 15 {
+				t.Fatal("counter was turned into a delta")
+			}
+			info, err := os.Stat(path)
+			sharedOK(t, err)
+			a = atom("a", 11)
+			values[0] = a
+			f.write(t, path, values, false)
+			sharedOK(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+			rows = scan("edit", 2, false)
+			if *rows[0].record.Usage.Input != 11 {
+				t.Fatal("old revision retained")
+			}
+			c := atom("c", 20)
+			c["turn_id"] = "t"
+			c["parent_session_id"] = "p"
+			c["model"] = "m"
+			values = append(values, c)
+			f.write(t, path, values, true)
+			rows = scan("resume", 3, false)
+			if rows[2].record.SessionID != "s" || rows[2].parent != "p" || rows[2].record.Model != "m" {
+				t.Fatal("lost explicit lineage")
+			}
+			values = append(values, c)
+			f.write(t, path, values, true)
+			scan("duplicate", 3, false)
+			f.write(t, path, append(values, atom("c", 99)), true)
+			scan("conflict", -1, false)
+			if f.format == "sqlite" {
+				db, err := sql.Open("sqlite", path)
+				sharedOK(t, err)
+				_, err = db.Exec("UPDATE conversations SET context=?", "{")
+				sharedOK(t, err)
+				sharedOK(t, db.Close())
+				scan("damaged-row", -1, false)
+			}
+			sharedOK(t, os.WriteFile(path, []byte("{"), 0600))
+			scan("malformed", -1, false)
+			other := filepath.Join(t.TempDir(), "new")
+			f.write(t, other, []any{a, b}, false)
+			sharedOK(t, os.Rename(other, path))
+			scan("replace", 2, false)
+			f.write(t, path, []any{a}, false)
+			scan("truncate", 1, false)
+			if f.format == "lines" {
+				file, e := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+				sharedOK(t, e)
+				_, e = file.Write(sharedBytes(b))
+				sharedOK(t, e)
+				sharedOK(t, file.Close())
+				scan("partial", -1, false)
+			}
+			f.write(t, path, []any{a, b}, false)
+			scan("recover", 2, false)
+			sharedOK(t, os.Remove(path))
+			w := sharedWatch{root: home, previous: prior}
+			_, e := w.scan(t.Context(), f.p, t.TempDir())
+			if e != nil || len(w.next) != 0 {
+				t.Fatal("deleted source carried forward")
+			}
+		})
+	}
+}
+
+func TestSharedEvidencePolicy(t *testing.T) {
+	p := genericAIProvider{tokenCounterMode: genericAICumulativeCounters, inputIncludesCache: true}
+	norm := func(m map[string]any) sharedEvidence { return sharedNormalize(p, m, nil, genericAIEventFromValue(m)) }
+	val := fmt.Sprint(1)
+	for _, m := range []map[string]any{
+		{"type": "tool_result", "message": map[string]any{"role": "user", "content": val}},
+		{"role": "user", "content": val, "synthetic": true},
+		{"title": val, "request": val}, {"role": "system", "content": val},
+		{"role": "user", "content": []any{map[string]any{"type": "tool_result", "text": val}}},
+		{"role": "user", "content": "<system-reminder>" + val + "</system-reminder>"},
+	} {
+		if norm(m).body != "" {
+			t.Fatal("unsafe message projection")
+		}
+	}
+	user := map[string]any{"role": "user", "content": val}
+	if e := norm(user); e.body != val || e.proof["instruction"] != ambiguous {
+		t.Fatal("role alone cannot prove authorship")
+	}
+	user["is_user_input"] = true
+	if norm(user).proof["instruction"] != native {
+		t.Fatal("native flag")
+	}
+	e := norm(map[string]any{"session_prompt_tokens": 9, "session_cached_tokens": 7, "session_completion_tokens": 4})
+	if !e.cacheIncluded || e.record.Usage.Semantics != "cumulative" || *e.record.Usage.Input != 9 {
+		t.Fatal("counter semantics")
+	}
+	for _, v := range []any{-1, 2.5, map[string]any{"approx": 9}} {
+		if norm(map[string]any{"input_tokens": v}).record.Usage != nil {
+			t.Fatal("unverified counter")
+		}
+	}
+	if norm(map[string]any{"total_tokens": 9}).record.Usage != nil {
+		t.Fatal("total used as input")
+	}
+	m := map[string]any{"type": "session", "started_at": 100, "ended_at": 200}
+	if norm(m).record.DurationMS != nil {
+		t.Fatal("session lifetime")
+	}
+	m["type"] = "execution"
+	m["request_id"] = "r"
+	if norm(m).proof["duration"] != derived {
+		t.Fatal("explicit boundaries")
+	}
+	m["duration_ms"] = 1
+	if norm(m).proof["duration"] != ambiguous {
+		t.Fatal("conflicting duration")
+	}
+	m["duration_ms"] = 1.5
+	if norm(m).record.DurationMS != nil {
+		t.Fatal("invalid fractional duration")
+	}
+	if string(sharedBytes(norm(user))) != "{}" {
+		t.Fatal("private evidence escaped")
+	}
+}
