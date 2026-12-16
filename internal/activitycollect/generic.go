@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Clockoli/cli/internal/activitysegment"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/Clockoli/cli/internal/activitysegment"
 	store "github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/pkg/ai"
 )
@@ -151,6 +151,7 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGrant, review bool) (GenericStats, []GenericRequest, error) {
 	stats := GenericStats{Origins: map[string]int{}}
 	var requests []GenericRequest
+	var requestBytes int
 	var sources []ai.GenericSource
 	seen := map[string]bool{}
 	if len(grants) == 0 || len(grants) > 32 {
@@ -160,6 +161,9 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 		list, e := ai.DiscoverGeneric(g)
 		if e != nil {
 			return stats, nil, e
+		}
+		if len(sources)+len(list) > 512 {
+			return stats, nil, store.ErrConflict
 		}
 		sources = append(sources, list...)
 	}
@@ -246,6 +250,10 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 		for _, r := range items {
 			if e = s.VerifyGenericRequest(ctx, r.ID, id, r.Session, r.Turn, r.Body); e != nil {
 				return stats, nil, e
+			}
+			requestBytes += len(r.Body)
+			if len(requests) >= 20000 || requestBytes > 32<<20 {
+				return stats, nil, store.ErrConflict
 			}
 			r.Cursor = old
 			requests = append(requests, r)

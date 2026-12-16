@@ -91,6 +91,15 @@ func TestNativeGenericRestart(t *testing.T) {
 	if a, _ = run(false, 0); a.Unchanged != 3 {
 		t.Fatal(a)
 	}
+	exec("BEGIN IMMEDIATE;UPDATE sessions SET parent_session_id=NULL WHERE id='c'")
+	if _, r := run(false, 0); len(r) != 1 {
+		t.Fatal("uncommitted WAL rows escaped")
+	}
+	exec("ROLLBACK")
+	genericFile(t, path, `{"type":"metadata","protocol_version":"9.9"}`+"\n"+begin)
+	run(true, 0)
+	genericFile(t, path, begin+`{"type":"metadata","protocol_version":"1.10"}`+"\n")
+	run(true, 0)
 	genericFile(t, path, begin+"{")
 	run(true, 0)
 	genericFile(t, path, begin+end)

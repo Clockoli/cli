@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"crypto/md5" // Native Kimi folder convention only. Never an authenticity check.
 	"crypto/sha256"
-
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,7 +48,7 @@ func canonicalNative(path string, dir bool) bool {
 	}
 	real, err := filepath.EvalSymlinks(path)
 	st, e := os.Lstat(path)
-	return err == nil && real == path && e == nil && ((dir && st.IsDir()) || (!dir && st.Mode().IsRegular()))
+	return err == nil && real == path && e == nil && ((dir && st.IsDir()) || (!dir && st.Mode().IsRegular() && singleGenericLink(path, st)))
 }
 func nativeSmall(path string, limit int64) ([]byte, error) {
 	if !canonicalNative(path, false) {
@@ -229,9 +228,11 @@ func DiscoverGeneric(g GenericGrant) ([]GenericSource, error) {
 // physical identity. Never promote role alone or assume a channel is immutable.
 func (g GenericSource) classify(rows []GenericEvent) error {
 	sessions := map[string]bool{}
+	channels := map[string]string{}
 	for _, r := range rows {
 		if r.Table == "sessions" {
 			sessions[r.Session] = true
+			channels[r.Session] = r.Channel
 		}
 	}
 	for i := range rows {
@@ -249,7 +250,7 @@ func (g GenericSource) classify(rows []GenericEvent) error {
 			origin = ChildInput
 		case r.Generated || r.Hidden:
 			origin = GeneratedInput
-		case r.Service:
+		case r.Service || r.Table == "messages" && channels[r.Session] != "":
 			origin = ServiceInput
 		case r.Text != "" && !r.Invalid && !r.At.IsZero():
 			origin = ProbableInput

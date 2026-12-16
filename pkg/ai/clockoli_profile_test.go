@@ -2,7 +2,6 @@ package ai
 
 import (
 	"encoding/json"
-
 	"reflect"
 	"testing"
 )

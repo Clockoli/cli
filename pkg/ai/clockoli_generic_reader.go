@@ -106,7 +106,7 @@ func (g GenericSource) snapshot(ctx context.Context, p genericAIProvider) error 
 	defer tx.Rollback()
 	for _, spec := range []struct{ table, q string }{
 		{"sessions", "SELECT id,parent_session_id,channel FROM sessions ORDER BY id"},
-		{"messages", "SELECT id,session_id,role,CASE WHEN role='user' THEN parts ELSE '[]' END AS parts,model,created_at,is_summary_message FROM messages WHERE role IN ('user','assistant') ORDER BY created_at,id"},
+		{"messages", "SELECT id,session_id,role,CASE WHEN role='user' THEN CASE WHEN length(CAST(parts AS blob))<=10485760 THEN parts END ELSE '[]' END AS parts,model,created_at,is_summary_message FROM messages WHERE role IN ('user','assistant') ORDER BY created_at,id"},
 	} {
 		var count int
 		if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=? AND sql NOT LIKE 'CREATE VIRTUAL%'", spec.table).Scan(&count); e != nil || count != 1 {
@@ -169,6 +169,19 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 			if m["type"] == "ask" {
 				resume = (m["ask"] == "resume_task" || m["ask"] == "resume_completed_task") && m["partial"] != true && !profileBlocked(m)
 				return nil
+			}
+		}
+		// Modern wire files start with a protocol header. A header
+		// anywhere else is neither a new event nor a safe continuation.
+		if g.format == "jsonl" && m["type"] == "metadata" {
+			if pos != 0 || m["message"] != nil {
+				return errGenericObservation
+			}
+			switch m["protocol_version"] {
+			case "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10":
+				return nil
+			default:
+				return errGenericObservation
 			}
 		}
 		if g.format == "jsonl" && field("message.type").str(m) == "" {
@@ -246,13 +259,18 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 				return e
 			}
 			defer f.Close()
-			d := json.NewDecoder(io.LimitReader(f, MaxGenericBytes+1))
+			// Refill only the per-record budget. Decoder lookahead may
+			// include part of the next row, so also check exact offsets.
+			limited := &io.LimitedReader{R: f, N: maxTranscriptLineSize}
+			d := json.NewDecoder(limited)
 			if start, e := d.Token(); e != nil || start != json.Delim('[') {
 				return errGenericObservation
 			}
 			for d.More() {
+				start := d.InputOffset()
+				limited.N = maxTranscriptLineSize
 				var m map[string]any
-				if e = d.Decode(&m); e != nil || m == nil {
+				if e = d.Decode(&m); e != nil || m == nil || d.InputOffset()-start > maxTranscriptLineSize {
 					return errGenericObservation
 				}
 				watch.decode(m)
@@ -260,8 +278,9 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 					return watch.err
 				}
 				pos++
+				limited.N = maxTranscriptLineSize
 			}
-			if end, e := d.Token(); e != nil || end != json.Delim(']') || d.Decode(new(any)) != io.EOF {
+			if end, e := d.Token(); e != nil || end != json.Delim(']') || d.Decode(new(any)) != io.EOF || limited.N == 0 {
 				return errGenericObservation
 			}
 		default:

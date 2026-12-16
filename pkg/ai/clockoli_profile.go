@@ -4,10 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"regexp"
-
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
