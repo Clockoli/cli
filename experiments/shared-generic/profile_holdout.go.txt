@@ -14,8 +14,9 @@ func init() {
 		}},
 	}})
 	trialProfiles = append(trialProfiles, trialProfile{Crush{}, []sourceRule{
-		{Table: "messages", Session: "session_id", Role: "role", Clock: clock{"created_at", seconds}, Rules: []eventRule{
-			{Role: "user", ID: "id", Text: "parts"},
+		{Table: "sessions", Session: "id", Parent: "parent_session_id", Rules: []eventRule{{}}},
+		{Table: "messages", Summary: "is_summary_message", Session: "session_id", Role: "role", Clock: clock{"created_at", seconds}, Rules: []eventRule{
+			{Role: "user", ID: "id", Text: "parts", BlockText: "data.text"},
 			{Role: "assistant", ID: "id", Model: "model"},
 		}},
 	}})

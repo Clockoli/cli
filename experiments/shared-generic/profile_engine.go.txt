@@ -31,6 +31,7 @@ type clock struct {
 	Unit unit
 }
 type sourceRule struct {
+	Parent, Summary           field
 	File, Table, Header       string
 	Folder, Container         bool
 	Session, Role, Kind, Lead field
@@ -38,6 +39,7 @@ type sourceRule struct {
 	Rules                     []eventRule
 }
 type eventRule struct {
+	BlockText                                      field
 	When, Role                                     string
 	ID, Model, Text                                field
 	Begin, End, Interrupt, FirstOnly, QueryWrapper bool
@@ -69,6 +71,7 @@ type counterRule struct {
 
 // TrialEvent stays in process. A candidate is NOT permission to submit a message.
 type TrialEvent struct {
+	Parent                                                        string
 	Agent, Path, Table, Row, Session, ID, Kind, Role, Model, Text string
 	Position                                                      int64
 	At                                                            time.Time
@@ -302,6 +305,10 @@ func (o *trialObserver) observe(path, table, row string, pos int64, m, parent ma
 			}
 			e := TrialEvent{Agent: o.profile.Parser.Name(), Path: path, Table: table, Row: row, Position: pos, Kind: kind, Role: role, At: s.Clock.read(m), ID: r.ID.str(m), Model: r.Model.str(m), Begin: r.Begin, Finish: r.End, Interrupted: r.Interrupt, Facts: map[string]string{"agent": "derived", "position": "derived"}}
 			e.Session = s.Session.str(m)
+			e.Parent = s.Parent.str(m)
+			if v := s.Summary.get(m); v != nil && v != false && v != int64(0) && v != float64(0) {
+				return
+			}
 			if s.Container {
 				owner := s.Session.str(parent)
 				if owner != "" && e.Session != "" && owner != e.Session {
@@ -346,7 +353,24 @@ func (o *trialObserver) observe(path, table, row string, pos int64, m, parent ma
 				e.Facts["model"] = "native"
 			}
 			if !e.Child && !e.Invalid {
-				e.Text = trialText(r.Text.get(m), r.QueryWrapper)
+				v := r.Text.get(m)
+				if r.BlockText != "" {
+					blocks, _ := genericAIDecodedValue(v).([]any)
+					var texts []any
+					for _, block := range blocks {
+						part := sharedObject(block)
+						if part["type"] == "tool_result" || part["type"] == "sub_agent_report" {
+							return
+						}
+						if part["type"] == "text" && !sharedBlocked(part) {
+							if text, ok := r.BlockText.get(part).(string); ok {
+								texts = append(texts, text)
+							}
+						}
+					}
+					v = texts
+				}
+				e.Text = trialText(v, r.QueryWrapper)
 			}
 			if e.Text != "" {
 				e.Facts["text"] = "native"
@@ -366,7 +390,24 @@ func (o *trialObserver) finish() ([]TrialEvent, error) {
 	blocked := map[string]bool{}
 	seen := map[[3]string]TrialEvent{}
 	var result []TrialEvent
+	parents := map[string]string{}
 	for _, e := range o.events {
+		if e.Parent != "" && e.Session != "" {
+			if old := parents[e.Session]; old != "" && old != e.Parent {
+				return nil, sharedIncomplete
+			}
+			parents[e.Session] = e.Parent
+		}
+	}
+	for _, e := range o.events {
+		if parent := parents[e.Session]; parent != "" {
+			e.Child = true
+			e.Text = ""
+			delete(e.Facts, "text")
+			delete(e.Facts, "human")
+			e.Parent = parent
+			e.Facts["parent"] = "session"
+		}
 		if e.ID != "" && e.Session != "" {
 			k := [3]string{e.Session, e.Kind, e.ID}
 			if old, ok := seen[k]; ok {

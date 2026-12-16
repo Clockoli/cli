@@ -34,17 +34,17 @@ func TestTrialCrush(t *testing.T) {
 	db, err := sql.Open("sqlite", filepath.Join(home, "crush", "crush.db"))
 	sharedOK(t, err)
 	_, err = db.Exec(`CREATE TABLE messages(id TEXT PRIMARY KEY,session_id TEXT,role TEXT,parts TEXT,model TEXT,created_at INTEGER);
- CREATE TABLE sessions(id TEXT PRIMARY KEY,prompt_tokens INTEGER,completion_tokens INTEGER);
- INSERT INTO sessions VALUES('s',5000,0);
- INSERT INTO messages VALUES('u','s','user','[{"type":"text","data":{"text":"x"}}]',NULL,1776162400),('a','s','assistant','[]','m',1776162401)`)
+ CREATE TABLE sessions(id TEXT PRIMARY KEY,parent_session_id TEXT,prompt_tokens INTEGER,completion_tokens INTEGER);
+ INSERT INTO sessions VALUES('s',NULL,5000,0),('sub','s',1000,0);
+ INSERT INTO messages VALUES('u','s','user','[{"type":"text","data":{"text":"x"}}]',NULL,1776162400),('w','sub','user','[{"type":"text","data":{"text":"x"}}]',NULL,1776162401),('a','s','assistant','[]','m',1776162401)`)
 	sharedOK(t, err)
 	sharedOK(t, db.Close())
 	r, err := ObserveTrial(t.Context(), home, t.TempDir(), Crush{}.Name())
 	sharedOK(t, err)
-	if len(r) != 2 || r[0].Session != "s" || r[0].At.IsZero() || r[0].ID != "u" || r[1].Model != "m" || r[1].Usage != nil {
+	if len(r) != 5 || !r[1].Child || r[1].Parent != "s" || r[1].Text != "" || r[0].Session != "s" || r[0].At.IsZero() || r[0].ID != "u" || r[2].Model != "m" || r[2].Usage != nil {
 		t.Fatal("SQL identity or context leak")
 	}
-	if r[0].Text != "" {
-		t.Fatal("nested data.text requires a block selector")
+	if r[0].Text != "x" {
+		t.Fatal("nested data.text")
 	}
 }
