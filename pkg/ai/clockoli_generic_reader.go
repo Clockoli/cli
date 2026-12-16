@@ -45,7 +45,7 @@ func (g GenericSource) image(ctx context.Context) (ClockoliJSONLCursor, int64, e
 		if !canonicalNative(p, false) || ctx.Err() != nil {
 			return c, n, errGenericObservation
 		}
-		f, e := os.Open(p)
+		f, e := openClockoliSource(p)
 		if e != nil {
 			return c, n, errGenericObservation
 		}
@@ -73,7 +73,7 @@ func (g GenericSource) image(ctx context.Context) (ClockoliJSONLCursor, int64, e
 	return c, n, nil
 }
 func (g GenericSource) snapshot(ctx context.Context, p genericAIProvider) error {
-	f, e := os.Open(g.path)
+	f, e := openClockoliSource(g.path)
 	if e != nil {
 		return e
 	}
@@ -254,7 +254,7 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 			if !p.fileNames["ui_messages.json"] {
 				return errGenericObservation
 			}
-			f, e := os.Open(g.path)
+			f, e := openClockoliSource(g.path)
 			if e != nil {
 				return e
 			}

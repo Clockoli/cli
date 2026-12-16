@@ -70,7 +70,7 @@ func readLocalHermesDirectTextBudgetCurated(ctx context.Context, path string, af
 			return nil, err
 		}
 	}
-	fh, err := os.Open(path)
+	fh, err := openClockoliSource(path)
 	if err != nil {
 		return nil, errors.New("open Hermes source failed")
 	}
@@ -109,6 +109,14 @@ func readLocalHermesDirectTextBudgetCurated(ctx context.Context, path string, af
 	if err = stable(); err != nil {
 		return nil, err
 	}
+	// The hook simulates rotation after pinning the source and before
+	// opening the SQLite reader (which may deny delete sharing).
+	if afterOpen != nil {
+		afterOpen()
+		if err = stable(); err != nil {
+			return nil, err
+		}
+	}
 	db, err := openAISQLiteDB(ctx, path)
 	if err != nil {
 		return nil, errors.New("open Hermes database failed")
@@ -119,9 +127,7 @@ func readLocalHermesDirectTextBudgetCurated(ctx context.Context, path string, af
 		return nil, err
 	}
 	defer conn.Close()
-	if afterOpen != nil {
-		afterOpen()
-	}
+
 	check := func() error {
 		return conn.Raw(func(driverConn any) error { return openCodeSQLiteOpenedMainFileMatches(driverConn, identity) })
 	}

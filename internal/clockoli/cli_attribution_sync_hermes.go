@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/internal/activitycollect"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -77,12 +79,20 @@ func hermesInputPhysicalStamp(path string) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	for _, file := range state {
+	for i, file := range state {
 		if !file.exists {
 			fmt.Fprint(h, "absent;")
 			continue
 		}
 		fmt.Fprintf(h, "%d:%d;", file.info.Size(), file.info.ModTime().UnixNano())
+		if runtime.GOOS == "windows" {
+			v, ok := activitycollect.PhysicalFileVersion(path + [...]string{"", "-wal", "-journal"}[i])
+			if !ok {
+				return "", errAutomaticHermesSeal
+			}
+			fmt.Fprint(h, v)
+			continue
+		}
 		v := reflect.ValueOf(file.info.Sys())
 		if v.Kind() == reflect.Pointer && !v.IsNil() {
 			v = v.Elem()

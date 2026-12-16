@@ -52,7 +52,7 @@ func streamLocalHermesSnapshotWithInfo(ctx context.Context, path string, info fu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fh, err := os.Open(path)
+	fh, err := openClockoliSource(path)
 	if err != nil {
 		return err
 	}
@@ -152,7 +152,7 @@ func streamLocalHermesSnapshotWithInfo(ctx context.Context, path string, info fu
 func localHermesPhysicalStamp(path string) (string, error) {
 	h := sha256.New()
 	for _, name := range []string{path, path + "-wal"} {
-		f, err := os.Open(name)
+		f, err := openClockoliSource(name)
 		if os.IsNotExist(err) && name != path {
 			fmt.Fprint(h, "absent;")
 			continue
@@ -189,6 +189,17 @@ func localHermesPhysicalStamp(path string) (string, error) {
 				}
 			}
 			if !changeClock {
+				if change, ok := clockoliChangeClock(f, st); ok {
+					id, e := clockoliJSONLFileID(f, st)
+					if e != nil || id == "" {
+						f.Close()
+						return "", ErrLocalHermesSnapshotChanged
+					}
+					fmt.Fprintf(h, "id=%s;change=%s;", id, change)
+					changeClock = true
+				}
+			}
+			if !changeClock {
 				// An mtime-restored in-place WAL edit is invisible to size and
 				// creation time. Keep collection available but disable the cache.
 				_ = f.Close()
@@ -214,7 +225,7 @@ func ProbeLocalHermesPhysicalSnapshot(ctx context.Context, path string) (string,
 	if err != nil {
 		return "", err
 	}
-	f, err := os.Open(path)
+	f, err := openClockoliSource(path)
 	if err != nil {
 		return "", err
 	}

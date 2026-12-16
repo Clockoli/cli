@@ -102,6 +102,9 @@ func TestOpenCodeDirectUserTextWALSnapshotAndReplacement(t *testing.T) {
 	if err != nil || later.Text[key] != "after" || later.Read.Cursor != read.Cursor {
 		t.Fatalf("WAL update or cursor: %v", err)
 	}
+	if e := db.Close(); e != nil {
+		t.Fatal(e)
+	}
 	_, _, err = readLocalOpenCodeSQLiteSnapshot(context.Background(), source, true, nil, nil, nil, func() {
 		replacement := filepath.Join(t.TempDir(), "replacement.db")
 		content, e := os.ReadFile(source.Path)

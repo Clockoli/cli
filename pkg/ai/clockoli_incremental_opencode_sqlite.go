@@ -116,7 +116,7 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 	// Keep a handle to the exact main database file before SQLite resolves its
 	// pathname. WAL pages belong to the pinned transaction; only main-file
 	// identity, size and mtime are stability metadata, never a content hash.
-	fh, err := os.Open(source.Path)
+	fh, err := openClockoliSource(source.Path)
 	if err != nil {
 		return fail()
 	}
@@ -503,6 +503,11 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 		return fail()
 	}
 	if tx.Commit() != nil {
+		return fail()
+	}
+	// Release SQLite's own non-share-delete handle before the final
+	// identity check. The independent physical handle remains pinned.
+	if conn.Close() != nil || db.Close() != nil {
 		return fail()
 	}
 	if afterRead != nil {

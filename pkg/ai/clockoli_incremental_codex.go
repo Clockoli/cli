@@ -197,7 +197,7 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 
 	// The first line is a bounded metadata peek, never part of the cursor.
 	// Resume reads still need the native session and fork creation boundary.
-	fh, err := os.Open(source.Path)
+	fh, err := openClockoliSource(source.Path)
 	if err != nil {
 		return out, errors.New("open Codex source failed")
 	}
@@ -406,7 +406,7 @@ func ReadCodexCommittedPage(ctx context.Context, source LocalActivitySource, cur
 		return LocalActivityRead{}, errors.New("invalid committed Codex range")
 	}
 	b := defaultClockoliJSONLBudget()
-	if f, e := os.Open(source.Path); e == nil {
+	if f, e := openClockoliSource(source.Path); e == nil {
 		defer f.Close()
 		if idx := IndexedCodex(f, true); idx != nil && idx.info.Size() == through {
 			return readLocalCodexSourceWithReaderAndBudget(ctx, source, cursor, func(ctx context.Context, _ string, prev ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {

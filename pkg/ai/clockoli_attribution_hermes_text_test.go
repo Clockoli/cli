@@ -319,6 +319,9 @@ func TestHermesTextAbsentSchemaAndReplacement(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO messages VALUES (1,'s','user',1795626000,'private','steer',NULL,0)`); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	old := filepath.Join(t.TempDir(), "old")
 	rows, err := readLocalHermesDirectText(context.Background(), path, func() {
 		if e := os.Rename(path, old); e != nil {
