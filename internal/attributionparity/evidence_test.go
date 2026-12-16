@@ -223,3 +223,25 @@ func TestCodexSecondaryMessageDoesNotEraseVerifiedSubject(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexRecheckBeforePreviousDecisionRematerializes(t *testing.T) {
+	const topic = "Check warehouse inventory timestamps and validate shipment reconciliation."
+	h := ContinuationContext{Tasks: map[string]string{"a": "task"}}
+	tasks := map[string]any{"task": map[string]any{"canonical_url": "https://github.com/org/waterway/issues/9"}}
+	rows := map[string]activity{}
+	groups := map[string]string{}
+	for i, msg := range []string{topic, topic + " Not yet confirmed.", "Remove this label.", topic} {
+		id := string(rune('a' + i))
+		turn := []string{"one", "two", "two", "three"}[i]
+		groups[id] = "team"
+		rows[id] = activity{Alias: id, Agent: "codex", Logical: "project", Status: "completed", Turn: sql.NullString{Valid: true, String: turn},
+			UTC: "2026-06-17T12:0" + string(rune('0'+i)) + ":00Z", Repository: sql.NullString{Valid: true, String: "org/waterway"}, Chunks: `["` + msg + `"]`}
+	}
+	offers := map[string]map[string]any{}
+	result := map[string]continuationEvidence{}
+	carryVerified(h, groups, rows, offers, tasks, nil, result)
+	admitWork(rows, offers, tasks, result)
+	if result["d"].task != "task" || result["d"].previous != "Prior linked task task: "+topic || len(offers["c"]) != 0 {
+		t.Fatal("only the still-verified earlier work may supply context")
+	}
+}

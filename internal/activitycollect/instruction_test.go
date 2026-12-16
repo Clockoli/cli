@@ -26,20 +26,24 @@ func TestCodexLifetimeFromVerifiedSourceOrder(t *testing.T) {
 		{SessionID: "s", Kind: "token_count", Offset: 4, Timestamp: time.UnixMilli(400)},
 		{SessionID: "s", TurnID: "t", Kind: "task_complete", Offset: 5, Timestamp: time.UnixMilli(590), DurationMS: &d}}
 	linked := map[string]string{s.ScopedID("observation", id, "3", "message", "user"): s.ScopedID("session", "codex", "s")}
-	got := codexSpans(s, id, linked, records)
-	if len(got) != 1 || got[0].Start != 110 || got[0].End != 590 || got[0].First != 1 || got[0].Last != 5 {
+	got, unallocated := codexSpans(s, id, linked, records)
+	if len(unallocated) != 0 || len(got) != 1 || got[0].Start != 110 || got[0].End != 590 || got[0].First != 1 || got[0].Last != 5 {
 		t.Fatal(got)
 	}
-	if len(codexSpans(s, id, linked, records[:4])) != 0 {
+	if spans, extra := codexSpans(s, id, linked, records[:4]); len(spans) != 0 || len(extra) != 0 {
 		t.Fatal("running")
 	}
 	records[4].Kind = "turn_aborted"
-	if len(codexSpans(s, id, linked, records)) != 0 {
+	if spans, extra := codexSpans(s, id, linked, records); len(spans) != 0 || len(extra) != 0 {
 		t.Fatal("aborted")
 	}
 	records[4].Kind = "task_complete"
 	records[1].ContextOnly = false
-	if len(codexSpans(s, id, linked, records)) != 0 {
-		t.Fatal("two independent users")
+	if spans, extra := codexSpans(s, id, linked, records); len(spans) != 0 || len(extra) != 1 || linked[extra[0]] == "" {
+		t.Fatal("expected a linked completion without a per-user allocation")
+	}
+	linked[s.ScopedID("observation", id, "2", "message", "user")] = s.ScopedID("session", "codex", "s")
+	if spans, extra := codexSpans(s, id, linked, records); len(spans) != 0 || len(extra) != 2 || extra[0] == extra[1] {
+		t.Fatal("lost one of two verified messages")
 	}
 }

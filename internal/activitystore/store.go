@@ -1480,8 +1480,10 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
         JOIN sources s ON s.source_id=d.source_id AND s.generation=d.source_generation
         AND s.source_identity=d.source_identity `+verifiedWorkCursor+`
         WHERE d.source_id=?3 AND d.source_status='complete' AND d.source_offset=d.source_size
-        AND EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
+        AND (EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
           AND i.evidence_id=d.evidence_id AND i.basis IN ('native-turn','event-turn') AND i.last_offset<d.source_offset)
+          OR EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
+            AND a.fingerprint=s.fingerprint AND a.size=s.offset))
         ON CONFLICT(decision_id) DO UPDATE SET fingerprint=excluded.fingerprint,size=excluded.size`, b.Source.Fingerprint, b.Source.Offset, b.Source.ID)
 		if e != nil {
 			return errors.New("activitystore: append proof failed")

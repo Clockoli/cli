@@ -187,16 +187,16 @@ type InstructionSpan struct {
 	Start, End, First, Last int64
 }
 
-func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan) error {
-	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil)
+func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated ...string) error {
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated)
 }
 func (s *Store) SaveWindowSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions ...HermesSessionProof) error {
 	if requests == nil {
 		return ErrConflict
 	}
-	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil)
 }
-func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof) error {
+func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof, unallocated []string) error {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -205,6 +205,21 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 	var harness string
 	if e = tx.QueryRowContext(ctx, "SELECT harness FROM sources WHERE source_id=? AND status='complete' AND generation=? AND source_size=? AND offset=? AND fingerprint=? AND source_identity=?", id, cursor.Generation, cursor.SourceSize, cursor.Offset, cursor.Fingerprint, cursor.SourceIdentity).Scan(&harness); e != nil {
 		return ErrConflict
+	}
+	// A completed multi-message turn has no per-message duration. Bind
+	// only the existing links to the authenticated prefix, without a span.
+	for _, ev := range unallocated {
+		if harness != "codex" || cursor.Offset != cursor.SourceSize || !digest(ev) {
+			return ErrConflict
+		}
+		if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO codex_append_proofs(decision_id,fingerprint,size)
+ SELECT d.id,s.fingerprint,s.offset FROM reconciliation_decisions d
+ JOIN sources s ON s.source_id=d.source_id AND s.generation=d.source_generation
+ AND s.source_identity=d.source_identity `+exactLinkSource+`
+ WHERE d.source_id=? AND d.evidence_id=? AND d.outcome='linked'
+ AND EXISTS(SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id)`, id, ev); e != nil {
+			return e
+		}
 	}
 	// One verified pass covers all current links for this source.
 	if requests != nil {

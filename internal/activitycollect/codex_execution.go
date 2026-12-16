@@ -55,13 +55,13 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 	if prev.PrefixSHA256 != cursor.Fingerprint {
 		return activitystore.ErrConflict
 	}
-	spans := codexSpans(store, id, linked, records)
+	spans, unallocated := codexSpans(store, id, linked, records)
 	if err := bindResponses(store, spans, records, responses); err != nil {
 		return err
 	}
-	return store.SaveInstructionSpans(ctx, id, cursor, spans)
+	return store.SaveInstructionSpans(ctx, id, cursor, spans, unallocated...)
 }
-func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) []activitystore.InstructionSpan {
+func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) ([]activitystore.InstructionSpan, []string) {
 	var events []activitysegment.Event
 	for _, r := range records {
 		events = append(events, activitysegment.Event{SourceID: id, SessionID: r.SessionID, Kind: r.Kind, Role: r.Role, TurnID: r.TurnID})
@@ -69,10 +69,11 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 	type run struct {
 		start, at, first int64
 		users            int
-		evidence         string
+		evidence         []string
 	}
 	turns := map[string]*run{}
 	var out []activitystore.InstructionSpan
+	var unallocated []string
 	for i, event := range activitysegment.Codex(events) {
 		r := records[i]
 		if event.Status != "complete" || r.SessionID == "" || r.OwnerID != "" && r.OwnerID != r.SessionID {
@@ -91,15 +92,21 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			a.users++
 			ev := store.ScopedID("observation", id, strconv.FormatInt(r.Offset, 10), "message", "user")
 			if linked[ev] == store.ScopedID("session", "codex", r.SessionID) {
-				a.evidence = ev
+				a.evidence = append(a.evidence, ev)
 				a.at = r.Timestamp.UnixMilli()
 			}
 		}
-		if r.Kind != "task_complete" || a.users != 1 || a.evidence == "" {
+		if r.Kind != "task_complete" || len(a.evidence) == 0 {
 			continue
 		}
 		end := r.Timestamp.UnixMilli()
 		if a.start <= 0 || a.at < a.start || end < a.at {
+			continue
+		}
+		if a.users > 1 {
+			// Native completion seals the linked instructions. It cannot
+			// allocate the whole turn to any one of them.
+			unallocated = append(unallocated, a.evidence...)
 			continue
 		}
 		basis := "event-turn"
@@ -111,9 +118,9 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			a.start = end - *d
 			basis = "native-turn"
 		}
-		out = append(out, activitystore.InstructionSpan{Evidence: a.evidence, Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
+		out = append(out, activitystore.InstructionSpan{Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
 	}
-	return out
+	return out, unallocated
 }
 
 // A response must be physically inside its own completed turn. Never

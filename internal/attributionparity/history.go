@@ -217,11 +217,17 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 		// Do not use an unlinked addition as context, or let it silently
 		// discard a verified subject for the next independent request.
 		last := state.last
+		// On a growing file the latest decision may still be awaiting
+		// replay. Only a currently verified link can supply the context.
+		verified := state.anchor
+		if anchors[last.Alias] == task {
+			verified = last
+		}
 		if confirmed == "" && r.Agent == "codex" && r.Turn.Valid && r.Turn.String != "" && r.Turn == last.Turn &&
-			anchors[last.Alias] == task && r.Repository.Valid && r.Repository == last.Repository && r.Branch == last.Branch &&
+			anchors[verified.Alias] == task && r.Repository.Valid && r.Repository == last.Repository && r.Branch == last.Branch &&
 			!changedSubject(s) && !realSwitch.MatchString(s) && !personalWork.MatchString(s) &&
 			!differentTarget(r, info["canonical_url"].(string)) && len(referencedTasks(r, tasks)) == 0 {
-			states[key] = conversation{anchor: last, last: last, subject: last, task: task, interrupted: true}
+			states[key] = conversation{anchor: verified, last: verified, subject: verified, task: task, interrupted: true}
 			delete(fallback, key)
 			continue
 		}

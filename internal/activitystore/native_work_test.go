@@ -763,3 +763,52 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletedCodexLinkWithoutAllocation(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	d := p.Decisions[0]
+	identity := s.ScopedID("id", "file")
+	if _, e := s.db.Exec("UPDATE sources SET harness='codex',source_identity=?; UPDATE observations SET role='user'", identity); e != nil {
+		t.Fatal(e)
+	}
+	c, _, _ := s.Cursor(ctx, source)
+	d.SourceCursor = c
+	p.SourceCursor = c
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	p.Decisions = []ReconciliationDecision{d}
+	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
+		t.Fatal(e)
+	}
+	// A verified native completion is known for this message, but the
+	// enclosing turn also has another user. No resource claim is safe.
+	if err := s.SaveInstructionSpans(ctx, source, c, nil, d.EvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"first", "next", "unverified"} {
+		next := c
+		next.Offset += 77
+		next.SourceSize = next.Offset
+		next.Fingerprint = s.ScopedID("prefix", label)
+		b := Batch{Source: Source{ID: source, Harness: "codex", Type: "jsonl", CursorState: next}, Expected: &c, Outcome: ScanOutcome{Status: "complete"}}
+		apply := s.ApplyVerifiedCodexAppend
+		if label == "unverified" {
+			apply = s.Apply
+		}
+		if err := apply(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReplaceIndexedActivities(ctx, source, next, []IndexedActivity{{ID: s.ScopedID("index", label), Text: "changed file prefix"}}); err != nil {
+			t.Fatal(err)
+		}
+		links, err := s.LinkedRequests(ctx, source, next.Generation, 0, 2000)
+		if err != nil || (links[d.EvidenceID] != "") != (label != "unverified") {
+			t.Fatal(label, "wrong decision lifetime", err)
+		}
+		var n int
+		if err := s.db.QueryRow("select count(*) from instruction_spans").Scan(&n); err != nil || n != 0 {
+			t.Fatal("invented execution")
+		}
+		c = next
+	}
+}

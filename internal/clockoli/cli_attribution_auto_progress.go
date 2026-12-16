@@ -157,7 +157,7 @@ func automaticInventory(ctx context.Context, root string, scope any, allowed map
 					return nil, e
 				}
 				if linked && harness == "codex" {
-					body = append(body, "verified-conversation-v2"...)
+					body = append(body, "verified-conversation-v3"...)
 				} else if linked {
 					body = append(body, "verified-conversation-v1"...)
 				}
