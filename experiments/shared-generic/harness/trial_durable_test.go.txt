@@ -1,0 +1,223 @@
+package clockoli
+
+import (
+	"context"
+	"fmt"
+	store "github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func durableSource(home string, sql bool) trialSource {
+	if sql {
+		return trialSource{home, filepath.Join(home, "crush/crush.db"), ai.Crush{}.Name(), "trial-crush", "sqlite", "beta", true}
+	}
+	return trialSource{home, filepath.Join(home, ".kimi/sessions/work/demo/wire.jsonl"), ai.Kimi{}.Name(), "trial-kimi", "jsonl", "alpha", true}
+}
+
+// Only invoked as a child using a fresh fixture directory and a random
+// private marker. Kill the process after SQL writes, before SQLite COMMIT.
+func TestProfileChild(t *testing.T) {
+	marker := os.Getenv("CLOCKOLI_PROFILE_CHILD")
+	if marker == "" {
+		t.Skip("subprocess helper")
+	}
+	home := os.Getenv("HOME")
+	b, err := os.ReadFile(filepath.Join(home, "trial.marker"))
+	if err != nil || string(b) != marker {
+		t.Fatal("not a fixture")
+	}
+	s := trialOpen(t, filepath.Join(home, "metadata"))
+	defer s.Close()
+	ctx := t.Context()
+	if os.Getenv("TRIAL_STOP") == "yes" {
+		ctx = context.WithValue(ctx, store.TrialCommitProbe{}, func() { os.Exit(74) })
+	}
+	_, mode, e := trialRead(ctx, s, durableSource(home, os.Getenv("TRIAL_SQL") == "true"), t.TempDir(), nil)
+	trialOK(t, e)
+	if mode != os.Getenv("TRIAL_MODE") {
+		t.Fatal("mode", mode)
+	}
+}
+func TestProfileDurability(t *testing.T) {
+	for _, sqlMode := range []bool{false, true} {
+		t.Run(map[bool]string{false: "jsonl", true: "sqlite"}[sqlMode], func(t *testing.T) {
+			ctx := t.Context()
+			h := trialHome(t)
+			dir := filepath.Join(h, "metadata")
+			src := durableSource(h, sqlMode)
+			key := filepath.Base(t.TempDir()) + filepath.Base(h)
+			fixtureFile(t, filepath.Join(h, "trial.marker"), key)
+			worker := func(mode string, kill bool) {
+				bin, e := os.Executable()
+				trialOK(t, e)
+				cmd := exec.CommandContext(ctx, bin, "-test.run=^TestProfileChild$")
+				cmd.Dir = h
+				cmd.Env = append(os.Environ(), "CLOCKOLI_PROFILE_CHILD="+key, "TRIAL_SQL="+fmt.Sprint(sqlMode), "TRIAL_MODE="+mode)
+				if kill {
+					cmd.Env = append(cmd.Env, "TRIAL_STOP=yes")
+				}
+				b, err := cmd.CombinedOutput()
+				if kill && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 74 {
+					return
+				}
+				if kill || err != nil {
+					t.Fatalf("worker %s failed %v %s", mode, err, b)
+				}
+			}
+			check := func(n int64) store.CursorState {
+				s := trialOpen(t, dir)
+				defer s.Close()
+				summary, e := s.Summary(ctx)
+				trialOK(t, e)
+				obs, use := 3*n, n
+				if sqlMode {
+					obs, use = n+2, 0
+				}
+				if n == 0 {
+					obs = 0
+				}
+				if summary.Observations != obs || summary.UsageEvents != use {
+					t.Fatalf("observed %d/%d expected %d/%d", summary.Observations, summary.UsageEvents, obs, use)
+				}
+				id, e := s.SourceID(src.harness, src.format, src.path)
+				trialOK(t, e)
+				c, ok, e := s.Cursor(ctx, id)
+				trialOK(t, e)
+				if !ok || c.Status != "complete" {
+					t.Fatal("cursor")
+				}
+				return c
+			}
+			const sec = 1776162400
+			first := wireTrial(sec, "A", "x")
+			second := wireTrial(sec+60, "B", "y")
+			third := wireTrial(sec+120, "C", "z")
+			change := func(i int, body string) {}
+			trim := func() {}
+			closeSource := func() {}
+			create := func() {}
+			appendMode := "append"
+			if sqlMode {
+				appendMode = "full"
+				db := trialSQL(t, src.path)
+				change = func(i int, body string) { trialSQLPut(t, db, fmt.Sprint(i), "main", body, sec+int64(i)) }
+				trim = func() { _, e := db.Exec("DELETE FROM messages WHERE id<>'1'"); trialOK(t, e) }
+				closeSource = func() { trialOK(t, db.Close()) }
+				create = func() { db = trialSQL(t, src.path); change(1, "A") }
+				change(1, "A")
+			} else {
+				create = func() { fixtureFile(t, src.path, first) }
+				create()
+				change = func(i int, body string) {
+					if i == 1 {
+						fixtureFile(t, src.path, wireTrial(sec, body, "x")+second+third)
+						return
+					}
+					f, err := os.OpenFile(src.path, os.O_APPEND|os.O_WRONLY, 0600)
+					trialOK(t, err)
+					_, err = f.WriteString(map[int]string{2: second, 3: third}[i])
+					trialOK(t, err)
+					trialOK(t, f.Close())
+				}
+				trim = func() { fixtureFile(t, src.path, first) }
+			}
+			worker("full", false)
+			before := check(1)
+			worker("unchanged", false)
+			change(2, "B")
+			worker(appendMode, true)
+			if check(1) != before {
+				t.Fatal("uncommitted cursor after process exit")
+			}
+			worker(appendMode, false)
+			two := check(2)
+			worker("unchanged", false)
+			if before == two {
+				t.Fatal("lost append")
+			}
+			if !sqlMode {
+				f, e := os.OpenFile(src.path, os.O_WRONLY|os.O_APPEND, 0600)
+				trialOK(t, e)
+				_, e = f.WriteString("{")
+				trialOK(t, e)
+				trialOK(t, f.Close())
+				s := trialOpen(t, dir)
+				_, _, e = trialRead(ctx, s, src, t.TempDir(), nil)
+				s.Close()
+				if e == nil || check(2) != two {
+					t.Fatal("partial tail")
+				}
+				trialOK(t, os.Truncate(src.path, two.Offset))
+			}
+			// An independent writer commits between observation and validation.
+			change(3, "C")
+			s := trialOpen(t, dir)
+			_, _, e := trialRead(ctx, s, src, t.TempDir(), func() { change(1, "D") })
+			s.Close()
+			if e == nil || check(2) != two {
+				t.Fatal("concurrent edit committed")
+			}
+			worker("full", false)
+			edited := check(3)
+			st, e := os.Stat(src.path)
+			trialOK(t, e)
+			change(1, "E")
+			trialOK(t, os.Chtimes(src.path, st.ModTime(), st.ModTime()))
+			worker("full", false)
+			if check(3) == edited {
+				t.Fatal("same-size change")
+			}
+			trim()
+			worker("full", false)
+			short := check(1)
+			closeSource()
+			trialOK(t, os.Rename(src.path, src.path+".previous"))
+			create()
+			worker("full", false)
+			if check(1) == short {
+				t.Fatal("replacement")
+			}
+			worker("unchanged", false)
+			closeSource()
+			trialOK(t, os.Remove(src.path))
+			s = trialOpen(t, dir)
+			if _, _, e = trialRead(ctx, s, src, t.TempDir(), nil); e == nil {
+				t.Fatal("missing source")
+			}
+			s.Close()
+			check(1)
+			s = trialOpen(t, dir)
+			trialOK(t, trialDelete(ctx, s, src))
+			s.Close()
+			check(0)
+		})
+	}
+}
+func TestProfileUnverifiedOrigin(t *testing.T) {
+	h := trialHome(t)
+	src := durableSource(h, false)
+	src.interactive = false
+	fixtureFile(t, src.path, wireTrial(1776162400, "A", "x"))
+	s := trialOpen(t, filepath.Join(h, "metadata"))
+	defer s.Close()
+	rows, _, err := trialRead(t.Context(), s, src, t.TempDir(), nil)
+	trialOK(t, err)
+	if len(rows) != 0 {
+		t.Fatal("unverified channel")
+	}
+	data, err := os.ReadFile(src.path)
+	trialOK(t, err)
+	fixtureFile(t, src.path, strings.Replace(string(data), "TurnEnd", "Other", 1))
+	_, _, err = trialRead(t.Context(), s, src, t.TempDir(), nil)
+	trialOK(t, err)
+	summary, err := s.Summary(t.Context())
+	trialOK(t, err)
+	if summary.UsageEvents != 0 {
+		t.Fatal("open interval")
+	}
+}

@@ -1,0 +1,253 @@
+package clockoli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"github.com/Clockoli/cli/internal/activitysegment"
+	store "github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// This bridge is test-only. The synthetic producer independently attests
+// the input channel. Neither task labels nor expected results enter it.
+type trialSource struct {
+	root, path, parser, harness, format, project string
+	interactive                                  bool
+}
+type trialRequest struct {
+	event                                  ai.TrialEvent
+	id, source, session, turn, agent, repo string
+	cursor                                 store.CursorState
+}
+
+func trialOK(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+}
+func trialHome(t *testing.T) string {
+	dir, e := filepath.EvalSymlinks(t.TempDir())
+	trialOK(t, e)
+	for _, pair := range os.Environ() {
+		k, _, _ := strings.Cut(pair, "=")
+		if strings.HasSuffix(k, "_HOME") || strings.HasSuffix(k, "_DIR") || strings.HasPrefix(k, "XDG_") || strings.HasPrefix(k, "WAKATIME_") {
+			t.Setenv(k, "")
+		}
+	}
+	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"} {
+		t.Setenv(k, dir)
+	}
+	t.Setenv("CRUSH_DATA_DIR", filepath.Join(dir, "crush"))
+	return dir
+}
+func trialOpen(t *testing.T, dir string) *store.Store {
+	s, e := store.Open(t.Context(), store.Options{ConfigDir: dir})
+	trialOK(t, e)
+	return s
+}
+func trialProof(s *store.Store, id string, c store.CursorState) string {
+	return s.ScopedID("trial-closed-v1", id, c.SourceIdentity, c.Fingerprint, strconv.FormatInt(c.Offset, 10), strconv.FormatInt(c.Generation, 10))
+}
+func trialKey(s *store.Store, source, session string, r ai.TrialEvent) string {
+	key := "position:" + r.Coordinate()
+	if r.ID != "" {
+		key = "native:" + r.Kind + ":" + r.ID
+	}
+	return s.ScopedID("trial-observation", source, session, key)
+}
+func trialRead(ctx context.Context, s *store.Store, f trialSource, scratch string, beforeCommit func()) ([]trialRequest, string, error) {
+	id, err := s.SourceID(f.harness, f.format, f.path)
+	if err != nil {
+		return nil, "", err
+	}
+	old, found, err := s.Cursor(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	clean, err := filepath.EvalSymlinks(f.path)
+	if err != nil || clean != f.path || !strings.HasPrefix(clean, f.root+string(os.PathSeparator)) {
+		return nil, "", errors.New("source unavailable")
+	}
+	version, err := ai.TrialVersion(f.path)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := os.Stat(f.path)
+	if err != nil {
+		return nil, "", err
+	}
+	cur := store.CursorState{Status: "complete", Offset: st.Size(), SourceSize: st.Size(), Generation: old.Generation + 1, SourceIdentity: s.ScopedID("physical", id, version), Fingerprint: s.ScopedID("version", id, version)}
+	var rows []ai.TrialEvent
+	var safe bool
+	mode := "full"
+	wire := f.harness == "trial-kimi"
+	if found && old.Status == "complete" {
+		safe, err = s.VerifiedSourceVersion(ctx, id, old, trialProof(s, id, old))
+		if err != nil {
+			return nil, "", err
+		}
+		if safe && !wire && cur.Fingerprint == old.Fingerprint {
+			return nil, "unchanged", nil
+		}
+	}
+	if wire {
+		previous := ai.ClockoliJSONLCursor{}
+		if safe {
+			previous = ai.ClockoliJSONLCursor{Offset: old.Offset, SourceSize: old.SourceSize, SourceID: old.SourceIdentity, PrefixSHA256: old.Fingerprint}
+		}
+		if safe {
+			var res ai.ClockoliJSONLReadResult
+			rows, res, err = ai.TrialSuffix(ctx, f.root, f.path, f.parser, previous)
+			if err != nil {
+				return nil, "", err
+			}
+			if !res.Reset {
+				if res.Cursor.Offset == old.Offset {
+					return nil, "unchanged", nil
+				}
+				cur.Generation = old.Generation
+				cur.SourceIdentity = res.Cursor.SourceID
+				cur.Fingerprint = res.Cursor.PrefixSHA256
+				mode = "append"
+				for _, r := range rows {
+					if r.ID == "" {
+						continue
+					}
+					sid := s.ScopedID("trial-session", f.harness, r.Session)
+					_, present, e := s.ReconciliationObservationByID(ctx, trialKey(s, id, sid, r))
+					if e != nil {
+						return nil, "", e
+					}
+					if present {
+						mode = "full"
+						cur.Generation = old.Generation + 1
+						break
+					}
+				}
+			}
+		}
+		if mode == "full" {
+			res, e := ai.ReadClockoliJSONLSource(ctx, f.path, ai.ClockoliJSONLCursor{}, func(_ int64, _ bool, _ []byte) error { return nil })
+			if e != nil || res.Partial || res.Cursor.Offset != st.Size() {
+				return nil, "", errors.New("unverified prefix")
+			}
+			cur.SourceIdentity = res.Cursor.SourceID
+			cur.Fingerprint = res.Cursor.PrefixSHA256
+		}
+	}
+	if mode == "full" {
+		rows, err = ai.ObserveTrial(ctx, f.root, scratch, f.parser)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	b := store.Batch{Source: store.Source{ID: id, Harness: f.harness, Type: f.format, CursorState: cur}, Outcome: store.ScanOutcome{Status: "complete"}}
+	if found {
+		b.Expected = &old
+		b.Replace = mode == "full"
+	}
+	sessions := map[string]bool{}
+	var requests []trialRequest
+	var active string
+	closed := true
+	for _, r := range rows {
+		if r.Path != f.path {
+			continue
+		}
+		if r.Session == "" || r.Invalid && r.Counter == "" {
+			return nil, "", errors.New("incomplete native provenance")
+		}
+		sid := s.ScopedID("trial-session", f.harness, r.Session)
+		if !sessions[sid] {
+			b.Sessions = append(b.Sessions, store.Session{ID: sid})
+			sessions[sid] = true
+		}
+		oid := trialKey(s, id, sid, r)
+		ms := int64(0)
+		if !r.At.IsZero() {
+			ms = r.At.UnixMilli()
+		}
+		if r.Begin {
+			active = ""
+			if r.End.IsZero() {
+				closed = false
+			} else {
+				active = s.ScopedID("trial-turn", sid, oid)
+				end := r.End.UnixMilli()
+				b.Turns = append(b.Turns, store.Turn{ID: active, SessionID: sid, StartedMS: &ms, EndedMS: &end, Status: "completed"})
+			}
+		}
+		ob := store.Observation{ID: oid, SessionID: sid, TurnID: active, Kind: "other", TimestampMS: ms}
+		if r.Text != "" && ms > 0 {
+			origin := ""
+			if f.interactive && !r.Child {
+				origin = "direct"
+			}
+			classified := activitysegment.Hermes([]activitysegment.HermesMessage{{SourceID: id, SessionID: sid, ID: oid, Role: "user", Provenance: origin, ParentSessionID: r.Parent, MessageUID: r.ID}})
+			if classified[0].IndependentHuman {
+				r.Facts["human"] = "attested"
+				if !r.Capabilities().Human {
+					return nil, "", errors.New("missing origin")
+				}
+				ob.Kind = "message"
+				ob.Role = "user"
+				ob.RequestDigest = s.ScopedID("trial-body", r.Text)
+				requests = append(requests, trialRequest{r, oid, id, sid, active, f.harness, f.project, cur})
+			}
+		}
+		if u := r.Usage; !r.Invalid && u != nil && wire && active != "" && r.ID != "" && r.Total != nil && ms > 0 && !r.SessionTotal {
+			ob.Kind = "usage"
+			b.Usage = append(b.Usage, store.UsageEvent{ID: s.ScopedID("trial-usage", sid, r.ID), SessionID: sid, TurnID: active, ScopeID: oid, ScopeKind: "message", TimestampMS: ms, Ordinal: r.Position, Semantics: u.Semantics, Model: r.Model, InputTokens: u.Input, OutputTokens: u.Output, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, ReasoningTokens: u.Reasoning, NativeTotal: r.Total})
+		}
+		b.Observations = append(b.Observations, ob)
+		if r.Finish {
+			active = ""
+		}
+	}
+	// A routing miss, a newly unsupported schema or a temporarily empty
+	// source is insufficient evidence to retire a previous generation.
+	if mode == "full" && len(b.Observations) == 0 {
+		return nil, "", errors.New("no verified observations for source")
+	}
+	if beforeCommit != nil {
+		beforeCommit()
+	}
+	if end, e := ai.TrialVersion(f.path); e != nil || end != version {
+		return nil, "", errors.New("source changed during trial")
+	}
+	if err = s.Apply(ctx, b); err != nil {
+		return nil, "", err
+	}
+	// This marker is an optimization. Losing it forces a verified replacement.
+	if closed && active == "" {
+		if err = s.RecordVerifiedSourceVersion(ctx, id, cur, trialProof(s, id, cur)); err != nil {
+			return nil, "", err
+		}
+	}
+	return requests, mode, nil
+}
+
+// Call only after independently confirming deletion. Missing permissions and
+// unavailable drives must never be translated into an empty replacement.
+func trialDelete(ctx context.Context, s *store.Store, f trialSource) error {
+	if _, err := os.Lstat(f.path); !os.IsNotExist(err) {
+		return errors.New("deletion not confirmed")
+	}
+	id, err := s.SourceID(f.harness, f.format, f.path)
+	if err != nil {
+		return err
+	}
+	c, found, err := s.Cursor(ctx, id)
+	if !found || err != nil {
+		return fmt.Errorf("missing cursor")
+	}
+	next := store.CursorState{Generation: c.Generation + 1, Fingerprint: s.ScopedID("empty", id), Status: "complete"}
+	return s.Apply(ctx, store.Batch{Source: store.Source{ID: id, Harness: f.harness, Type: f.format, CursorState: next}, Expected: &c, Replace: true, Outcome: store.ScanOutcome{Status: "complete"}})
+}

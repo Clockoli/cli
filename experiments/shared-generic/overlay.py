@@ -87,6 +87,35 @@ def build(out):
 
     for f in sorted(HERE.glob("*.go.txt")):
         put(f.name[:-4], f.read_text())
+    file = "cursor_agent_internal_test.go"
+    src = (pkg / file).read_text()
+    anchor = 'require.NoError(t, os.WriteFile(path, []byte(data+"\\n"), 0o600))'
+    if src.count(anchor) != 1:
+        raise ValueError("Cursor Agent transcript fixture changed")
+    put(file, src.replace("home := t.TempDir()", "home := sharedHome(t)")
+        .replace(anchor, anchor + "\n\tcheckCursorTranscript(t, home)"))
+
+    # Isolated ledger and calendar proof. No new product registrations.
+    pkg = Path("internal/activitystore").resolve()
+    put("trial_crash.go", "package activitystore\ntype TrialCommitProbe struct{}\n")
+    commit = 'if e = tx.Commit(); e != nil {\n\t\treturn errors.New("activitystore: batch commit failed")'
+    inject("store.go", [
+        (commit, 'if probe, ok := ctx.Value(TrialCommitProbe{}).(func()); ok { probe() }\n\t' + commit),
+        ('return oneOf(s, "hermes", "claude",', 'return oneOf(s, "trial-kimi", "trial-codebuff", "trial-crush", "trial-kilo", "hermes", "claude",'),
+    ])
+    inject("native_work.go", [
+        ("WHERE a.harness='codex' AND NOT EXISTS(SELECT 1 FROM instruction_spans",
+         "WHERE a.harness IN ('codex','trial-kimi') AND NOT EXISTS(SELECT 1 FROM instruction_spans"),
+        ("AND ((w.harness='hermes' AND u.id=w.usage_id",
+         "AND ((w.harness='trial-kimi' AND w.operation_id=u.turn_id AND u.scope_kind='message' AND u.semantics='delta' AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished) OR (w.harness='hermes' AND u.id=w.usage_id"),
+        ('if agent != "hermes" && agent != "codex"', 'if agent != "trial-kimi" && agent != "hermes" && agent != "codex"'),
+        ('if agent == "hermes" || agent == "opencode" {', 'if agent == "trial-kimi" || agent == "hermes" || agent == "opencode" {'),
+    ])
+    pkg = Path("internal/attributioncorpus").resolve()
+    put("trial_refs.go", "package attributioncorpus\nfunc TrialRefs(s string) []string { return typedRefs(s) }\n")
+    pkg = Path("internal/clockoli").resolve()
+    for f in sorted((HERE / "harness").glob("*_test.go.txt")):
+        put(f.name[:-4], f.read_text())
     (out / "overlay.json").write_text(json.dumps({"Replace": changes}, indent=2))
 
 

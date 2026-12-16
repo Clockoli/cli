@@ -1,0 +1,217 @@
+package ai
+
+import (
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+// Numbers in this table are hand-labelled per physical observation.
+// Each new image supersedes the previous one. A smaller image is neither
+// negative consumption nor evidence of new billable events after a reset.
+func TestTrialResourceImages(t *testing.T) {
+	type sample struct {
+		raw                         string
+		in, read, write, out, total int64
+	}
+	fixtures := []struct {
+		p           Parser
+		row, rule   int
+		first, next sample
+	}{
+		{Kimi{}, 0, 3,
+			sample{`{"message":{"payload":{"token_usage":{"input_other":50,"input_cache_read":7,"input_cache_creation":4,"output":10}}}}`, 50, 7, 4, 10, 71},
+			sample{`{"message":{"payload":{"token_usage":{"input_other":2,"output":3}}}}`, 2, 0, 0, 3, 5}},
+		{Droid{}, 0, 2,
+			sample{`{"message":{"usage":{"input_tokens":21,"output_tokens":9,"cache_read_input_tokens":4,"cache_creation_input_tokens":1}}}`, 21, 4, 1, 9, 35},
+			sample{`{"message":{"usage":{"input_tokens":3,"output_tokens":1}}}`, 3, -1, -1, 1, -1}},
+		{KiloCode{}, 0, 2,
+			sample{`{"text":"{\"tokensIn\":9,\"tokensOut\":5,\"cacheWrites\":2,\"cacheReads\":6}"}`, 9, 6, 2, 5, 14},
+			sample{`{"text":"{\"tokensIn\":3,\"tokensOut\":0}"}`, 3, -1, -1, 0, 3}},
+		{ClineCLI{}, 0, 1,
+			sample{`{"metrics":{"inputTokens":45,"cacheReadTokens":30,"cacheWriteTokens":5,"outputTokens":8}}`, 45, 30, 5, 8, -1},
+			sample{`{"metrics":{"inputTokens":3,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":2}}`, 3, 0, 0, 2, -1}},
+		{Forge{}, 0, 1,
+			sample{`{"usage":{"prompt_tokens":{"Actual":31},"cached_tokens":{"actual":20},"completion_tokens":{"actual":9},"total_tokens":{"actual":40}}}`, 31, 20, -1, 9, 40},
+			sample{`{"usage":{"prompt_tokens":{"actual":5},"completion_tokens":{"actual":1}}}`, 5, -1, -1, 1, 6}},
+		{MistralVibe{}, 1, 0,
+			sample{`{"stats":{"session_prompt_tokens":32,"session_cached_tokens":20,"session_completion_tokens":9}}`, 32, 20, -1, 9, 41},
+			sample{`{"stats":{"session_prompt_tokens":8,"session_cached_tokens":2,"session_completion_tokens":3}}`, 8, 2, -1, 3, 11}},
+		{OMP{}, 0, 2,
+			sample{`{"message":{"usage":{"input":12,"cacheRead":4,"cacheWrite":2,"output":6,"totalTokens":24}}}`, 12, 4, 2, 6, 24},
+			sample{`{"message":{"usage":{"input":3,"cacheRead":1,"cacheWrite":0,"output":1,"totalTokens":5}}}`, 3, 1, 0, 1, 5}},
+	}
+	opt := func(v int64) *int64 {
+		if v < 0 {
+			return nil
+		}
+		return &v
+	}
+	for _, f := range fixtures {
+		t.Run(f.p.Name(), func(t *testing.T) {
+			var rule counterRule
+			for _, profile := range trialProfiles {
+				if profile.Parser.Name() == f.p.Name() {
+					rule = profile.Sources[f.row].Rules[f.rule].Usage
+				}
+			}
+			var previous TrialEvent
+			for i, tc := range []sample{f.first, f.first, f.next} {
+				var m map[string]any
+				sharedOK(t, json.Unmarshal([]byte(tc.raw), &m))
+				e := TrialEvent{Facts: map[string]string{}}
+				rule.read(&e, m)
+				expectUsage(t, e, opt(tc.in), opt(tc.read), opt(tc.write), opt(tc.out), opt(tc.total))
+				if i == 1 && !reflect.DeepEqual(previous, e) {
+					t.Fatal("unstable replacement")
+				}
+				previous = e
+			}
+		})
+	}
+}
+func TestTrialMultiSource(t *testing.T) {
+	home := sharedHome(t)
+	dir := filepath.Join(home, ".omp/agent/sessions")
+	sharedOK(t, os.MkdirAll(dir, 0700))
+	const data = `{"type":"session","id":"u"}
+{"type":"message","id":"1","message":{"role":"assistant","usage":{"input":12,"cacheRead":4,"cacheWrite":2,"output":6,"totalTokens":24}}}
+`
+	for _, name := range []string{"x.jsonl", "copy.jsonl"} {
+		sharedOK(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0600))
+	}
+	r, e := ObserveTrial(t.Context(), home, t.TempDir(), OMP{}.Name())
+	sharedOK(t, e)
+	if len(r) != 2 || r[1].Total == nil || *r[1].Total != 24 {
+		t.Fatal("double-counted response")
+	}
+	sharedOK(t, os.WriteFile(filepath.Join(dir, "copy.jsonl"), []byte(data+`{"type":"message","id":"1","message":{"role":"assistant","usage":{"input":1}}}
+`), 0600))
+	if _, err := ObserveTrial(t.Context(), home, t.TempDir(), OMP{}.Name()); err == nil {
+		t.Fatal("conflicting counters")
+	}
+}
+func TestTrialMixedSources(t *testing.T) {
+	home := sharedHome(t)
+	dir := filepath.Join(home, ".vibe/logs/session/log")
+	sharedOK(t, os.MkdirAll(dir, 0700))
+	sharedOK(t, os.WriteFile(filepath.Join(dir, "meta.json"), []byte(`{"session_id":"s","stats":{"session_prompt_tokens":100,"session_completion_tokens":50}}`), 0600))
+	sharedOK(t, os.WriteFile(filepath.Join(dir, "messages.jsonl"), []byte(`{"role":"user","content":"a"}
+{"role":"assistant","usage":{"input_tokens":100,"output_tokens":50}}
+`), 0600))
+	r, e := ObserveTrial(t.Context(), home, t.TempDir(), MistralVibe{}.Name())
+	sharedOK(t, e)
+	var snapshots int
+	for _, v := range r {
+		if v.Usage != nil {
+			snapshots++
+			if !v.SessionTotal || *v.Total != 150 {
+				t.Fatal("overlap")
+			}
+		}
+	}
+	if snapshots != 1 {
+		t.Fatal("multiple owners")
+	}
+}
+
+func checkCursorTranscript(t *testing.T, home string) {
+	p := CursorAgent{}.Name()
+	r, e := ObserveTrial(t.Context(), home, t.TempDir(), p)
+	sharedOK(t, e)
+	if len(r) != 1 || r[0].Session != "real" || r[0].At.IsZero() || r[0].Text == "" || r[0].Capabilities().Human || r[0].Usage != nil {
+		t.Fatal("unexpected transcript")
+	}
+	t.Log("native fixture Cursor Agent JSONL: one candidate, no usage")
+}
+
+func TestTrialCursorNoOwnershipFromConversation(t *testing.T) {
+	h := sharedHome(t)
+	dir := filepath.Join(h, ".cursor/projects/ws/agent-transcripts")
+	sharedOK(t, os.MkdirAll(dir, 0700))
+	sharedOK(t, os.WriteFile(filepath.Join(dir, "s.jsonl"), []byte(`{"role":"user","content":"x","session_id":"c"}
+`), 0600))
+	sharedOK(t, os.WriteFile(filepath.Join(dir, "s.txt"), []byte("x"), 0600))
+	dir = filepath.Join(h, ".cursor/ai-tracking")
+	sharedOK(t, os.MkdirAll(dir, 0700))
+	db, err := sql.Open("sqlite", filepath.Join(dir, "ai-code-tracking.db"))
+	sharedOK(t, err)
+	_, err = db.Exec(`CREATE TABLE ai_code_hashes(hash TEXT PRIMARY KEY,fileName TEXT,conversationId TEXT,timestamp INTEGER,model TEXT);
+ INSERT INTO ai_code_hashes VALUES('h','a.go','c',1776162400000,'m'),('i','b.go','unrelated',1776162400200,'other')`)
+	sharedOK(t, err)
+	sharedOK(t, db.Close())
+	rows, err := ObserveTrial(t.Context(), h, t.TempDir(), CursorAgent{}.Name())
+	sharedOK(t, err)
+	var words, matching int
+	for _, r := range rows {
+		if r.Session == "c" {
+			matching++
+		}
+		if r.Usage != nil || !r.End.IsZero() {
+			t.Fatal("unproven resource")
+		}
+		if r.Text != "" {
+			words++
+			if r.Model != "" {
+				t.Fatal("projected file model onto user message")
+			}
+		}
+	}
+	if len(rows) != 3 || matching != 2 || words != 1 {
+		t.Fatal("duplicated sources")
+	}
+}
+
+func TestTrialRetryOwnership(t *testing.T) {
+	// A failed request has no allocatable amount here, even with counters.
+	// A successful retry has its own image, with cache included.
+	r, err := fixtureProfile(t, KiloCode{}, ".vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks/k/ui_messages.json", `[
+	{"ts":1776162400000,"say":"api_req_started","text":"{\"cancelReason\":\"streaming_failed\",\"tokensIn\":8,\"tokensOut\":4}"},
+	{"ts":1776162401000,"say":"api_req_started","text":"{\"tokensIn\":14,\"tokensOut\":2,\"cacheWrites\":3,\"cacheReads\":5}"}]`)
+	sharedOK(t, err)
+	if len(r) != 2 || !r[0].Invalid || r[0].Usage != nil || r[1].Counter != "request-image" {
+		t.Fatal("failed stream admitted")
+	}
+	n := ptrTrial
+	expectUsage(t, r[1], n(14), n(5), n(3), n(2), n(16))
+
+	// The contract retains the first terminal metrics when a turn is retried.
+	// Never add the container summary to those metrics.
+	r, err = fixtureProfile(t, ClineCLI{}, ".cline/data/sessions/x.messages.json", `{"agent":"lead","sessionId":"s","version":1,"messages":[
+	{"role":"assistant","id":"first","metrics":{"inputTokens":12,"outputTokens":4,"cacheReadTokens":2,"cacheWriteTokens":0}},
+	{"role":"assistant","id":"partial"},
+	{"role":"assistant","id":"last","metrics":{"inputTokens":10,"outputTokens":2,"cacheReadTokens":3,"cacheWriteTokens":0}}]}`)
+	sharedOK(t, err)
+	if len(r) != 3 || r[1].Usage != nil || r[0].ID == r[2].ID {
+		t.Fatal("retry identity")
+	}
+	expectUsage(t, r[0], n(12), n(2), n(0), n(4), nil)
+	expectUsage(t, r[2], n(10), n(3), n(0), n(2), nil)
+}
+
+func TestTrialCounterConflicts(t *testing.T) {
+	for _, f := range []struct {
+		parser Parser
+		rule   int
+		body   string
+	}{
+		{Forge{}, 1, `{"usage":{"prompt_tokens":{"Approx":30},"completion_tokens":{"Actual":4}}}`},
+		{OMP{}, 2, `{"message":{"usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":9}}}`},
+		{Kimi{}, 3, `{"message":{"payload":{"token_usage":{"input_other":1,"output":-7}}}}`},
+	} {
+		var raw map[string]any
+		sharedOK(t, json.Unmarshal([]byte(f.body), &raw))
+		e := TrialEvent{Facts: map[string]string{}}
+		for _, p := range trialProfiles {
+			if p.Parser.Name() == f.parser.Name() {
+				p.Sources[0].Rules[f.rule].Usage.read(&e, raw)
+			}
+		}
+		if !e.Invalid || e.Capabilities().Tokens || e.Total != nil {
+			t.Fatal("accepted conflicting or estimated usage")
+		}
+	}
+}

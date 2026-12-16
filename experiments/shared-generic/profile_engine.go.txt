@@ -187,6 +187,7 @@ func (c counterRule) read(e *TrialEvent, m map[string]any) {
 	if raw == nil {
 		return
 	}
+	e.Counter = "unverified"
 	if c.Embedded {
 		if s, ok := raw.(string); ok {
 			if len(s) > 1<<20 || json.Unmarshal([]byte(s), &raw) != nil {
@@ -213,10 +214,10 @@ func (c counterRule) read(e *TrialEvent, m map[string]any) {
 		return
 	}
 	if c.OptionalCache {
-		if u.CachedInput == nil && obj[string(c.Read)] == nil {
+		if _, ok := obj[string(c.Read)]; !ok && u.CachedInput == nil {
 			u.CachedInput = new(int64)
 		}
-		if u.CacheWrite == nil && obj[string(c.Write)] == nil {
+		if _, ok := obj[string(c.Write)]; !ok && u.CacheWrite == nil {
 			u.CacheWrite = new(int64)
 		}
 	}
@@ -376,7 +377,9 @@ func (o *trialObserver) observe(path, table, row string, pos int64, m, parent ma
 				e.Facts["text"] = "native"
 				e.Facts["human"] = "ambiguous"
 			}
-			r.Usage.read(&e, m)
+			if !e.Invalid {
+				r.Usage.read(&e, m)
+			}
 			o.events = append(o.events, e)
 			return
 		}
@@ -478,7 +481,7 @@ func (e TrialEvent) Capabilities() TrialCapabilities {
 	var c TrialCapabilities
 	c.Activity = !e.At.IsZero() || e.Text != "" || e.Model != "" || e.Usage != nil
 	c.Session = e.Session != "" && !e.Invalid
-	c.Human = e.Text != "" && e.Facts["human"] == "native" && !e.Child && !e.Invalid
+	c.Human = e.Text != "" && (e.Facts["human"] == "native" || e.Facts["human"] == "attested") && !e.Child && !e.Invalid
 	c.Request = e.Text != "" && e.ID != "" && c.Session
 	c.Tokens = e.Usage != nil && !e.Invalid
 	c.Model = e.Model != ""

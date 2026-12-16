@@ -8,6 +8,7 @@ var trialProfiles = []trialProfile{
 			{When: "SteerInput", Text: "message.payload.user_input", Interrupt: true},
 			{When: "TurnEnd", End: true},
 			{When: "StatusUpdate", ID: "message.payload.message_id", Usage: counterRule{Mode: step, Root: "message.payload.token_usage", Input: "input_other", Read: "input_cache_read", Write: "input_cache_creation", Output: "output", Layout: separate, OptionalCache: true}},
+			{When: "StepInterrupted", Interrupt: true},
 		}},
 	}},
 	{CursorAgent{}, []sourceRule{

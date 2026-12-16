@@ -1,0 +1,50 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+)
+
+// Full fingerprints include physical identity and the WAL. A caller may
+// skip decoding only after matching the keyed version to the exact cursor.
+func TrialVersion(path string) (string, error) { return (&sharedWatch{}).version(path) }
+
+// A closed, verified prefix permits resuming a folder-owned wire stream.
+// Changed prefixes go through the normal full parser instead. The suffix
+// still uses the stock event decoder. Do not resume an open turn by offset.
+func TrialSuffix(ctx context.Context, root, path, agent string, c ClockoliJSONLCursor) ([]TrialEvent, ClockoliJSONLReadResult, error) {
+	var empty ClockoliJSONLReadResult
+	clean, err := filepath.EvalSymlinks(path)
+	if err != nil || clean != path || !strings.HasPrefix(path, root+string(filepath.Separator)) {
+		return nil, empty, sharedIncomplete
+	}
+	for _, p := range trialProfiles {
+		if p.Parser.Name() != agent {
+			continue
+		}
+		for _, s := range p.Sources {
+			if !s.accepts(path, "") || !s.Folder || s.Header != "" {
+				continue
+			}
+			o := &trialObserver{profile: p, header: map[string]string{}}
+			w := sharedWatch{observer: o, path: path, provider: genericAIProvider{parser: p.Parser}, current: &sharedImage{}}
+			result, err := ReadClockoliJSONLSource(ctx, path, c, func(pos int64, reset bool, line []byte) error {
+				var m map[string]any
+				if json.Unmarshal(line, &m) != nil || m == nil {
+					return sharedIncomplete
+				}
+				w.current.offsets = append(w.current.offsets, pos)
+				w.decode(m)
+				return nil
+			})
+			if err != nil || result.Partial || w.failed || result.Cursor.Offset != result.Cursor.SourceSize {
+				return nil, empty, sharedIncomplete
+			}
+			rows, err := o.finish()
+			return rows, result, err
+		}
+	}
+	return nil, empty, sharedIncomplete
+}

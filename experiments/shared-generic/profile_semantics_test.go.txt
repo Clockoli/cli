@@ -104,7 +104,8 @@ func TestTrialWire(t *testing.T) {
 	n := ptrTrial
 	expectUsage(t, r[1], n(9), n(3), n(2), n(4), n(18))
 	expectUsage(t, r[2], n(1), n(0), n(0), n(2), n(3))
-	for _, data := range []string{begin + status, begin + begin + end, begin + steer + end} {
+	const interrupted = `{"timestamp":1776162401,"message":{"type":"StepInterrupted","payload":{}}}` + "\n"
+	for _, data := range []string{begin + status, begin + begin + end, begin + steer + end, begin + interrupted + end} {
 		for _, e := range read(data) {
 			if !e.End.IsZero() {
 				t.Fatal("ambiguous duration")
