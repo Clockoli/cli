@@ -30,6 +30,7 @@ type sharedImage struct {
 }
 type sharedState map[string]*sharedImage
 type sharedWatch struct {
+	observer                        *trialObserver
 	root                            string
 	previous, next                  sharedState
 	current                         *sharedImage
@@ -124,6 +125,17 @@ func (w *sharedWatch) begin(ctx context.Context, p genericAIProvider, path strin
 		p.sqliteEvents != nil || w.next[path] != nil || ctx.Err() != nil {
 		w.failed = true
 		return false
+	}
+	if w.observer != nil && !sql {
+		allowed := false
+		for _, s := range w.observer.profile.Sources {
+			if s.accepts(path, "") {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return false
+		}
 	}
 	version, err := w.version(path)
 	if err != nil {
@@ -257,6 +269,9 @@ func (w *sharedWatch) decode(value any) genericAIEvent {
 			return parsed
 		}
 		pos = w.current.offsets[w.at]
+	}
+	if w.observer != nil {
+		w.observer.observe(w.path, w.table, w.key, pos, raw, w.parents)
 	}
 	e := sharedNormalize(w.provider, raw, w.parents, parsed)
 	e.record.Offset = pos

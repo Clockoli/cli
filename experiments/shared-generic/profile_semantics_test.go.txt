@@ -1,0 +1,178 @@
+package ai
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func ptrTrial(v int64) *int64 { return &v }
+func expectUsage(t *testing.T, e TrialEvent, in, read, write, out, total *int64) {
+	t.Helper()
+	u := e.Usage
+	if e.Invalid || u == nil || !reflect.DeepEqual([]*int64{u.Input, u.CachedInput, u.CacheWrite, u.Output, e.Total}, []*int64{in, read, write, out, total}) || u.Reasoning != nil {
+		t.Fatalf("unexpected accounting, invalid=%v usage=%v", e.Invalid, u != nil)
+	}
+}
+func checkNativeProfile(t *testing.T, home string, p Parser) {
+	t.Helper()
+	rows, err := ObserveTrial(t.Context(), home, t.TempDir(), p.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var words, models int
+	var usage []TrialEvent
+	for _, r := range rows {
+		if r.Session == "" || r.Invalid {
+			t.Fatal("missing native identity or invalid event")
+		}
+		if r.Text != "" {
+			words++
+			if r.Facts["human"] != "ambiguous" {
+				t.Fatal("implicit human")
+			}
+		}
+		if r.Model != "" {
+			models++
+		}
+		if r.Usage != nil {
+			usage = append(usage, r)
+		}
+		if !r.End.IsZero() {
+			t.Fatal("fabricated interval")
+		}
+	}
+	expect := func(w, m, u int) {
+		if words != w || models != m || len(usage) != u {
+			t.Fatalf("candidate count %d models %d usage %d", words, models, len(usage))
+		}
+	}
+	n := ptrTrial
+	switch p.(type) {
+	case Kimi:
+		expect(1, 0, 1)
+		expectUsage(t, usage[0], n(100), n(25), n(0), n(40), n(165))
+	case Droid:
+		expect(1, 1, 1)
+		expectUsage(t, usage[0], n(120), n(20), n(5), n(30), n(175))
+	case CursorAgent:
+		expect(0, 1, 0)
+		if rows[0].Session != "conversation" || rows[0].At.IsZero() {
+			t.Fatal("SQL identity")
+		}
+	case KiloCode:
+		expect(0, 0, 1)
+		expectUsage(t, usage[0], n(12), nil, nil, n(4), n(16))
+	case Forge:
+		expect(2, 4, 2)
+		expectUsage(t, usage[0], n(100), n(40), nil, n(25), n(125))
+		expectUsage(t, usage[1], n(30), n(5), nil, n(10), n(40))
+	case MistralVibe:
+		expect(0, 1, 1)
+		expectUsage(t, usage[0], n(2000), n(400), nil, n(3000), n(5000))
+	default:
+		t.Fatal("unreviewed fixture")
+	}
+	t.Logf("native fixture %s: candidates=%d models=%d observations with counters=%d", p.Name(), words, models, len(usage))
+}
+func fixtureProfile(t *testing.T, p Parser, path, stringData string) ([]TrialEvent, error) {
+	home := sharedHome(t)
+	f := filepath.Join(home, path)
+	sharedOK(t, os.MkdirAll(filepath.Dir(f), 0700))
+	sharedOK(t, os.WriteFile(f, []byte(stringData), 0600))
+	return ObserveTrial(t.Context(), home, t.TempDir(), p.Name())
+}
+func TestTrialWire(t *testing.T) {
+	const begin = `{"timestamp":1776162400.125,"message":{"type":"TurnBegin","payload":{"user_input":[{"type":"text","text":"A"},{"type":"image"},{"type":"text","text":"B"}]}}}` + "\n"
+	const status = `{"timestamp":1776162401,"message":{"type":"StatusUpdate","payload":{"message_id":"a","context_tokens":5000,"token_usage":{"input_other":9,"input_cache_read":3,"input_cache_creation":2,"output":4}}}}` + "\n"
+	const end = `{"timestamp":1776162403.5,"message":{"type":"TurnEnd","payload":{}}}` + "\n"
+	const retry = `{"timestamp":1776162402,"message":{"type":"StatusUpdate","payload":{"message_id":"b","context_usage":0.1,"token_usage":{"input_other":1,"output":2}}}}` + "\n"
+	const compact = `{"timestamp":1776162401,"message":{"type":"CompactionEnd","payload":{}}}` + "\n"
+	const steer = `{"timestamp":1776162401,"message":{"type":"SteerInput","payload":{"user_input":"B"}}}` + "\n"
+	read := func(data string) []TrialEvent {
+		r, e := fixtureProfile(t, Kimi{}, ".kimi/sessions/project/s/wire.jsonl", data)
+		sharedOK(t, e)
+		return r
+	}
+	r := read(begin + status + status + compact + retry + end)
+	if len(r) != 4 || r[0].End.Sub(r[0].Start) != 3375*time.Millisecond || r[0].Text != "A\nB" || r[0].Session != "s" {
+		t.Fatal("turn")
+	}
+	n := ptrTrial
+	expectUsage(t, r[1], n(9), n(3), n(2), n(4), n(18))
+	expectUsage(t, r[2], n(1), n(0), n(0), n(2), n(3))
+	for _, data := range []string{begin + status, begin + begin + end, begin + steer + end} {
+		for _, e := range read(data) {
+			if !e.End.IsZero() {
+				t.Fatal("ambiguous duration")
+			}
+		}
+	}
+	if _, e := json.Marshal(r); e == nil {
+		t.Fatal("escaped local evidence")
+	}
+}
+func TestTrialProfiles(t *testing.T) {
+	n := ptrTrial
+	r, err := fixtureProfile(t, ClineCLI{}, ".cline/data/sessions/x.messages.json", `{"version":1,"agent":"lead","sessionId":"s","messages":[{"id":"a","role":"user","content":[{"type":"text","text":"a"}]},{"id":"b","role":"user","content":[{"type":"tool_result","content":"secret"}]},{"id":"c","role":"assistant","modelInfo":{"id":"m"},"metrics":{"inputTokens":21,"cacheReadTokens":3,"cacheWriteTokens":1,"outputTokens":8}}]}`)
+	sharedOK(t, err)
+	if len(r) != 3 || r[0].ID != "a" || r[0].Text != "a" || r[1].Text != "" || r[2].Model != "m" {
+		t.Fatal("Cline contract")
+	}
+	expectUsage(t, r[2], n(21), n(3), n(1), n(8), nil)
+	r, err = fixtureProfile(t, KiloCode{}, ".vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks/k/ui_messages.json", `[{"ts":1776162400000,"say":"text","text":"a"},{"ts":1776162400100,"say":"text","text":"b"},{"ts":1776162400200,"say":"api_req_started","text":"{\"request\":\"hidden\",\"tokensIn\":24,\"cacheReads\":5,\"cacheWrites\":6,\"tokensOut\":8}"},{"ts":1776162400300,"say":"user_feedback","text":"c"},{"ts":1776162400400,"say":"api_req_started","text":"{\"usageMissing\":true,\"tokensIn\":42,\"tokensOut\":5}"}]`)
+	sharedOK(t, err)
+	if len(r) != 4 || r[0].Text != "a" || r[1].Text != "" || r[2].Text != "c" || r[3].Usage != nil || !r[3].Invalid {
+		t.Fatal("API boundary")
+	}
+	expectUsage(t, r[1], n(24), n(5), n(6), n(8), n(32))
+	r, err = fixtureProfile(t, CursorAgent{}, ".cursor/projects/ws/agent-transcripts/xyz.jsonl", `{"role":"user","message":{"content":[{"type":"text","text":"<user_query>x</user_query>"}]},"session_id":"xyz"}`+"\n")
+	sharedOK(t, err)
+	if len(r) != 1 || r[0].Text != "x" || r[0].Usage != nil || r[0].Session != "xyz" {
+		t.Fatal("cursor")
+	}
+	r, err = fixtureProfile(t, MistralVibe{}, ".vibe/logs/session/log/messages.jsonl", `{"role":"user","message_id":"u","content":"x"}`+"\n")
+	sharedOK(t, err)
+	if len(r) != 1 || r[0].Text != "x" || r[0].ID != "u" || r[0].Usage != nil {
+		t.Fatal("vibe")
+	}
+}
+
+func TestTrialOwnership(t *testing.T) {
+	const path = ".vibe/logs/session/log/meta.json"
+	for _, image := range []struct {
+		data string
+		want int64
+	}{
+		{`{"session_id":"s","stats":{"session_prompt_tokens":10,"session_cached_tokens":2,"session_completion_tokens":7}}`, 17},
+		{`{"session_id":"s","stats":{"session_prompt_tokens":10,"session_cached_tokens":2,"session_completion_tokens":7}}`, 17},
+		{`{"session_id":"s","stats":{"session_prompt_tokens":1,"session_cached_tokens":0,"session_completion_tokens":2}}`, 3},
+	} {
+		rows, err := fixtureProfile(t, MistralVibe{}, path, image.data)
+		sharedOK(t, err)
+		if len(rows) != 1 || !rows[0].SessionTotal || rows[0].Usage.Semantics != "cumulative" || *rows[0].Total != image.want || rows[0].Capabilities().Timing {
+			t.Fatal("snapshot is not an increment")
+		}
+	}
+	for _, obj := range []string{
+		`{"input_tokens":-1,"output_tokens":5}`,
+		`{"input_tokens":1.5,"output_tokens":5}`,
+		`{"input_tokens":1,"cache_read_input_tokens":7,"output_tokens":5}`,
+	} {
+		var m map[string]any
+		sharedOK(t, json.Unmarshal([]byte(obj), &m))
+		var e TrialEvent
+		counterRule{Mode: step, Input: "input_tokens", Read: "cache_read_input_tokens", Output: "output_tokens", Layout: inclusive}.read(&e, m)
+		if !e.Invalid || e.Total != nil || e.Capabilities().Tokens {
+			t.Fatal("unsafe counter")
+		}
+	}
+	r, err := fixtureProfile(t, ClineCLI{}, ".cline/data/sessions/x.messages.json", `{"version":1,"agent":"subagent","sessionId":"s","messages":[{"id":"a","role":"user","content":[{"type":"text","text":"a"}]}]}`)
+	sharedOK(t, err)
+	if len(r) != 1 || !r[0].Child || r[0].Text != "" || r[0].Capabilities().Attribution {
+		t.Fatal("worker input")
+	}
+}
