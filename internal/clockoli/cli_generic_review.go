@@ -39,7 +39,11 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 	}
 	p := flags.prepare
 	p.Graph = filepath.Join(root, "graph")
-	if e = os.WriteFile(p.Graph, []byte(`{"nodes":[],"edges":[]}`), 0600); e != nil {
+	graph, e := ct.VerifiedRelationshipGraph(snapshot)
+	if e != nil {
+		return e
+	}
+	if e = os.WriteFile(p.Graph, graph, 0600); e != nil {
 		return e
 	}
 	scope := s.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
@@ -74,7 +78,7 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 	path := func(n string) string { return filepath.Join(root, n) }
 	key := []byte(s.ScopedID("generic-alias-v1", scope))
 	idKey := []byte(s.ScopedID("generic-identity-v1", scope))
-	for name, b := range map[string][]byte{"identity": idKey, "alias": key, "inventory": []byte("{}"), "graph": []byte(`{"nodes":[],"edges":[]}`)} {
+	for name, b := range map[string][]byte{"identity": idKey, "alias": key, "inventory": []byte("{}")} {
 		if e = os.WriteFile(path(name), b, 0600); e != nil {
 			return e
 		}
@@ -82,14 +86,22 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 	src := source.Config{IdentityKey: path("identity"), SourceMap: path("inventory"), Output: path("index"), TitlesOutput: path("titles"), CohortStartUTC: p.CohortStartUTC, CutoffUTC: p.CutoffUTC}
 	docs := corpus.Config{IdentityKey: src.IdentityKey, AliasKey: path("alias"), Inventory: src.SourceMap, SourceIndex: src.Output, Output: path("segments"), CohortStartUTC: p.CohortStartUTC, CutoffUTC: p.CutoffUTC, Generic: map[string]source.GenericSegment{}}
 	act := native.Config{IdentityKey: src.IdentityKey, AliasKey: docs.AliasKey, Inventory: src.SourceMap, SourceIndex: src.Output, Corpus: docs.Output, Output: path("activities"), CohortStartUTC: p.CohortStartUTC, CutoffUTC: p.CutoffUTC, Generic: map[string]source.GenericSegment{}}
-	// Forked wire histories can replay entire turns with different folders.
-	// A matching instruction and timestamp in two files is ambiguous.
+	// One undated shell history entry cannot corroborate two Kimi
+	// occurrences, even in separate sessions. A UI resume response
+	// is event-bound. Suppress exact UI replays across forks as well.
+	copyKey := func(r activitycollect.GenericRequest) string {
+		stamp := r.Start.String()
+		if r.Agent == "kimi" {
+			stamp = ""
+		}
+		return s.ScopedID("generic-copy", r.Agent, r.Repository, r.Body, stamp)
+	}
 	copies := map[string]int{}
 	for _, r := range items {
-		copies[s.ScopedID("generic-copy", r.Agent, r.Repository, r.Body, r.Start.String())]++
+		copies[copyKey(r)]++
 	}
 	for _, r := range items {
-		if !repos[r.Repository] || r.Start.Before(start) || !r.Start.Before(now) || r.End.After(now) || !parity.SafeLocalInput(r.Body) || copies[s.ScopedID("generic-copy", r.Agent, r.Repository, r.Body, r.Start.String())] != 1 {
+		if !repos[r.Repository] || r.Start.Before(start) || !r.Start.Before(now) || r.End.After(now) || !parity.SafeLocalInput(r.Body) || copies[copyKey(r)] != 1 {
 			continue
 		}
 		o, ok, e := s.ReconciliationObservationByID(ctx, r.ID)
@@ -107,46 +119,51 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 	g.Eligible = len(src.Generic)
 	g.evidence = input.Evidence
 	g.links = map[string]string{}
-	if _, e = source.Build(ctx, src); e != nil {
-		return e
-	}
-	if _, e = corpus.Build(ctx, docs); e != nil {
-		return e
-	}
-	if _, e = native.Build(ctx, act); e != nil {
-		return e
-	}
-	manifest, e := runPreparationManifest(snapshot.Snapshot)
-	if e != nil {
-		return e
-	}
-	if e = os.WriteFile(path("manifest"), []byte(manifest), 0600); e != nil {
-		return e
-	}
-	in := parity.Inputs{ActivityDB: act.Output, Manifest: path("manifest"), Graph: path("graph"), CohortStartUTC: p.CohortStartUTC, CutoffUTC: p.CutoffUTC, Policy: parity.GeneralLexicalPolicy}
-	if e = parity.Run(in, path("offline")); e != nil {
-		return e
-	}
-	g.draft, e = os.ReadFile(path("offline/provider-input-draft-v4.json"))
-	if e != nil {
-		return e
-	}
-	g.trace, e = os.ReadFile(path("offline/preflight-trace-v4.json"))
-	if e != nil {
-		return e
-	}
-	input.Draft, input.Trace = g.draft, g.trace
-	var submitted struct {
-		Cases []json.RawMessage `json:"cases"`
-	}
-	if json.Unmarshal(g.draft, &submitted) != nil {
-		return errors.New("invalid offline draft")
-	}
-	g.Pending = len(submitted.Cases)
-	input.BatchContextID = s.ScopedID("generic-offline", scope, string(g.draft), string(g.trace))
-	decisions, e := TranslatePortDecisions(s, input)
-	if e != nil {
-		return e
+	// An empty or probable-only cohort is an ordinary successful review.
+	// Still reconcile earlier publications, even if every row is now blocked.
+	var decisions []store.ReconciliationDecision
+	if g.Eligible != 0 {
+		if _, e = source.Build(ctx, src); e != nil {
+			return e
+		}
+		if _, e = corpus.Build(ctx, docs); e != nil {
+			return e
+		}
+		if _, e = native.Build(ctx, act); e != nil {
+			return e
+		}
+		manifest, e := runPreparationManifest(snapshot.Snapshot)
+		if e != nil {
+			return e
+		}
+		if e = os.WriteFile(path("manifest"), []byte(manifest), 0600); e != nil {
+			return e
+		}
+		in := parity.Inputs{ActivityDB: act.Output, Manifest: path("manifest"), Graph: path("graph"), CohortStartUTC: p.CohortStartUTC, CutoffUTC: p.CutoffUTC, Policy: parity.GeneralLexicalPolicy}
+		if e = parity.Run(in, path("offline")); e != nil {
+			return e
+		}
+		g.draft, e = os.ReadFile(path("offline/provider-input-draft-v4.json"))
+		if e != nil {
+			return e
+		}
+		g.trace, e = os.ReadFile(path("offline/preflight-trace-v4.json"))
+		if e != nil {
+			return e
+		}
+		input.Draft, input.Trace = g.draft, g.trace
+		var submitted struct {
+			Cases []json.RawMessage `json:"cases"`
+		}
+		if json.Unmarshal(g.draft, &submitted) != nil {
+			return errors.New("invalid offline draft")
+		}
+		g.Pending = len(submitted.Cases)
+		input.BatchContextID = s.ScopedID("generic-offline", scope, string(g.draft), string(g.trace))
+		decisions, e = TranslatePortDecisions(s, input)
+		if e != nil {
+			return e
+		}
 	}
 	sets := map[string]*store.ReconciliationCandidateSet{}
 	for _, d := range decisions {

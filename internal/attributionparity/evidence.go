@@ -1,11 +1,12 @@
 package attributionparity
 
 import (
-	"github.com/Clockoli/cli/internal/attributionprivacy"
 	"net/url"
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Clockoli/cli/internal/attributionprivacy"
 )
 
 const instructionBudget = 6144
