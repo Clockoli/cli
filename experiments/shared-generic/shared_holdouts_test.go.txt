@@ -1,0 +1,63 @@
+package ai
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSharedUnseenShapes(t *testing.T) {
+	const ts = 1776162400
+	val := string('1')
+	t.Run("Kimi", func(t *testing.T) {
+		rows := sharedTrials[4].shape(t,
+			map[string]any{"timestamp": ts, "message": map[string]any{"type": "TurnBegin", "payload": map[string]any{"user_input": val}}},
+			map[string]any{"timestamp": ts + 3, "message": map[string]any{"type": "StatusUpdate", "payload": map[string]any{"token_usage": map[string]int{"input_other": 100, "input_cache_read": 25, "output": 40}}}})
+		if rows[0].body != "" || rows[1].record.Usage != nil || rows[1].proof["usage"] != ambiguous {
+			t.Fatal("review wire payload before promoting")
+		}
+	})
+	t.Run("CursorAgent", func(t *testing.T) {
+		f := sharedTrials[5]
+		ev := f.shape(t, map[string]any{"timestamp": ts, "role": "user", "content": val, "session_id": "s"})[0]
+		if ev.body != val || ev.proof["instruction"] != ambiguous || ev.record.SessionID != "s" {
+			t.Fatal("transcript")
+		}
+	})
+	t.Run("CursorSQLite", func(t *testing.T) {
+		f := sharedTrials[5]
+		home := sharedHome(t)
+		path := filepath.Join(home, ".cursor", "ai-tracking", "ai-code-tracking.db")
+		sharedOK(t, os.MkdirAll(filepath.Dir(path), 0700))
+		db, e := sql.Open("sqlite", path)
+		sharedOK(t, e)
+		_, e = db.Exec("CREATE TABLE tracked_file_content(content TEXT); CREATE TABLE ai_code_hashes(hash TEXT PRIMARY KEY,fileName TEXT,conversationId TEXT,timestamp INTEGER,model TEXT)")
+		sharedOK(t, e)
+		_, e = db.Exec("INSERT INTO ai_code_hashes VALUES(?,?,?,?,?)", "h", "a.go", "s", ts*1000, "m")
+		sharedOK(t, e)
+		sharedOK(t, db.Close())
+		ev := f.observe(t, home, 1)[0]
+		if ev.table != "ai_code_hashes" || ev.record.SessionID != "s" || ev.record.Model != "m" || ev.record.Usage != nil {
+			t.Fatal("SQL filter")
+		}
+	})
+	t.Run("CursorPlain", func(t *testing.T) {
+		home := sharedHome(t)
+		f := sharedTrials[5]
+		dir := filepath.Dir(filepath.Join(home, f.path))
+		sharedOK(t, os.MkdirAll(dir, 0700))
+		sharedOK(t, os.WriteFile(filepath.Join(dir, "sample.txt"), []byte(val), 0600))
+		w := sharedWatch{root: home}
+		if _, e := w.scan(t.Context(), f.p, t.TempDir()); e == nil || w.next != nil {
+			t.Fatal("estimated tokens accepted")
+		}
+	})
+	t.Run("KiloCode", func(t *testing.T) {
+		telemetry := map[string]any{"request": val, "tokensIn": 12, "tokensOut": 4}
+		ev := sharedTrials[6].shape(t, map[string]any{"ts": ts * 1000, "say": "api_req_started", "text": string(sharedBytes(telemetry))})[0]
+		if ev.body != "" || ev.record.Usage != nil || ev.proof["usage"] != ambiguous {
+			t.Fatal("API telemetry requires review")
+		}
+	})
+}

@@ -6,4 +6,7 @@ var sharedTrials = []sharedTrial{
 	{ClineCLI{}, ".cline/data/sessions/test.messages.json", "document", "messages"},
 	{Forge{}, ".forge/.forge.db", "sqlite", "messages"},
 	{MistralVibe{}, ".vibe/logs/session/test/messages.jsonl", "lines", ""},
+	{Kimi{}, ".kimi/sessions/test/wire.jsonl", "lines", ""},
+	{CursorAgent{}, ".cursor/projects/test/agent-transcripts/test.jsonl", "lines", ""},
+	{KiloCode{}, ".vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks/test/ui_messages.json", "document", ""},
 }

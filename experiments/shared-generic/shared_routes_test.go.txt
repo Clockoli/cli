@@ -1,0 +1,83 @@
+package ai
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// Synthetic routing controls only. These rows do not describe native schemas.
+func TestSharedRemainingRoutes(t *testing.T) {
+	home := sharedHome(t)
+	t.Setenv("ZS_DATA_DIR", filepath.Join(home, "zs"))
+	t.Setenv("CRUSH_DATA_DIR", filepath.Join(home, "crush"))
+	for _, f := range []sharedTrial{
+		{Codebuff{}, ".config/manicode/chat-messages.json", "document", ""},
+		{CodeWhale{}, ".codewhale/sessions/test.json", "document", ""},
+		{Crush{}, "crush/test.db", "db", ""},
+		{Devin{}, ".local/share/devin/transcripts/test.json", "document", "steps"},
+		{IBMBob{}, filepath.Join(ibmBobRoots(home)[0], "test", "ui_messages.json"), "document", ""},
+		{KimiCode{}, ".kimi-code/test/wire.jsonl", "lines", ""},
+		{LingTaiTUI{}, ".lingtai/token_ledger.jsonl", "lines", ""},
+		{Mux{}, ".mux/sessions/test/chat.jsonl", "lines", ""},
+		{OMP{}, ".omp/agent/sessions/test.jsonl", "lines", ""},
+		{OpenDesign{}, filepath.Join(openDesignRoot(home), "events.jsonl"), "lines", ""},
+		{QuickDesk{}, ".quickwork/test.jsonl", "lines", ""},
+		{Warp{}, warpDBPath(home), "db", ""},
+		{Zed{}, zedDBPath(home), "db", ""},
+		{Zerostack{}, "zs/sessions/test.json", "document", ""},
+		{ZCode{}, ".zcode/cli/db/db.sqlite", "custom", ""},
+	} {
+		t.Run(f.p.Name(), func(t *testing.T) {
+			path := f.path
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(home, path)
+			}
+			if !filepath.IsLocal(mustRelative(t, home, path)) {
+				t.Fatal("outside test root")
+			}
+			if f.format == "db" || f.format == "custom" {
+				sharedOK(t, os.MkdirAll(filepath.Dir(path), 0700))
+				db, e := sql.Open("sqlite", path)
+				sharedOK(t, e)
+				_, e = db.Exec("CREATE TABLE fixture(timestamp INTEGER, output_tokens INTEGER); INSERT INTO fixture VALUES(1776162400, 1)")
+				sharedOK(t, e)
+				sharedOK(t, db.Close())
+			} else {
+				f.write(t, path, []any{map[string]any{"timestamp": 1776162400, "output_tokens": 1}}, false)
+			}
+			if f.format == "custom" {
+				w := sharedWatch{root: home}
+				if _, e := w.scan(t.Context(), f.p, t.TempDir()); e == nil || w.next != nil {
+					t.Fatal("unsupported custom mapper accepted")
+				}
+				return
+			}
+			row := f.observe(t, home, 1)[0]
+			if row.record.Usage == nil || *row.record.Usage.Output != 1 {
+				t.Fatal("missing synthetic observation")
+			}
+		})
+	}
+}
+
+func mustRelative(t *testing.T, root, path string) string {
+	rel, e := filepath.Rel(root, path)
+	sharedOK(t, e)
+	return rel
+}
+
+func TestSharedZerostackShape(t *testing.T) {
+	home := sharedHome(t)
+	t.Setenv("ZS_DATA_DIR", filepath.Join(home, "zs"))
+	f := sharedTrial{Zerostack{}, "zs/sessions/test.json", "document", ""}
+	path := filepath.Join(home, f.path)
+	sharedOK(t, os.MkdirAll(filepath.Dir(path), 0700))
+	record := map[string]any{"id": "s", "updated_at": "2025-01-01T00:00:00Z", "model": "m", "total_input_tokens": 80, "total_output_tokens": 24, "messages": []any{map[string]any{"role": "user", "content": string('1')}}}
+	sharedOK(t, os.WriteFile(path, sharedBytes(record), 0600))
+	row := f.observe(t, home, 1)[0]
+	if row.record.SessionID != "" || row.body != "" || row.record.Usage.Semantics != "cumulative" {
+		t.Fatal("unverified session fallback or nested input")
+	}
+}
