@@ -571,6 +571,23 @@ func Run(in Inputs, out string, history ...ContinuationContext) error {
 	if e = writeJSON(out+"/retrieval-frozen-v2.json", retr); e != nil {
 		return e
 	}
+	if len(history) == 1 && history[0].SegmentMode != "" {
+		if in.Policy != GeneralLexicalPolicy || history[0].DirectOnly {
+			return fmt.Errorf("experimental context needs offline general matching")
+		}
+		var m struct{ Tasks map[string]taskInfo }
+		raw, err := os.ReadFile(in.Manifest)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &m); err != nil {
+			return err
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(raw)) != retr["task_manifest_sha256"] {
+			return fmt.Errorf("catalog changed")
+		}
+		history[0].segmentTasks = m.Tasks
+	}
 	payload, trace, e := preflightWithPolicy(db, retr, in.Graph, in.Policy, history...)
 	if e != nil {
 		return e

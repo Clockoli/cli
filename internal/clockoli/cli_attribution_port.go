@@ -30,7 +30,8 @@ func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, au
 	cutoff := flags.String("cutoff-utc", "", "UTC exclusive cutoff (empty retains frozen offline cohort)")
 	policy := flags.String("matching-policy", "", "versioned matching policy (internal)")
 	output := flags.String("output", "", "new private output directory")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *policy != "" && (!automatic || *policy != attributionparity.GeneralLexicalPolicy) || !filepath.IsAbs(*activity) || !filepath.IsAbs(*manifest) || !filepath.IsAbs(*graph) || !filepath.IsAbs(*output) {
+	contextual := len(history) == 1 && history[0].SegmentMode != ""
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *policy != "" && (!automatic && !contextual || *policy != attributionparity.GeneralLexicalPolicy) || !filepath.IsAbs(*activity) || !filepath.IsAbs(*manifest) || !filepath.IsAbs(*graph) || !filepath.IsAbs(*output) {
 		fmt.Fprintln(stderr, "Port-offline requires absolute --activity-db, --manifest, --graph and --output")
 		return 2
 	}

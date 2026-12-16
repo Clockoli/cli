@@ -395,6 +395,11 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			genericAdjacent(history[0].GenericPrevious, records, offers, tasks, rankMaps, continuations)
 		}
 		boundGeneralOffers(offers)
+		if len(history) == 1 && history[0].SegmentMode != "" {
+			if err := segmentOffers(db, history[0], records, retr, offers, continuations); err != nil {
+				return nil, nil, err
+			}
+		}
 		if len(history) == 1 && history[0].DirectOnly {
 			for alias, options := range offers {
 				for _, option := range options {
@@ -470,8 +475,17 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 				continue
 			}
 		}
+		experimental := len(history) == 1 && history[0].SegmentMode != ""
+		if experimental {
+			for i, text := range snippets {
+				snippets[i] = segmentText(text)
+			}
+		}
 		prior := []any{}
 		if c, ok := continuations[a]; ok && taskmap[c.task] != nil {
+			if experimental {
+				c.previous = segmentText(c.previous)
+			}
 			prior = append(prior, map[string]any{"redacted_context": []string{c.previous}, "partial": true})
 		}
 		if policy != GeneralLexicalPolicy && (utf8.RuneCountInString(strings.Join(chunks, " ")) < 180 || continuation.MatchString(strings.Join(chunks, " ")) || russianContinuation(strings.Join(chunks, " "))) {

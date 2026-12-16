@@ -121,6 +121,7 @@ func TestFrozenAttribution(t *testing.T) {
 	}
 	c.cacheRoot = filepath.Join(root, "cache")
 	check(os.Mkdir(c.cacheRoot, 0700))
+	c.prepare.segmentMode = os.Getenv("FROZEN_CONTEXT")
 	c.prepare.MatchingPolicy = attributionparity.GeneralLexicalPolicy
 	c.prepare.sealed = &tr.Snapshot
 	c.prepare.DB = db

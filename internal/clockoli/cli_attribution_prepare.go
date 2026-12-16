@@ -72,6 +72,7 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 	manifest := flags.String("manifest", "", "task cohort")
 	graph := flags.String("graph", "", "retrospective relationships")
 	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound for retrieval")
+	mode := flags.String("experimental-context", "", "offline only: past or historical")
 	policy := flags.String("matching-policy", "", "versioned matching policy (internal)")
 	cutoff := flags.String("cutoff-utc", "", "UTC exclusive upper bound for source and retrieval")
 	output := flags.String("output", "", "new private output directory")
@@ -107,6 +108,25 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 	if json.Unmarshal(raw, &selected) != nil || len(selected) == 0 {
 		fmt.Fprintln(stderr, "Port-prepare source map invalid")
 		return 2
+	}
+	if *mode != "" {
+		if *mode != "past" && *mode != "historical" {
+			fmt.Fprintln(stderr, "Invalid experimental context")
+			return 2
+		}
+		if len(history) == 0 {
+			history = []attributionparity.ContinuationContext{{}}
+		}
+		history[0].SegmentMode = *mode
+		history[0].DesktopFolders = map[string]string{}
+		for id, entry := range selected {
+			if entry.Agent == "codex" {
+				if name := attributionparity.DesktopContainer(entry.SourcePath, entry.NativeSessionID); name != "" {
+					history[0].DesktopFolders[id] = name
+				}
+			}
+		}
+		*policy = attributionparity.GeneralLexicalPolicy
 	}
 	needsHermes := false
 	for _, entry := range selected {

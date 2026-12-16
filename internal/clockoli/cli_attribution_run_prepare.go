@@ -31,6 +31,7 @@ import (
 // export and the already selected Python-port source inventory. No discovery,
 // production repository access or provider invocation occurs here.
 type AttributionRunPreparation struct {
+	segmentMode                                                  string // isolated replay only
 	sealed                                                       *clockolitime.AttributionSnapshot
 	HermesLive                                                   bool
 	DB, Directory, StorageLogin, Destination, ActorKind, ActorID string
@@ -253,6 +254,9 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 	}
 	// Never use an old preflight to bypass current admission. Stable
 	// per-activity receipts are checked independently by incrementalReuse.
+	if c.segmentMode != "" {
+		h.Write([]byte("\x00segment-v1:" + c.segmentMode))
+	}
 	if c.MatchingPolicy == generalLexicalAlgorithmVersion {
 		h.Write([]byte("\x00ordered-instruction-admission-v3"))
 	}
@@ -767,7 +771,7 @@ func PrepareAttributionRun(ctx context.Context, c AttributionRunPreparation) (At
 		return fail("manifest write failed")
 	}
 	var output, diagnostic bytes.Buffer
-	if runAttributionPortPrepareScoped([]string{"--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--matching-policy", c.MatchingPolicy, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true, history) != 0 {
+	if runAttributionPortPrepareScoped([]string{"--experimental-context", c.segmentMode, "--source-map", c.SourceMap, "--identity-key", c.IdentityKey, "--alias-key", c.AliasKey, "--hermes-state", c.HermesState, "--manifest", result.Manifest, "--graph", c.Graph, "--output", result.Port, "--matching-policy", c.MatchingPolicy, "--cohort-start-utc", c.CohortStartUTC, "--cutoff-utc", c.CutoffUTC}, &output, &diagnostic, true, history) != 0 {
 		return fail("port preparation incomplete")
 	}
 	var summary struct {
