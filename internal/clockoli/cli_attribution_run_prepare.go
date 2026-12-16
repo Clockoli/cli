@@ -179,6 +179,7 @@ func runPreparationArtifacts(root string) (map[string]string, error) {
 		if err != nil {
 			return err
 		}
+		rel = filepath.ToSlash(rel)
 		if rel == "complete.json" {
 			return nil
 		}
@@ -191,7 +192,7 @@ func runPreparationArtifacts(root string) (map[string]string, error) {
 		if len(artifacts) >= 128 {
 			return errors.New("workspace artifact limit")
 		}
-		artifacts[filepath.ToSlash(rel)], err = runPreparationHash(path)
+		artifacts[rel], err = runPreparationHash(path)
 		return err
 	})
 	return artifacts, err
