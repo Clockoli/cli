@@ -17,6 +17,7 @@ import (
 // Only aggregate counts are serializable. Requests are reconstructed on
 // explicit review from the exact verified source, never stored in cleartext.
 type GenericStats struct {
+	IndexTime                                                                        time.Duration `json:"-"`
 	Sources, Unchanged, Appends, Replacements, Decoded, Observations, Usage, Indexed int
 	Origins                                                                          map[string]int
 	HashedBytes                                                                      int64
@@ -271,9 +272,11 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 			}
 			index = append(index, store.IndexedActivity{ID: r.ID, Text: text})
 		}
+		started := time.Now()
 		if e = s.ReplaceIndexedActivities(ctx, id, old, index); e != nil {
 			return stats, nil, e
 		}
+		stats.IndexTime += time.Since(started)
 		stats.Indexed += len(index)
 	}
 	for _, name := range []string{"kimi", "kilocode", "crush"} {

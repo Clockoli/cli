@@ -22,6 +22,7 @@ import (
 // Detailed traces are only held inside this process. Diagnostics never return
 // evidence, project names, source identifiers, tasks or local paths.
 type genericReview struct {
+	segmentation, indexing, preparation, projection     time.Duration
 	Eligible, Pending, Linked, Reused, CalendarRequests int
 	ExecutionMS, Tokens                                 *int64
 	adjacent                                            bool
@@ -60,6 +61,7 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 // The caller has already validated and imported the complete catalog. Never
 // re-import a subset while replaying a previously sealed scope.
 func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapshot ct.TransportSnapshot, items []activitycollect.GenericRequest, start, now time.Time, root string, p AttributionRunPreparation, scope string) error {
+	begin := time.Now()
 	rev, _, e := s.TimeScopeRevision(ctx, scope)
 	if e != nil {
 		return e
@@ -136,9 +138,13 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 		if _, e = corpus.Build(ctx, docs); e != nil {
 			return e
 		}
+		g.segmentation = time.Since(begin)
+		begin = time.Now()
 		if _, e = native.Build(ctx, act); e != nil {
 			return e
 		}
+		g.indexing = time.Since(begin)
+		begin = time.Now()
 		manifest, e := runPreparationManifest(snapshot.Snapshot)
 		if e != nil {
 			return e
@@ -252,6 +258,8 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 		return e
 	}
 	g.Linked = len(sets)
+	g.preparation = time.Since(begin)
+	begin = time.Now()
 	g.calendar, e = projectScope(s, snapshot, scope, start, now)
 	if e != nil {
 		return e
@@ -274,5 +282,6 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 		add(&g.Tokens, w.Tokens)
 	}
 	g.CalendarRequests = len(requests)
+	g.projection = time.Since(begin)
 	return nil
 }
