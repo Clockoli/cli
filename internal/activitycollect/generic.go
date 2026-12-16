@@ -235,7 +235,7 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 			stats.Usage += len(batch.Usage)
 		}
 		if review && (read.Unchanged || read.Appended) {
-			read, e = src.Read(ctx, ai.ClockoliJSONLCursor{})
+			read, e = src.ReplayVerified(ctx, ai.ClockoliJSONLCursor{SourceID: old.SourceIdentity, Offset: old.Offset, SourceSize: old.SourceSize, PrefixSHA256: old.Fingerprint})
 			if e != nil || read.Cursor.PrefixSHA256 != old.Fingerprint || read.Cursor.SourceID != old.SourceIdentity || read.Cursor.Offset != old.Offset {
 				return stats, nil, store.ErrConflict
 			}

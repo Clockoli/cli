@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -30,12 +31,12 @@ type GenericRead struct {
 
 // Use the MVP physical identity in addition to bytes. A checkpoint can move
 // content between the WAL and the main file without changing logical rows.
-func (g GenericSource) image(ctx context.Context) (ClockoliJSONLCursor, int64, error) {
+func (g GenericSource) image(ctx context.Context, includeWAL bool) (ClockoliJSONLCursor, int64, error) {
 	var c ClockoliJSONLCursor
 	h := sha256.New()
 	var n int64
 	paths := []string{g.path}
-	if g.format == "sqlite" {
+	if includeWAL {
 		paths = append(paths, g.path+"-wal")
 	}
 	for i, p := range paths {
@@ -142,6 +143,39 @@ func (g GenericSource) snapshot(ctx context.Context, p genericAIProvider) error 
 // Read only a source returned by DiscoverGeneric. The caller must authenticate
 // the whole prior cursor including authorization dependencies before reuse.
 func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (GenericRead, error) {
+	return g.read(ctx, prior, false, true)
+}
+
+// ReplayVerified reconstructs the exact input set for an offline review
+// after a complete authenticated scan. Never use this for collecting new
+// observations. Rehash every byte, including events we need not decode.
+func (g GenericSource) ReplayVerified(ctx context.Context, verified ClockoliJSONLCursor) (GenericRead, error) {
+	if verified.SourceID == "" || verified.Offset != verified.SourceSize {
+		return GenericRead{}, errGenericObservation
+	}
+	out, e := g.read(ctx, ClockoliJSONLCursor{}, true, false)
+	if e != nil || out.Cursor != verified {
+		return GenericRead{}, errGenericObservation
+	}
+	return out, nil
+}
+
+// The active wire profile selects by literal message type. A record
+// lacking every selector cannot contribute an event. Escapes, catch-all
+// rules, metadata and unknown profiles always take the ordinary path.
+func matchesWireSelector(b []byte, p genericProfile) bool {
+	if len(p.Sources) != 1 || p.Sources[0].Kind != "message.type" || bytes.IndexByte(b, '\\') >= 0 || bytes.Contains(b, []byte("metadata")) {
+		return true
+	}
+	for _, rule := range p.Sources[0].Rules {
+		if rule.When == "" || bytes.Contains(b, []byte(rule.When)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, replay, retry bool) (GenericRead, error) {
 	var out GenericRead
 	profile, e := selectedProfile(g.provider)
 	if e != nil || !canonicalNative(g.path, false) {
@@ -204,12 +238,16 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 		resume = false
 		return nil
 	}
+	var retryAt ClockoliJSONLCursor
 	watch.scan = func(ctx context.Context, p genericAIProvider) error {
 		if g.format == "jsonl" {
 			if !p.fileNames["wire.jsonl"] {
 				return errGenericObservation
 			}
 			result, e := readClockoliJSONLSourceWithBudget(ctx, g.path, prior, func(offset int64, reset bool, b []byte) error {
+				if replay && offset > 0 && !matchesWireSelector(b, profile) {
+					return nil
+				}
 				pos = offset
 				var m map[string]any
 				if json.Unmarshal(b, &m) != nil || m == nil {
@@ -232,7 +270,12 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 			out.Unchanged = out.Appended && out.Cursor == prior
 			return nil
 		}
-		c, n, e := g.image(ctx)
+		missingWAL := false
+		if retry && g.format == "sqlite" {
+			_, statErr := os.Lstat(g.path + "-wal")
+			missingWAL = os.IsNotExist(statErr)
+		}
+		c, n, e := g.image(ctx, g.format == "sqlite")
 		out.HashedBytes += n
 		if e != nil {
 			return e
@@ -286,14 +329,35 @@ func (g GenericSource) Read(ctx context.Context, prior ClockoliJSONLCursor) (Gen
 		default:
 			return errGenericObservation
 		}
-		after, n, e := g.image(ctx)
+		after, n, e := g.image(ctx, g.format == "sqlite")
 		out.HashedBytes += n
+		// A first read of a closed WAL-mode database can create an
+		// empty WAL. Do not accept the mismatched image. Require the same
+		// main file and repeat one complete verified transaction instead.
+		if missingWAL && e == nil && after != c && after.SourceID == c.SourceID {
+			if info, err := os.Lstat(g.path + "-wal"); err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+				check, bytesRead, err := g.image(ctx, false)
+				out.HashedBytes += bytesRead
+				if err == nil && check == c {
+					retryAt = after
+				}
+			}
+		}
 		if e != nil || after != c {
 			return errGenericObservation
 		}
 		return nil
 	}
 	_, e = profile.Parser.Parse(context.WithValue(ctx, genericObservationKey{}, watch))
+	if retryAt.SourceID != "" {
+		second, err := g.read(ctx, ClockoliJSONLCursor{}, false, false)
+		if err != nil || second.Cursor != retryAt {
+			return GenericRead{}, errGenericObservation
+		}
+		second.Records += out.Records
+		second.HashedBytes += out.HashedBytes
+		return second, nil
+	}
 	if e != nil || watch.err != nil || out.Cursor.SourceID == "" {
 		return GenericRead{}, errGenericObservation
 	}
