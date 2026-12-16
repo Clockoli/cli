@@ -26,6 +26,7 @@ import (
 // Config requires the existing, frozen Python source index and authorized
 // source inventory. Build does not ingest arbitrary native sources or labels.
 type Config struct {
+	Generic map[string]attributionsource.GenericSegment
 	// Optional, private in-memory projection keyed by the native event alias.
 	Actions                                                                                       map[string]string
 	SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
@@ -104,7 +105,7 @@ func fileDigest(path string) (string, error) {
 func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }
 func readIndex(db *sql.DB, start, cutoff string) (map[string]sourceRow, map[string]indexRow, error) {
 	sources := map[string]sourceRow{}
-	rows, e := db.Query("select source_id,agent,lineage_id,repository,branch,source_fingerprint from sources where agent in ('codex','claude','hermes','opencode')")
+	rows, e := db.Query("select source_id,agent,lineage_id,repository,branch,source_fingerprint from sources where agent in ('codex','claude','hermes','opencode','kimi','kilocode','crush')")
 	if e != nil {
 		return nil, nil, e
 	}
@@ -376,7 +377,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	}
 	// Source order follows Python's index iteration; no alternative source selector.
 	// SELECT * without ORDER BY produces table scan/rowid order for the frozen index.
-	rows, e := idx.QueryContext(ctx, "select source_id from sources where agent in ('codex','claude','hermes','opencode')")
+	rows, e := idx.QueryContext(ctx, "select source_id from sources where agent in ('codex','claude','hermes','opencode','kimi','kilocode','crush')")
 	if e != nil {
 		return result, e
 	}
@@ -394,6 +395,16 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	rows.Close()
 	if e != nil {
 		return result, e
+	}
+	for id, r := range c.Generic {
+		if row, ok := indexed[id]; ok {
+			if r.Source != row.Source || r.Agent != sources[row.Source].Agent || IdentityEvent(idKey, r.Agent, r.Source, r.ID) != id || !r.Allowed() {
+				return result, errors.New("generic source changed")
+			}
+			if e = add(id, r.Text); e != nil {
+				return result, e
+			}
+		}
 	}
 	for _, sid := range sourceOrder {
 		if ctx.Err() != nil {

@@ -432,7 +432,7 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  WHERE i.end_ms>=?1 AND i.end_ms<?2
  UNION ALL
  SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0 FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
- WHERE a.harness='codex' AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
+ WHERE a.harness IN ('codex','kimi') AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
  UNION ALL
  SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0
@@ -446,7 +446,11 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
  LEFT JOIN usage_events u ON r.response_id IS NULL AND u.session_id=w.child_session_id
  AND (u.source_id=w.source_id OR w.harness='opencode')
- AND ((w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
+ AND ((w.harness='kimi' AND u.turn_id=w.operation_id AND u.scope_kind='message'
+      AND u.semantics='delta' AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished)
+ OR (w.harness='kilocode' AND u.scope_id=w.evidence_id AND u.scope_kind='message'
+     AND u.semantics='delta' AND u.timestamp_ms>=w.timestamp_ms AND u.timestamp_ms<?2)
+ OR (w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
  OR (w.harness='codex' AND ((w.last_offset>0 AND u.ordinal>w.first_offset AND u.ordinal<w.last_offset)
  OR (w.last_offset=0 AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished))
      AND (u.semantics='delta' OR (u.semantics='cumulative' AND u.scope_kind='owner')))
@@ -652,11 +656,18 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 // separately. Reasoning is contained in output. Never add it a second time.
 func tokenTotal(agent string, in, cached, write sql.NullInt64, output *sql.NullInt64, reason, native sql.NullInt64) (sql.NullInt64, error) {
 	var empty sql.NullInt64
-	if agent != "hermes" && agent != "codex" && agent != "claude" && agent != "opencode" {
+	if agent == "kilocode" {
+		// Both cache categories are subsets of the UI's total input.
+		if !in.Valid || !output.Valid || !native.Valid || native.Int64 < in.Int64 || native.Int64-in.Int64 != output.Int64 {
+			return empty, nil
+		}
+		return native, nil
+	}
+	if agent != "kimi" && agent != "hermes" && agent != "codex" && agent != "claude" && agent != "opencode" {
 		return empty, nil
 	}
 	fields := []sql.NullInt64{in, cached, *output}
-	if agent == "hermes" || agent == "opencode" {
+	if agent == "kimi" || agent == "hermes" || agent == "opencode" {
 		fields = append(fields, write)
 	}
 	var total *int64

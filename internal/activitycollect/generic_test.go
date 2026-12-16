@@ -85,7 +85,7 @@ func TestNativeGenericRestart(t *testing.T) {
 		return stats, rows
 	}
 	a, r := run(false, 0)
-	if len(r) != 2 || a.Origins["child"] != 2 || !r[0].End.IsZero() {
+	if len(r) != 1 || a.Origins["child"] != 2 {
 		t.Fatal("origins", a, len(r))
 	}
 	if a, _ = run(false, 0); a.Unchanged != 3 {
@@ -97,7 +97,7 @@ func TestNativeGenericRestart(t *testing.T) {
 	genericFile(t, ui, head+api+"]")
 	exec("UPDATE sessions SET parent_session_id=NULL WHERE id='c'")
 	a, r2 := run(false, 2)
-	if a.Appends != 1 || a.Replacements != 2 || a.Origins["probable"] != 1 || len(r2) != 2 || r2[1].ID != r[1].ID || r2[0].End.Sub(r2[0].Start).Milliseconds() != 5000 {
+	if a.Appends != 1 || a.Replacements != 2 || a.Origins["probable"] != 1 || len(r2) != 2 || r2[1].ID != r[0].ID || r2[0].End.Sub(r2[0].Start).Milliseconds() != 5000 {
 		t.Fatal("reconciliation", a, len(r2))
 	}
 	run(false, 2)

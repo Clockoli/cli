@@ -1,6 +1,7 @@
 package attributionparity
 
 import (
+	"github.com/Clockoli/cli/internal/attributionprivacy"
 	"net/url"
 	"regexp"
 	"strings"
@@ -280,4 +281,10 @@ func referencedTasks(row activity, tasks map[string]any) map[string]bool {
 		}
 	}
 	return found
+}
+
+// SafeLocalInput reuses the preflight policy before a generic request can
+// become conversation context. Full candidate-dependent admission still runs.
+func SafeLocalInput(text string) bool {
+	return !personalWork.MatchString(text) && !generatedContext.MatchString(text) && !generalMachine.MatchString(text) && !sensitiveClause.MatchString(text) && !attributionprivacy.HasPassword(text)
 }

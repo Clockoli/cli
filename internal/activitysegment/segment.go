@@ -194,3 +194,9 @@ func Hermes(input []HermesMessage) []HermesMessage {
 	}
 	return out
 }
+
+// GenericInput requires an independently corroborated channel on a root
+// session. Only a sealed wire turn or a standalone UI instruction is ready.
+func GenericInput(origin, parent string, wire, closed bool) bool {
+	return origin == "corroborated" && parent == "" && (!wire || closed)
+}

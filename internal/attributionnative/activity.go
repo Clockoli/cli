@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/pkg/ai"
 	"io"
 	"os"
@@ -245,6 +246,7 @@ func codexBoundariesBefore(path, sourceID string, idKey, aliasKey []byte, cutoff
 // Config names the unchanged source artifacts and the create-once output. No
 // source discovery or live collector is performed by this package.
 type Config struct {
+	Generic                                                                                               map[string]attributionsource.GenericSegment
 	Corpus, SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
 	HermesLive                                                                                            bool
 }
@@ -578,10 +580,22 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				continue
 			}
 		}
-		if agent != "codex" && agent != "claude" && agent != "hermes" && agent != "opencode" {
-			continue
-		}
 		b, hasBoundary := native[event]
+		if agent != "codex" && agent != "claude" && agent != "hermes" && agent != "opencode" {
+			r, ok := c.Generic[event]
+			if !ok || r.Agent != agent || !r.Allowed() || r.Source != sid || r.Stamp() != utc {
+				return result, fmt.Errorf("unverified generic source")
+			}
+			b = boundary{Start: utc, Status: "user_message_boundary_only"}
+			if r.Turn != "" {
+				b.Turn = keyed(aliasKey, "generic-turn", r.Turn)
+			}
+			if r.End.After(r.Start) {
+				b.End = r.End.UTC().Format("2006-01-02T15:04:05.000Z")
+				b.Status = "completed"
+			}
+			hasBoundary = true
+		}
 		if agent == "opencode" && !hasBoundary {
 			return result, fmt.Errorf("OpenCode native user identity mismatch")
 		}
@@ -722,3 +736,6 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	success = true
 	return result, nil
 }
+
+// ActivityAlias follows the normal native activity identity mapping.
+func ActivityAlias(key []byte, event string) string { return "A" + keyed(key, "activity", event) }

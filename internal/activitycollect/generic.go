@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/internal/activitysegment"
 	"strconv"
 	"strings"
 	"time"
@@ -117,7 +118,9 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 			if format == "json" {
 				owner = oid
 			}
-			requests = append(requests, GenericRequest{ID: oid, Source: id, Session: sid, Turn: ob.TurnID, Agent: name, Repository: src.Repository(), Body: r.Text, Start: r.At, End: r.End, Cursor: c})
+			if activitysegment.GenericInput(r.Facts["human"], r.Parent, format == "jsonl", r.Capabilities().Timing) {
+				requests = append(requests, GenericRequest{ID: oid, Source: id, Session: sid, Turn: ob.TurnID, Agent: name, Repository: src.Repository(), Body: r.Text, Start: r.At, End: r.End, Cursor: c})
+			}
 		}
 		if u := r.Usage; u != nil && !r.Invalid && r.Total != nil && ms > 0 && !r.SessionTotal && !r.Child {
 			scope := oid

@@ -32,6 +32,7 @@ import (
 // Config does not discover source files, Gold references, or tasks. Output and
 // TitlesOutput must not exist. The identity key and source-map remain private.
 type Config struct {
+	Generic                                                              []GenericSegment
 	SourceMap, IdentityKey, HermesState, Output, TitlesOutput, CutoffUTC string
 	// HermesLive opts into a bounded, WAL-visible read transaction on HermesState.
 	// The frozen/offline path remains the default.
@@ -746,6 +747,9 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	}
 	defer tx.Rollback()
 	b := builder{tx: tx, key: key, result: result, cutoff: cutoff, cohortStart: cohortStart}
+	if e = b.generic(c.Generic); e != nil {
+		return result, e
+	}
 	ids := make([]string, 0, len(inventory))
 	lookup := map[string]string{}
 	for sid, entry := range inventory {

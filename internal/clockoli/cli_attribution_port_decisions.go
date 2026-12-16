@@ -34,6 +34,8 @@ type PortActivityEvidence struct {
 // The caller must obtain those from durable candidate-scoped manual decisions.
 // This pure translator does not write, look up overrides, or invoke a provider.
 type PortDecisionTranslation struct {
+	// Offline collection has no provider response. Leave semantic cases pending.
+	deterministicOnly                                        bool
 	retained                                                 map[string]activitystore.ReconciliationCandidateSet
 	Draft, Trace                                             []byte
 	Results                                                  []attributionprovider.BatchDecision
@@ -123,7 +125,7 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			offered[id] = true
 		}
 		caseOptions[c.ID] = offered
-		if _, retain := in.retained[c.ID]; !retain {
+		if _, retain := in.retained[c.ID]; !retain && !in.deterministicOnly {
 			cases = append(cases, attributionprovider.BatchCase{ID: c.ID, TaskOptions: c.Options})
 		}
 	}
@@ -203,7 +205,13 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			}
 			continue
 		}
+		if in.deterministicOnly && caseOptions[alias] != nil {
+			continue
+		}
 		sort.Strings(ids)
+		if in.deterministicOnly {
+			in.BatchContextID = s.ScopedID("offline-explicit-v1", in.ScopeID, evidence.ID, evidence.Cursor.Fingerprint, strings.Join(ids, "\x00"))
+		}
 		for _, id := range ids {
 			task := in.Tasks[id]
 			selected := chosen[alias][id] || deterministic[alias][id]
@@ -239,7 +247,7 @@ func TranslatePortDecisions(s *activitystore.Store, in PortDecisionTranslation) 
 			rows = append(rows, row)
 		}
 	}
-	if len(rows) > 8192 || len(rows) == 0 && len(trace.Offers) != 0 && len(in.retained) == 0 {
+	if len(rows) > 8192 || len(rows) == 0 && len(trace.Offers) != 0 && len(in.retained) == 0 && !in.deterministicOnly {
 		return nil, portTranslationError()
 	}
 	return rows, nil
