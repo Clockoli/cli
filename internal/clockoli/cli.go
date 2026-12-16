@@ -145,6 +145,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, Version)
 		return 0
 	}
+	if args[0] == "generic" {
+		return runGeneric(args[1:], stdout, stderr)
+	}
 	if args[0] == "attribution" {
 		return runAttribution(args, stdout, stderr)
 	}
