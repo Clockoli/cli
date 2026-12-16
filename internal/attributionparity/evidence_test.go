@@ -152,3 +152,74 @@ func TestCrossProjectMentionCannotAuthorizePersonalWork(t *testing.T) {
 		t.Fatal("owner omitted", got)
 	}
 }
+
+func TestCodexSecondaryMessageDoesNotEraseVerifiedSubject(t *testing.T) {
+	const subject = "Validate warehouse inventory timestamps before shipment reconciliation."
+	const next = "Repair inventory timestamps in warehouse shipment reconciliation and recheck the export."
+	const side = "Remove this label from display. LOCAL_SENTINEL"
+	tasks := map[string]any{"task": map[string]any{"canonical_url": "https://github.com/org/waterway/issues/9"}}
+	row := func(id, turn, stamp, msg string) activity {
+		raw, _ := json.Marshal([]string{msg})
+		return activity{Alias: id, Agent: "codex", Logical: "thread", Status: "completed",
+			Repository: sql.NullString{Valid: true, String: "org/waterway"}, Turn: sql.NullString{Valid: true, String: turn},
+			UTC: "2026-06-17T12:" + stamp + ":00Z", Chunks: string(raw)}
+	}
+	for _, tt := range []struct {
+		name, extra, followup string
+		want                  bool
+	}{
+		{"resume subject", side, next, true},
+		{"bare continuation", side, "Continue", false},
+		{"only ranking noise", side, next, true},
+		{"personal transition", "Move this to my private project", next, false},
+		{"other work", "Switch to a new project", next, false},
+		{"other task", "Review issue #42", next, false},
+		{"unrelated", side, "Plan the weekend shopping trip", false},
+		{"new project", side, next, false},
+		{"new branch", side, next, false},
+		{"different turn", side, next, false},
+		{"unverified", side, next, false},
+		{"running", side, next, false},
+		{"missing turn", side, next, false},
+		{"contextual", side, next, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := row("a", "one", "00", subject)
+			b := row("b", "one", "01", tt.extra)
+			c := row("c", "two", "09", tt.followup)
+			h := ContinuationContext{Tasks: map[string]string{"a": "task"}}
+			switch tt.name {
+			case "new project":
+				b.Repository.String = "someone/waterway"
+			case "new branch":
+				a.Branch = sql.NullString{Valid: true, String: "a"}
+				b.Branch = sql.NullString{Valid: true, String: "b"}
+			case "different turn":
+				b.Turn.String = "other"
+			case "unverified":
+				delete(h.Tasks, "a")
+			case "missing turn":
+				c.Turn = sql.NullString{}
+			case "running":
+				c.Status = "incomplete"
+			case "contextual":
+				h.Contextual = map[string]bool{"a": true}
+			}
+			rows := map[string]activity{"a": a, "b": b, "c": c}
+			result := map[string]continuationEvidence{}
+			offers := map[string]map[string]any{}
+			if tt.name == "only ranking noise" {
+				offers["b"] = map[string]any{"task": map[string]any{"status": "model_candidate", "evidence": "ranked_lexical_temporal"}}
+			}
+			carryVerified(h, map[string]string{"a": "g", "b": "g", "c": "g"}, rows, offers, tasks, nil, result)
+			admitWork(rows, offers, tasks, result)
+			if len(offers["b"]) != 0 || (offers["c"]["task"] != nil) != tt.want {
+				t.Fatal("unexpected disclosure or lost candidate", offers)
+			}
+			if tt.want && (offers["c"]["task"].(map[string]any)["status"] != "model_candidate" ||
+				!strings.Contains(result["c"].previous, subject) || strings.Contains(result["c"].previous, "LOCAL_SENTINEL")) {
+				t.Fatal("wrong continuation context")
+			}
+		})
+	}
+}

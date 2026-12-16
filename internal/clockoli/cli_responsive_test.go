@@ -103,6 +103,11 @@ func TestEvidenceUpgradeSchedulesQuietSourcesOnce(t *testing.T) {
 	if changed := d.recordChanges(prior, prior); changed["claude"] || !changed["codex"] || !changed["hermes"] {
 		t.Fatal("missing or overly broad upgrade", changed)
 	}
+	d.EvidenceVersion = 3
+	d.Pending = nil
+	if changed := d.recordChanges(prior, prior); len(changed) != 1 || !changed["codex"] {
+		t.Fatal("only Codex continuity changed", changed)
+	}
 	d.Pending = nil
 	if changed := d.recordChanges(prior, prior); len(changed) != 0 {
 		t.Fatal("repeat upgrade", changed)

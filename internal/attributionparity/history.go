@@ -41,6 +41,7 @@ type conversation struct {
 	task                  string
 	steps                 int
 	resumed               bool
+	interrupted           bool
 }
 
 func differentTarget(r activity, url string) bool {
@@ -56,6 +57,11 @@ func differentTarget(r activity, url string) bool {
 		}
 	}
 	return false
+}
+
+func (c conversation) subjectOverlap(text string) int {
+	shared := allTokens(directText(c.anchor)+" "+directText(c.subject), 6)
+	return intersection(shared, allTokens(text, 6))
 }
 
 func (c conversation) related(r activity, url string) bool {
@@ -85,6 +91,13 @@ func (c conversation) related(r activity, url string) bool {
 			}
 		}
 	}
+	if c.interrupted {
+		// Only independent subject evidence can resume the task. Never
+		// inherit it from a terse follow-up across an unverified message.
+		return r.Turn.Valid && r.Turn.String != "" && gap <= 24*time.Hour &&
+			r.Repository == c.last.Repository && r.Branch == c.last.Branch &&
+			c.subjectOverlap(s) >= 4
+	}
 	if gap > 24*time.Hour {
 		return !differentTarget(r, url) && !changedSubject(s) && c.resumeHeading(r, url) != ""
 	}
@@ -93,8 +106,7 @@ func (c conversation) related(r activity, url string) bool {
 	}
 	// Require content overlap for substantial requests. Terse feedback and
 	// workflow commands are meaningful only next to an established subject.
-	shared := allTokens(directText(c.anchor)+" "+directText(c.subject), 6)
-	n := intersection(shared, allTokens(s, 6))
+	n := c.subjectOverlap(s)
 	if n >= 4 {
 		return true
 	}
@@ -201,6 +213,18 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 		}
 		task := state.task
 		info := tasks[task].(map[string]any)
+		// Codex can deliver multiple user messages in one native turn.
+		// Do not use an unlinked addition as context, or let it silently
+		// discard a verified subject for the next independent request.
+		last := state.last
+		if confirmed == "" && r.Agent == "codex" && r.Turn.Valid && r.Turn.String != "" && r.Turn == last.Turn &&
+			anchors[last.Alias] == task && r.Repository.Valid && r.Repository == last.Repository && r.Branch == last.Branch &&
+			!changedSubject(s) && !realSwitch.MatchString(s) && !personalWork.MatchString(s) &&
+			!differentTarget(r, info["canonical_url"].(string)) && len(referencedTasks(r, tasks)) == 0 {
+			states[key] = conversation{anchor: last, last: last, subject: last, task: task, interrupted: true}
+			delete(fallback, key)
+			continue
+		}
 		handover := state.anchor.Logical != r.Logical && state.steps == 0
 		if !handover && !state.related(r, info["canonical_url"].(string)) {
 			recent, ok := fallback[key]
@@ -214,6 +238,7 @@ func carryVerified(h ContinuationContext, groups map[string]string, rows map[str
 			}
 			state = recent
 		}
+		state.interrupted = false
 		preceding := state.last
 		actual, _ := instructionEvidence(stringsJSON(r.Chunks), instructionBudget)
 		current := strings.Join(actual, " ")

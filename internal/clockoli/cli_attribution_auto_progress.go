@@ -156,7 +156,9 @@ func automaticInventory(ctx context.Context, root string, scope any, allowed map
 				if e := evidence.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN reconciliation_links l ON l.decision_id=d.id WHERE d.source_id=?)`, id).Scan(&linked); e != nil {
 					return nil, e
 				}
-				if linked {
+				if linked && harness == "codex" {
+					body = append(body, "verified-conversation-v2"...)
+				} else if linked {
 					body = append(body, "verified-conversation-v1"...)
 				}
 			}

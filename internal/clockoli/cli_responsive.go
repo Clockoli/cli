@@ -21,7 +21,7 @@ func (d *dailyRun) recordChanges(current, prior []collectionHarness) map[string]
 	// Revisit quiet conversation sources after admission changes. The
 	// per-case receipts still decide whether any provider work is due.
 	previousVersion := d.EvidenceVersion
-	d.EvidenceVersion = 3
+	d.EvidenceVersion = 4
 	previous := map[string]collectionHarness{}
 	for _, h := range prior {
 		previous[h.Harness] = h
@@ -33,7 +33,10 @@ func (d *dailyRun) recordChanges(current, prior []collectionHarness) map[string]
 			delete(d.Pending, h.Harness)
 			continue
 		}
-		if previousVersion < 2 && h.Harness == "claude" || previousVersion < 3 && (h.Harness == "codex" || h.Harness == "hermes") || h.Missing > 0 || old.Sources != h.Sources || old.State != h.State || h.Harness != "codex" && (h.Observations > 0 || h.UsageEvents > 0) {
+		upgrade := previousVersion < 2 && h.Harness == "claude" ||
+			previousVersion < 3 && h.Harness == "hermes" ||
+			previousVersion < 4 && h.Harness == "codex"
+		if upgrade || h.Missing > 0 || old.Sources != h.Sources || old.State != h.State || h.Harness != "codex" && (h.Observations > 0 || h.UsageEvents > 0) {
 			d.Pending[h.Harness] = true
 			changed[h.Harness] = true
 		}
