@@ -144,7 +144,7 @@ func runGeneric(args []string, out, diag io.Writer) int {
 			return fail()
 		}
 		defer os.RemoveAll(scratch)
-		result.Review = &genericReview{}
+		result.Review = &genericReview{adjacent: true}
 		if e = result.Review.run(ctx, s, snap, requests, now, scratch); e != nil {
 			return fail()
 		}

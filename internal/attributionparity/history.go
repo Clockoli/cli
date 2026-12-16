@@ -12,12 +12,13 @@ import (
 // Tasks contains prior verified decisions by activity alias, never expected
 // answers. Groups maps selected native sources to unbranched conversations.
 type ContinuationContext struct {
-	DirectOnly bool
-	Actions    map[string]string
-	ConfirmRun func(runURL, taskURL string) string
-	Tasks      map[string]string
-	Contextual map[string]bool
-	Groups     map[string]string
+	GenericPrevious map[string]string // contiguous native human inputs from a granted generic source
+	DirectOnly      bool
+	Actions         map[string]string
+	ConfirmRun      func(runURL, taskURL string) string
+	Tasks           map[string]string
+	Contextual      map[string]bool
+	Groups          map[string]string
 }
 
 var changeSubject = regexp.MustCompile(`(?i)\b(?:switch(?:ing)? (?:to|projects?)|unrelated (?:work|task|project)|(?:new|different|another) (?:issue|task|project|repo)\b|personal (?:project|repo)|instead work on)\b|переключ|друг(?:ой|ую) (?:задач|проект)|новая задача`)

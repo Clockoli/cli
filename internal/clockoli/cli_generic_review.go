@@ -24,6 +24,7 @@ import (
 type genericReview struct {
 	Eligible, Pending, Linked, Reused, CalendarRequests int
 	ExecutionMS, Tokens                                 *int64
+	adjacent                                            bool
 	trace, draft                                        []byte
 	evidence                                            map[string]PortActivityEvidence
 	links                                               map[string]string
@@ -146,7 +147,21 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 			return e
 		}
 		in := parity.Inputs{ActivityDB: act.Output, Manifest: path("manifest"), Graph: path("graph"), CohortStartUTC: p.CohortStartUTC, CutoffUTC: p.CutoffUTC, Policy: parity.GeneralLexicalPolicy}
-		if e = parity.Run(in, path("offline")); e != nil {
+		var history []parity.ContinuationContext
+		if g.adjacent {
+			aliases := map[string]string{}
+			for a, o := range input.Evidence {
+				aliases[o.ID] = a
+			}
+			prev := map[string]string{}
+			for _, r := range items {
+				if a, b := aliases[r.ID], aliases[r.Previous]; a != "" && b != "" {
+					prev[a] = b
+				}
+			}
+			history = []parity.ContinuationContext{{GenericPrevious: prev}}
+		}
+		if e = parity.Run(in, path("offline"), history...); e != nil {
 			return e
 		}
 		g.draft, e = os.ReadFile(path("offline/provider-input-draft-v4.json"))

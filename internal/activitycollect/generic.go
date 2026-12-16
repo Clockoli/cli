@@ -22,9 +22,9 @@ type GenericStats struct {
 	HashedBytes                                                                      int64
 }
 type GenericRequest struct {
-	ID, Source, Session, Turn, Agent, Repository, Body string
-	Start, End                                         time.Time
-	Cursor                                             store.CursorState
+	ID, Source, Session, Turn, Agent, Repository, Body, Previous string
+	Start, End                                                   time.Time
+	Cursor                                                       store.CursorState
 }
 
 func (GenericRequest) MarshalJSON() ([]byte, error) { return nil, errors.New("private request") }
@@ -66,7 +66,7 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 		b.Turns = append(b.Turns, active)
 		active = store.Turn{}
 	}
-	var owner string
+	var owner, previousInput string
 	for _, r := range read.Events {
 		sid := s.ScopedID("generic-session", name, src.Repository(), r.Session)
 		if active.ID != "" && active.SessionID != sid {
@@ -111,6 +111,10 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 		if r.Kind == "text" || r.Kind == "user_feedback" {
 			owner = ""
 		}
+		prior := previousInput
+		if r.Begin || r.Interrupted || r.Kind == "user_feedback" || r.Kind == "text" || r.Child || r.Invalid || r.Generated || r.Hidden || r.Service {
+			previousInput = ""
+		}
 		if r.Capabilities().Human {
 			ob.Kind = "message"
 			ob.Role = "user"
@@ -119,7 +123,8 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 				owner = oid
 			}
 			if activitysegment.GenericInput(r.Facts["human"], r.Parent, format == "jsonl", r.Capabilities().Timing) {
-				requests = append(requests, GenericRequest{ID: oid, Source: id, Session: sid, Turn: ob.TurnID, Agent: name, Repository: src.Repository(), Body: r.Text, Start: r.At, End: r.End, Cursor: c})
+				requests = append(requests, GenericRequest{Previous: prior, ID: oid, Source: id, Session: sid, Turn: ob.TurnID, Agent: name, Repository: src.Repository(), Body: r.Text, Start: r.At, End: r.End, Cursor: c})
+				previousInput = oid
 			}
 		}
 		if u := r.Usage; u != nil && !r.Invalid && r.Total != nil && ms > 0 && !r.SessionTotal && !r.Child {

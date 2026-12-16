@@ -391,6 +391,9 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			verifiedActionOffers(records, offers, tasks, history[0])
 		}
 		pruned["no_authorized_work_context"] += admitWork(records, offers, tasks, continuations)
+		if len(history) == 1 && len(history[0].GenericPrevious) > 0 {
+			genericAdjacent(history[0].GenericPrevious, records, offers, tasks, rankMaps, continuations)
+		}
 		boundGeneralOffers(offers)
 		if len(history) == 1 && history[0].DirectOnly {
 			for alias, options := range offers {
