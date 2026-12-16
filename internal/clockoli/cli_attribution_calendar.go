@@ -56,11 +56,15 @@ func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot
 	}
 	p := flags.prepare
 	scope := s.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
+	return projectScope(s, t, scope, from, now)
+}
+func projectScope(s *activitystore.Store, t clockolitime.TransportSnapshot, scope string, from, now time.Time) (taskCalendar, error) {
+	var out taskCalendar
 	samples, e := s.WorkSamples(context.Background(), scope, from.UnixMilli(), now.UnixMilli())
 	if e != nil {
 		return out, e
 	}
-	out = taskCalendar{1, t.Repository.ID, t.Repository.Branch, p.StorageLogin, now.UnixMilli(), from.UnixMilli(), []calendarTask{}, []calendarWork{}}
+	out = taskCalendar{1, t.Repository.ID, t.Repository.Branch, t.Repository.StorageLogin, now.UnixMilli(), from.UnixMilli(), []calendarTask{}, []calendarWork{}}
 	ids := map[string]int{}
 	measured := map[int]bool{}
 	for _, sample := range samples {

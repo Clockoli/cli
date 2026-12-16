@@ -53,6 +53,12 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 	if e = runPreparationTasks(ctx, s, p, snapshot.Snapshot); e != nil {
 		return e
 	}
+	return g.reviewScope(ctx, s, snapshot, items, start, now, root, p, scope)
+}
+
+// The caller has already validated and imported the complete catalog. Never
+// re-import a subset while replaying a previously sealed scope.
+func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapshot ct.TransportSnapshot, items []activitycollect.GenericRequest, start, now time.Time, root string, p AttributionRunPreparation, scope string) error {
 	rev, _, e := s.TimeScopeRevision(ctx, scope)
 	if e != nil {
 		return e
@@ -231,7 +237,7 @@ func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.Tra
 		return e
 	}
 	g.Linked = len(sets)
-	g.calendar, e = calendarProjection(s, snapshot, now)
+	g.calendar, e = projectScope(s, snapshot, scope, start, now)
 	if e != nil {
 		return e
 	}

@@ -16,7 +16,7 @@ import (
 
 // Also runs unchanged against the baseline. Only use sealed, checkpointed
 // copies. Never open the supplied ledger for writing. Print hashes only.
-func frozenLedger(t *testing.T) (*store.Store, string) {
+func frozenLedger(t *testing.T, inspect ...func(*sql.DB)) (*store.Store, string) {
 	t.Helper()
 	dir := os.Getenv("CLOCKOLI_FROZEN_REPLAY")
 	if dir == "" {
@@ -50,7 +50,10 @@ func frozenLedger(t *testing.T) (*store.Store, string) {
 	if e != nil {
 		t.Fatal("read")
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
+	for _, fn := range inspect {
+		fn(db)
+	}
 	var id string
 	if db.QueryRow("SELECT id FROM time_scopes ORDER BY id LIMIT 1").Scan(&id) != nil {
 		t.Fatal("missing scope")
