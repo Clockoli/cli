@@ -15,10 +15,10 @@ import (
 func TestAutomaticEmptyMapCannotCompleteUncheckedClaudePhysicalIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name, transcript string
-		identityChecked bool
-		wantEmpty int
-		mutate func(*automaticMapCheckpoint)
-		wantError bool
+		identityChecked  bool
+		wantEmpty        int
+		mutate           func(*automaticMapCheckpoint)
+		wantError        bool
 	}{
 		{name: "legacy-mixed", transcript: `{"type":"progress","sessionId":"a"}` + "\n" + `{"type":"progress","sessionId":"b"}` + "\n" + `{"type":"progress","sessionId":"a"}` + "\n"},
 		{name: "checked-single", transcript: `{"type":"progress","sessionId":"a"}` + "\n", identityChecked: true, wantEmpty: 1},
