@@ -35,7 +35,7 @@ func readRequestIndex(ctx context.Context, root string) (requestIndex, error) {
 	if err := ai.CheckHermesSourceSealed(path); err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "immutable=1&mode=ro"}
+	u := url.URL{Scheme: "file", Path: sqliteURIPath(path), RawQuery: "immutable=1&mode=ro"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err

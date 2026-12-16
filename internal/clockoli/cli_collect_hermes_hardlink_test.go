@@ -11,6 +11,7 @@ func TestHermesCollectCLIHardlinkedMainsDoNotReconcileMissing(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	hermes := filepath.Join(root, "hermes")
 	t.Setenv("HERMES_HOME", hermes)
 	native, main := hermesCLISource(t, hermes, ".")

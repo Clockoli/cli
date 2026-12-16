@@ -55,7 +55,7 @@ func noEligibleCollectedActivity(ctx context.Context, store *activitystore.Store
 	if startErr != nil || endErr != nil || !start.Before(end) {
 		return false, errors.New("invalid empty cohort bounds")
 	}
-	rows, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro"}).String())
+	rows, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: sqliteURIPath(dbPath), RawQuery: "mode=ro"}).String())
 	if err != nil {
 		return false, err
 	}

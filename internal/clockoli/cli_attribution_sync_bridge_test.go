@@ -42,7 +42,9 @@ func TestSyncMissingBridgeDoesNotInvokeProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
 	codexHome := filepath.Join(home, "codex")
 	t.Setenv("CODEX_HOME", codexHome)

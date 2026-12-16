@@ -20,7 +20,9 @@ func TestAttributionRunIncrementalSubsetCachePermissionHidesPath(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	private := filepath.Join(home, "private")
 	if err := os.Mkdir(private, 0700); err != nil {
 		t.Fatal(err)

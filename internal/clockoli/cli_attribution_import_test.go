@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/testfs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -269,13 +270,13 @@ func TestAttributionImportMigratesExistingMVPV10Safely(t *testing.T) {
 	if code, report := invoke(append(append([]string{}, base...), "--actor-id", "github:999")); code == 0 || report.Reason != "actor_scope_mismatch" || version() != 10 {
 		t.Fatalf("wrong actor migrated old database: %d %+v", code, report)
 	}
-	if err := os.Chmod(db, 0644); err != nil {
+	if err := testfs.Chmod(db, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if code, report := invoke(base); code == 0 || report.State != "unavailable" || version() != 10 {
 		t.Fatalf("unsafe database migrated: %d %+v", code, report)
 	}
-	if err := os.Chmod(db, 0600); err != nil {
+	if err := testfs.Chmod(db, 0600); err != nil {
 		t.Fatal(err)
 	}
 	keyPath := filepath.Join(filepath.Dir(db), "identity.key")

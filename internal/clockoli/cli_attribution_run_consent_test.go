@@ -19,7 +19,9 @@ func TestRunCodexOneTimeConsentAndDurableBatch(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	root := filepath.Join(home, "private")
 	port := filepath.Join(root, "port")
 	batch := filepath.Join(port, "batch")
@@ -134,7 +136,9 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{
 func TestRunCodexConsentGateAndReviewedDiagnostic(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	args := []string{"--db", filepath.Join(home, "db"), "--directory", home, "--source-map", filepath.Join(home, "map"), "--identity-key", filepath.Join(home, "key"), "--alias-key", filepath.Join(home, "alias"), "--hermes-state", filepath.Join(home, "state"), "--graph", filepath.Join(home, "graph"), "--cache-root", filepath.Join(home, "cache"), "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--cohort-start-utc", "2026-08-25T00:00:00Z", "--cutoff-utc", "2026-12-02T00:00:00Z", "--complete", "--attest-unfiltered", "--codex-executable", filepath.Join(home, "fake"), "--codex-model", "synthetic-model"}
 	if _, ok := parseAttributionRun(args); !ok {
 		t.Fatal("one-time consent mode rejected at parse")

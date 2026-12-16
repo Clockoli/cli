@@ -62,7 +62,9 @@ func TestAutomaticScopeUsesActivityWindowNotTaskDate(t *testing.T) {
 func TestSyncBackfillRequiresRangeAndFailsClosedWithoutScopedCollectors(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	var out, diag bytes.Buffer
 	if code := Run([]string{"attribution", "sync", "--help"}, &out, &diag); code != 0 || !bytes.Contains(out.Bytes(), []byte("backfill is not yet available")) {
 		t.Fatalf("backfill help promised unavailable operation: %d %q", code, out.String())

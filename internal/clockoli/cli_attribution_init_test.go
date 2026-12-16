@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/testfs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,7 +35,11 @@ func TestAttributionInitCreatesOnlyExplicitPrivateStore(t *testing.T) {
 	if code := Run([]string{"attribution", "init", "--db", db}, &out, &diag); code == 0 {
 		t.Fatal("init overwrote existing storage")
 	}
-	if code := Run([]string{"attribution", "init", "--db", filepath.Join(t.TempDir(), "activity.sqlite")}, &out, &diag); code == 0 {
+	shared := t.TempDir()
+	if e := testfs.Chmod(shared, 0755); e != nil {
+		t.Fatal(e)
+	}
+	if code := Run([]string{"attribution", "init", "--db", filepath.Join(shared, "activity.sqlite")}, &out, &diag); code == 0 {
 		t.Fatal("init accepted non-private parent")
 	}
 }

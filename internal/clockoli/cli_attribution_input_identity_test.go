@@ -102,6 +102,10 @@ func TestAutomaticProgressRejectsUnverifiedSelectedJSONL(t *testing.T) {
 	}
 	verified, err := activitycollect.VerifiedJSONLSource(ctx, s, src, cursor)
 	if err != nil || !verified {
+		s.Close()
+		if runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+			t.Fatalf("missing native physical version: %v", err)
+		}
 		t.Skip("platform lacks verified physical change counter")
 	}
 	if err = s.Close(); err != nil {

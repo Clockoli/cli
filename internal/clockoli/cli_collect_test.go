@@ -19,6 +19,7 @@ func TestHermesCollectUnavailableWithoutInstalledHistory(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("HERMES_HOME", filepath.Join(root, "absent-hermes"))
 	db := filepath.Join(root, "absent-storage", "activity.sqlite")
 	var out, errOut bytes.Buffer
@@ -41,6 +42,7 @@ func TestOpenCodeCollectUnavailableWithoutInstalledHistory(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("OPENCODE_DATA_DIR", filepath.Join(root, "absent"))
 	db := filepath.Join(root, "not-created", "activity.sqlite")
 	var out, errOut bytes.Buffer
@@ -62,6 +64,7 @@ func TestOpenCodeCollectUnavailableWithoutInstalledHistory(t *testing.T) {
 func TestOpenCodeCollectCLIReconcilesWALFailureMissingAndReappearance(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("USERPROFILE", root)
 	sourceDir := filepath.Join(root, "sources")
 	t.Setenv("OPENCODE_DATA_DIR", sourceDir)
@@ -173,6 +176,7 @@ func TestCollectCustomDBRejectsSharedParentWithoutChmod(t *testing.T) {
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	path := filepath.Join(root, "codex", "sessions", "2026", "11", "27", "synthetic.jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
@@ -211,6 +215,7 @@ func TestCollectCustomDBRejectsSharedParentWithoutChmod(t *testing.T) {
 func TestCollectLargeResetStagesAcrossCLIReopen(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("USERPROFILE", root)
 	t.Setenv("WAKATIME_HOME", filepath.Join(root, "wakatime"))
 	home := filepath.Join(root, ".codex")
@@ -305,6 +310,7 @@ func TestCollectSelectedHarnessStateDoesNotInheritUnrelatedPartialSummary(t *tes
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("WAKATIME_HOME", filepath.Join(root, "wakatime"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, ".codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, ".claude"))
@@ -344,6 +350,7 @@ func TestCollectSelectedHarnessStateDoesNotInheritUnrelatedPartialSummary(t *tes
 func TestCollectCodexPersistsAcrossRunsWithoutDuplicateOrLostLateTurn(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("USERPROFILE", root)
 	t.Setenv("WAKATIME_HOME", filepath.Join(root, "wakatime"))
 	codexHome := filepath.Join(root, ".codex")

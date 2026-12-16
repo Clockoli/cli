@@ -46,7 +46,7 @@ func (op *syncOperation) completions(path string, since int64) {
 	if since <= 0 {
 		return
 	}
-	db, e := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}).String())
+	db, e := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: sqliteURIPath(path), RawQuery: "mode=ro"}).String())
 	if e != nil {
 		return
 	}

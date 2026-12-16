@@ -97,7 +97,9 @@ func TestAutomaticSyncCodexOnlyDefersOtherSources(t *testing.T) {
 func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
 	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
@@ -126,7 +128,9 @@ func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.
 func TestAttributionSyncHistoryOnlyConsentDoesNotAuthorizeInference(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	consentPath, err := attributionConsentPath()
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +181,9 @@ func TestAttributionUserCommandsAppearInHelp(t *testing.T) {
 func TestAttributionSyncRejectsSymlinkedClockoliAncestor(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
 	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
@@ -212,7 +218,9 @@ func TestAttributionSyncRejectsSymlinkedClockoliAncestor(t *testing.T) {
 func TestAttributionPreviewAndUsageNoArgumentDefaults(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	for _, command := range []string{"preview", "usage"} {
 		var out, diag bytes.Buffer
 		if code := Run([]string{"attribution", command}, &out, &diag); code != 0 {
@@ -230,7 +238,9 @@ func TestAttributionPreviewAndUsageNoArgumentDefaults(t *testing.T) {
 func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))

@@ -62,7 +62,7 @@ func automaticInventory(ctx context.Context, root string, scope any, allowed map
 			return nil, errors.New("invalid matching cutoff")
 		}
 		cutoffMS = cutoff.UnixMilli()
-		uri := (&url.URL{Scheme: "file", Path: filepath.Join(root, "activity.sqlite"), RawQuery: "mode=ro"}).String()
+		uri := (&url.URL{Scheme: "file", Path: sqliteURIPath(filepath.Join(root, "activity.sqlite")), RawQuery: "mode=ro"}).String()
 		evidence, e = sql.Open("sqlite", uri)
 		if e != nil {
 			return nil, e
@@ -353,4 +353,14 @@ func (p *automaticProgress) commit(entries map[string]attributionsource.Entry) e
 	}
 	defer dir.Close()
 	return privatefs.SyncDirectory(dir)
+}
+
+// The drive belongs to the absolute path. file://C:/ would turn it into
+// a URI authority. Leave escaping of reserved characters to net/url.
+func sqliteURIPath(p string) string {
+	slash := filepath.ToSlash(p)
+	if vol := filepath.VolumeName(p); len(vol) == 2 && vol[1] == ':' {
+		slash = "/" + slash
+	}
+	return slash
 }

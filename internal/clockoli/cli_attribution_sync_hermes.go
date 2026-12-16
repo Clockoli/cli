@@ -164,7 +164,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	if err = os.Remove(tempPath); err != nil {
 		return "", errAutomaticHermesSeal
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}
+	u := url.URL{Scheme: "file", Path: sqliteURIPath(path), RawQuery: "mode=ro"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return "", errAutomaticHermesSeal
@@ -248,7 +248,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	if err = os.Chmod(tempPath, 0600); err != nil {
 		return "", errAutomaticHermesSeal
 	}
-	f, err := os.Open(tempPath)
+	f, err := os.OpenFile(tempPath, os.O_RDWR, 0)
 	if err != nil {
 		return "", errAutomaticHermesSeal
 	}

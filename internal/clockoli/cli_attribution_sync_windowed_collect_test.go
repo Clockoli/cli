@@ -12,6 +12,7 @@ import (
 func TestAutomaticWindowedCollectUsesLiveHermesWithoutSeal(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("HERMES_HOME", filepath.Join(home, "hermes"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "no-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "no-claude"))

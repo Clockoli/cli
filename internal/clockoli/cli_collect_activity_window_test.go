@@ -21,6 +21,7 @@ func TestNormalCollectBoundsNativeActivityAndKeepsLaterChanges(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("WAKATIME_HOME", filepath.Join(root, "wakatime"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))

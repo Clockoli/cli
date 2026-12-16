@@ -204,7 +204,7 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 			fmt.Fprintln(stderr, "Invalid native activity cohort")
 			return 1
 		}
-		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: activity, RawQuery: "mode=ro"}).String())
+		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: sqliteURIPath(activity), RawQuery: "mode=ro"}).String())
 		if err != nil {
 			return 1
 		}

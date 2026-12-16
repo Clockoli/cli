@@ -112,7 +112,9 @@ func TestReadLocalCodexContextCancellationAndChangedSource(t *testing.T) {
 				case "replace":
 					other := filepath.Join(t.TempDir(), "replacement")
 					_ = os.WriteFile(other, []byte(codexContextLine("https://github.com/a/b", "123")+"\n"), 0600)
-					_ = os.Rename(other, source.Path)
+					if err := replacePinnedFixture(other, source.Path); err != nil {
+						t.Fatal(err)
+					}
 				case "cancel":
 					cancel()
 				}

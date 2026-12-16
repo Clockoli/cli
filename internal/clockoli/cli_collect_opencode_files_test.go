@@ -17,6 +17,7 @@ func TestOpenCodeLegacyFilesAlongsideSQLite(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	data := filepath.Join(root, "opencode")
 	t.Setenv("OPENCODE_DATA_DIR", data)
 	session := filepath.Join(data, "storage", "session", "project")

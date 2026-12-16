@@ -31,7 +31,7 @@ func automaticWindowSourceSchedule(ctx context.Context, progress *automaticProgr
 		return nil, 0, errors.New("invalid source scheduling window")
 	}
 	root := filepath.Dir(progress.root)
-	uri := (&url.URL{Scheme: "file", Path: filepath.Join(root, "activity.sqlite"), RawQuery: "mode=ro"}).String()
+	uri := (&url.URL{Scheme: "file", Path: sqliteURIPath(filepath.Join(root, "activity.sqlite")), RawQuery: "mode=ro"}).String()
 	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return nil, 0, err

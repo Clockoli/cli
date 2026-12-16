@@ -114,7 +114,7 @@ func TestOpenCodeDirectUserTextWALSnapshotAndReplacement(t *testing.T) {
 		if e = os.WriteFile(replacement, content, 0600); e != nil {
 			t.Fatal(e)
 		}
-		if e = os.Rename(replacement, source.Path); e != nil {
+		if e = replacePinnedFixture(replacement, source.Path); e != nil {
 			t.Fatal(e)
 		}
 	})
