@@ -19,6 +19,10 @@ jobs:
             binary: clockoli
           - os: windows-latest
             binary: clockoli.exe
+            # Two native CLI runs reached the package deadline on separate
+            # durable SQLite flushes (see docs/native-generic/phase4b/CI.md).
+            # Keep the job and individual operation deadlines unchanged.
+            test_args: '-timeout=17m -v'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -39,7 +43,7 @@ jobs:
       - name: Verify opened SQLite file identity and cross-process WAL
         run: go test modernc.org/sqlite -run '^Test(OpeningWindowABA|SameBytesDifferentInode|OSIdentityEquivalence|RejectMemoryDatabase|CrossProcessWAL|RejectNonLockingDefaultVFS)$' -count=1 -timeout 120s
       - name: Test Clockoli and reused parsers
-        run: go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock ./internal/activitysegment ./internal/attribution ./internal/attributionprovider ./internal/clockolitime ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
+        run: go test ${{ matrix.test_args }} ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock ./internal/activitysegment ./internal/attribution ./internal/attributionprovider ./internal/clockolitime ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
       - name: Build Clockoli
         run: go build -trimpath -o ${{ matrix.binary }} .
       - name: Smoke test CLI

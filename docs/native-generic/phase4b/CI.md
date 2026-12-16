@@ -16,8 +16,8 @@ tested [d279669](https://github.com/Clockoli/cli/commit/d27966992f265c9b327683d1
 
 These are sets of test names, excluding nested subtests. All 137 Windows
 MVP failures recur in Phase 4A. The two added tests encounter the
-inherited permissions problem. No timing budget was raised, no OS was
-removed, and no existing failure was converted into a skip.
+inherited permissions problem. All three comparisons above used the same deadlines. No OS was
+removed and no existing failure was converted into a skip.
 
 ## Linux
 
@@ -86,7 +86,7 @@ had been autocommitting every segment, chunk and prior-context update.
 For N one-chunk requests these alone required 3N separate commits.
 Build the private output in a single transaction with rollback on
 failure. The independent read-only source snapshot, durability settings,
-package timeout and native checks remain unchanged. See the [additional measurements](PERFORMANCE.md#atomic-corpus-replay) after this change.
+package timeout and native checks were unchanged for the next run. See the [additional measurements](PERFORMANCE.md#atomic-corpus-replay) after this change.
 
 A separate local run under `umask 077` exposed a Unix fixture
 assumption in `TestExistingDBParentPermissionsUnchanged`. A request
@@ -95,3 +95,37 @@ store ever opened. The test now explicitly sets the shared directory
 mode before opening the store and still requires 0755 afterward.
 The targeted tests passed with masks 022 and 077. The full local Go
 suite passed with mask 077. No application permission rule changed.
+
+## Change timestamps and native test cost
+
+The [third run at 478c1ac](https://github.com/Clockoli/cli/actions/runs/49885648185)
+passed Linux and macOS. The [Windows log](https://github.com/Clockoli/cli/actions/runs/49885648185/job/153732742679)
+exposed an intermittent genuine integrity defect. The Claude session seed
+test accepted a proof after an immediate in-place edit with restored mtime.
+File identity and size can stay fixed. ChangeTime can also repeat within
+a system clock tick. The original test stays unchanged. The Windows
+version check now refuses to issue a reusable stamp while the sampled
+change time can still be issued in the current tick. Unavailable change
+clocks still fail closed. Where a file change journal supplies an update
+sequence number, the stamp binds it too. The code never creates or
+changes a journal. Old Windows versions require revalidation. A new
+native test immediately rewrites already checkpointed SHA blocks and
+restores mtime twelve times without a delay in the test.
+
+The CLI again exhausted the package budget, with no preceding assertion
+failures. This time the active test was one second into
+`TestDailyCatchUpAfterBrowserWait`. Its stack shows `FlushFileBuffers`
+during an independent committed collection in `Store.apply`. The previous
+run timed out at an entirely different SQLite flush after 595 seconds
+of other tests. The two independent Windows activitystore and parser
+packages took 248 and 391 seconds on this runner. Both passed the same
+package deadline in earlier runs. The CLI suite exercises hundreds of
+private, durable, on-disk workflows. These are cumulative package
+deadlines across many tests. Weakening durable writes to speed up a
+runner would invalidate the recovery checks.
+
+After reproducing this twice, the Windows Go package test step gets a
+17-minute cumulative deadline and verbose individual timings. The job
+budget stays at 25 minutes. The separate 120-second WAL checks, individual
+timeouts, Linux and macOS package deadlines and product behavior are
+unchanged. No tests were removed or retried by the workflow.
