@@ -262,6 +262,13 @@ func genericAISQLiteRawRow(ctx context.Context, rows *sql.Rows, columns []string
 }
 
 func genericAISQLiteDecodeRow(row map[string]any) map[string]any {
+	return genericAISQLiteObservedRow(row, "", nil)
+}
+
+func genericAISQLiteObservedRow(row map[string]any, table string, observer *genericObservation) map[string]any {
+	if observer != nil {
+		observer.table = table
+	}
 	for column, value := range row {
 		if contents, ok := value.([]byte); ok {
 			row[column] = genericAIDecodedValue(string(contents))
