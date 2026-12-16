@@ -1,10 +1,13 @@
 package ai
 
 import (
-	"golang.org/x/sys/windows"
+	"encoding/binary"
 	"os"
 	"strconv"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // Keep the old object pinned without denying an agent atomic replacement.
@@ -32,7 +35,42 @@ func clockoliChangeClock(f *os.File, _ os.FileInfo) (string, bool) {
 	if err != nil || basic.Changed <= 0 {
 		return "", false
 	}
-	return strconv.FormatInt(basic.Changed, 10), true
+	// Two writes in one system tick can share ChangeTime, even on NTFS.
+	// Do not issue a reusable proof while this tick can still be assigned
+	// to a subsequent write. An old file needs no wait. Fail closed on
+	// clock skew or a writer that keeps changing the handle.
+	var now windows.Filetime
+	windows.GetSystemTimeAsFileTime(&now)
+	for attempts := 0; int64(now.HighDateTime)<<32|int64(now.LowDateTime) <= basic.Changed; attempts++ {
+		if attempts == 32 {
+			return "", false
+		}
+		time.Sleep(time.Millisecond)
+		windows.GetSystemTimeAsFileTime(&now)
+	}
+	stamp := "tick2:" + strconv.FormatInt(basic.Changed, 10)
+	// Bind the per-file update sequence number too where a change journal
+	// is available. Reading this file control never creates a journal.
+	var record [1024]byte
+	var n uint32
+	if windows.DeviceIoControl(windows.Handle(f.Fd()), windows.FSCTL_READ_FILE_USN_DATA, nil, 0, &record[0], uint32(len(record)), &n, nil) == nil {
+		if n < 32 || binary.LittleEndian.Uint32(record[:4]) != n {
+			return "", false
+		}
+		at := 24 // USN_RECORD_V2, two 64-bit file references
+		switch binary.LittleEndian.Uint16(record[4:6]) {
+		case 2:
+		case 3:
+			at = 40 // USN_RECORD_V3, two 128-bit file references
+		default:
+			return "", false
+		}
+		if n < uint32(at+8) {
+			return "", false
+		}
+		stamp += ":" + strconv.FormatUint(binary.LittleEndian.Uint64(record[at:at+8]), 10)
+	}
+	return stamp, true
 }
 
 // ClockoliWindowsFileVersion uses the same identity and change stamp as
