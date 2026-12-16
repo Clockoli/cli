@@ -1282,7 +1282,7 @@ func (s *Store) SourceID(harness, typ, path string) (string, error) {
 	return s.ScopedID("source", harness, typ, filepath.Clean(absolute)), nil
 }
 func validHarness(s string) bool {
-	return oneOf(s, "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
+	return oneOf(s, "kimi", "kilocode", "crush", "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
 }
 func validType(s string) bool {
 	return oneOf(s, "jsonl", "json", "sqlite", "file", "directory", "snapshot")

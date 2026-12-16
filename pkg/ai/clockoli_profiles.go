@@ -65,7 +65,7 @@ func init() {
 		}},
 	}})
 	genericProfiles = append(genericProfiles, genericProfile{Crush{}, []sourceRule{
-		{Table: "sessions", Session: "id", Parent: "parent_session_id", Rules: []eventRule{{}}},
+		{Table: "sessions", Session: "id", Parent: "parent_session_id", Rules: []eventRule{{ID: "id"}}},
 		{Table: "messages", Summary: "is_summary_message", Session: "session_id", Role: "role", Clock: clock{"created_at", seconds}, Rules: []eventRule{
 			{Role: "user", ID: "id", Text: "parts", BlockText: "data.text"},
 			{Role: "assistant", ID: "id", Model: "model"},
