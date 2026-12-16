@@ -96,6 +96,10 @@ var genericAICWDPattern = regexp.MustCompile(
 )
 
 func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (Heartbeats, error) {
+	if scan, ok := ctx.Value(clockoliGenericKey{}).(*clockoliGenericScan); ok {
+		return nil, scan.read(ctx, provider)
+	}
+
 	paths, discoveryErr := provider.transcriptPaths()
 
 	var heartbeats Heartbeats
