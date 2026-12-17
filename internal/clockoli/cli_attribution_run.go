@@ -26,6 +26,7 @@ import (
 )
 
 type attributionRunFlags struct {
+	generic                                                                     *genericMapping
 	prepare                                                                     AttributionRunPreparation
 	cacheRoot, provider, codexExecutable, codexModel, reviewedSHA, testResponse string
 	automatic                                                                   bool
@@ -346,6 +347,11 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		attributionRunReport(out, "partial", 0, "", 0, 0)
 		return 1
 	}
+	return runPreparedAttribution(c, prepared, snapshot, inventory, key, automatic, out, diag, beforePublish)
+}
+
+// All source types share wire validation, inference, reuse and publication.
+func runPreparedAttribution(c attributionRunFlags, prepared AttributionRunPrepared, snapshot clockolitime.AttributionSnapshot, inventory map[string]attributionsource.Entry, key [32]byte, automatic bool, out, diag io.Writer, beforePublish func() error) int {
 	wire, err := os.ReadFile(prepared.Wire)
 	if err != nil {
 		fmt.Fprintln(diag, "Prepared batch unavailable")
@@ -384,7 +390,11 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		return 1
 	}
 	defer p.store.Close()
-	beforePublish = attributionRunSourceGate(ctx, p, inventory, automatic, beforePublish)
+	if c.generic == nil {
+		beforePublish = attributionRunSourceGate(ctx, p, inventory, automatic, beforePublish)
+	} else if beforePublish == nil || beforePublish() != nil {
+		return 1
+	}
 	inferPort := prepared.Port
 	if len(cases) != 0 || automatic && len(p.input.Evidence) > 0 {
 		var planErr error
@@ -522,6 +532,9 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 	} else if c.provider == "test" && len(p.reused) != 0 {
 		record, calls, err = incrementalTestResponse(c, fingerprint, p.fullCases, cases)
 	} else {
+		if c.generic != nil && beforePublish() != nil {
+			return 1
+		}
 		record, calls, err = runAttributionValidatedBatch(c, inferPort, fingerprint, cases)
 	}
 	if err != nil {

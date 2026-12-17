@@ -72,3 +72,31 @@ func init() {
 		}},
 	}})
 }
+
+// Additional reviewed shapes. Sharing a wire format never shares an origin proof.
+func init() {
+	wire, _ := selectedProfile("kimi")
+	ui, _ := selectedProfile("kilocode")
+	chat := func(file, table string) sourceRule {
+		return sourceRule{File: file, Table: table, Session: "session_id|thread_id|conversation_id", Role: "role", Clock: clock{"timestamp", millis}, Rules: []eventRule{{Role: "user", Text: "content"}}}
+	}
+	doc := []sourceRule{
+		{File: ".json", Session: "id|session_id", Clock: clock{"updated_at", iso}, Rules: []eventRule{{Model: "model", Usage: counterRule{Mode: snapshot, Input: "total_input_tokens", Output: "total_output_tokens", Layout: inclusive}}}},
+		{File: ".json", Children: "messages", Container: true, Session: "id|session_id", Role: "role", Rules: []eventRule{{Role: "user", Text: "content"}}},
+	}
+	genericProfiles = append(genericProfiles,
+		genericProfile{KimiCode{}, wire.Sources}, genericProfile{IBMBob{}, ui.Sources},
+		genericProfile{Zerostack{}, doc}, genericProfile{CodeWhale{}, doc},
+		genericProfile{Mux{}, []sourceRule{chat("chat.jsonl", "")}},
+		genericProfile{OpenDesign{}, []sourceRule{chat("events.jsonl", "")}},
+		genericProfile{QuickDesk{}, []sourceRule{chat(".jsonl", ""), chat("", "messages")}},
+		genericProfile{Zed{}, []sourceRule{chat("", "messages")}},
+		genericProfile{Warp{}, []sourceRule{chat("", "messages")}},
+		genericProfile{Devin{}, []sourceRule{{File: ".json", Session: "session_id", Container: true, Role: "role", Rules: []eventRule{{Role: "user", Text: "content"}}}}},
+		genericProfile{LingTaiTUI{}, []sourceRule{{File: "token_ledger.jsonl", Session: "session_id", Clock: clock{"timestamp", millis}, Rules: []eventRule{{Model: "model", Usage: counterRule{Mode: step, Input: "input_tokens", Output: "output_tokens", Layout: inclusive}}}}}},
+		genericProfile{ZCode{}, []sourceRule{
+			{Table: "part", Session: "session_id", Clock: clock{"timestamp", millis}, Rules: []eventRule{{ID: "id", Text: "prompt", Model: "model"}}},
+			{Table: "message", Session: "session_id", Clock: clock{"timestamp", millis}, Rules: []eventRule{{ID: "id", Model: "model", Usage: counterRule{Mode: step, Input: "input", Read: "cached", Output: "output", Layout: separate, OptionalCache: true}}}},
+		}},
+	)
+}

@@ -98,7 +98,7 @@ var genericAICWDPattern = regexp.MustCompile(
 
 func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (Heartbeats, error) {
 	if o, ok := ctx.Value(genericObservationKey{}).(*genericObservation); ok {
-		if o == nil || o.scan == nil || provider.sqliteEvents != nil || provider.containerKey != "" {
+		if o == nil || o.scan == nil {
 			return nil, errGenericObservation
 		}
 		provider.observer = o

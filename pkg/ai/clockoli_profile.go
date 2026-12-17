@@ -30,6 +30,7 @@ type clock struct {
 	Unit unit
 }
 type sourceRule struct {
+	Children                  string
 	Parent, Summary           field
 	File, Table, Header       string
 	Folder, Container         bool
@@ -296,7 +297,7 @@ func profileText(v any, wrapper bool) string {
 }
 func (o *profileObserver) observe(path, table, row string, pos int64, m, parent map[string]any) {
 	for _, s := range o.profile.Sources {
-		if !s.accepts(path, table) {
+		if !s.accepts(path, table) || table == "" && s.Container != (parent != nil) {
 			continue
 		}
 		kind, role := s.Kind.str(m), s.Role.str(m)
@@ -317,6 +318,9 @@ func (o *profileObserver) observe(path, table, row string, pos int64, m, parent 
 			}
 			if s.Container {
 				owner := s.Session.str(parent)
+				if s.Children != "" {
+					e.Session = ""
+				}
 				if owner != "" && e.Session != "" && owner != e.Session {
 					e.Invalid = true
 				}

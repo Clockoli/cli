@@ -16,8 +16,14 @@ import (
 
 // Only aggregate counts are serializable. Requests are reconstructed on
 // explicit review from the exact verified source, never stored in cleartext.
+type GenericProof struct {
+	Path       string
+	Cursor     store.CursorState
+	Dependency string
+}
 type GenericStats struct {
-	IndexTime                                                                        time.Duration `json:"-"`
+	Proofs                                                                           map[string]GenericProof `json:"-"`
+	IndexTime                                                                        time.Duration           `json:"-"`
 	Sources, Unchanged, Appends, Replacements, Decoded, Observations, Usage, Indexed int
 	Origins                                                                          map[string]int
 	HashedBytes                                                                      int64
@@ -116,6 +122,11 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 		if r.Begin || r.Interrupted || r.Kind == "user_feedback" || r.Kind == "text" || r.Child || r.Invalid || r.Generated || r.Hidden || r.Service {
 			previousInput = ""
 		}
+		if r.Text != "" && !r.Capabilities().Human {
+			// Keep the candidate identity local. Only corroborated input is
+			// indexed, eligible for matching or exposed as a user request.
+			ob.NodeID = s.ScopedID("generic-candidate", r.Facts["human"], r.Text)
+		}
 		if r.Capabilities().Human {
 			ob.Kind = "message"
 			ob.Role = "user"
@@ -128,16 +139,33 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 				previousInput = oid
 			}
 		}
-		if u := r.Usage; u != nil && !r.Invalid && r.Total != nil && ms > 0 && !r.SessionTotal && !r.Child {
+		if u := r.Usage; u != nil && !r.Invalid && r.Total != nil && !r.Child {
 			scope := oid
 			allocate := format == "jsonl" && active.ID != "" && r.ID != ""
 			if format == "json" && owner != "" {
 				scope = owner
 				allocate = true
 			}
-			if allocate {
+			kind := "message"
+			// Unallocated events have no join to a task. A snapshot is a
+			// cumulative image, never an extra response for the current turn.
+			if !allocate || ms <= 0 || r.SessionTotal {
+				kind = "owner"
+				scope = oid
+				if r.SessionTotal {
+					kind = "session"
+					scope = sid
+				}
+			}
+			if kind == "message" || name != "kimi" && name != "kilocode" {
 				ob.Kind = "usage"
-				b.Usage = append(b.Usage, store.UsageEvent{ID: s.ScopedID("generic-usage", sid, key), SessionID: sid, TurnID: active.ID, ScopeID: scope, ScopeKind: "message", Ordinal: r.Position, TimestampMS: ms, Semantics: u.Semantics, InputTokens: u.Input, CachedTokens: u.CachedInput, CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning, NativeTotal: r.Total, Model: r.Model})
+				b.Usage = append(b.Usage, store.UsageEvent{
+					ID: s.ScopedID("generic-usage", sid, key), SessionID: sid, TurnID: active.ID,
+					ScopeID: scope, ScopeKind: kind, Ordinal: r.Position, TimestampMS: ms,
+					Semantics: u.Semantics, InputTokens: u.Input, CachedTokens: u.CachedInput,
+					CacheWriteTokens: u.CacheWrite, OutputTokens: u.Output, ReasoningTokens: u.Reasoning,
+					NativeTotal: r.Total, Model: r.Model,
+				})
 			}
 		}
 		b.Observations = append(b.Observations, ob)
@@ -155,7 +183,7 @@ func genericBatch(ctx context.Context, s *store.Store, src ai.GenericSource, id 
 // invocation. No implicit default providers. Discovery failure never counts
 // as proof of deletion. Only a successful complete scan retires lost grants.
 func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGrant, review bool) (GenericStats, []GenericRequest, error) {
-	stats := GenericStats{Origins: map[string]int{}}
+	stats := GenericStats{Proofs: map[string]GenericProof{}, Origins: map[string]int{}}
 	var requests []GenericRequest
 	var requestBytes int
 	var sources []ai.GenericSource
@@ -177,10 +205,21 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 	for _, src := range sources {
 		name, format, path := src.Location()
 		id, e := s.SourceID(name, format, path)
-		if e != nil || seen[id] {
+		if e != nil || seen[id] || seen[path] {
 			return stats, nil, store.ErrConflict
 		}
 		seen[id] = true
+		seen[path] = true
+		// A grant cannot import an already collected specialist file.
+		for _, specialist := range []string{"codex", "claude", "opencode", "hermes"} {
+			key, e := s.SourceID(specialist, format, path)
+			if e != nil {
+				return stats, nil, e
+			}
+			if _, exists, e := s.Cursor(ctx, key); e != nil || exists {
+				return stats, nil, store.ErrConflict
+			}
+		}
 		found[name] = append(found[name], ai.LocalActivitySource{Harness: name, Type: format, Path: path})
 		old, exists, e := s.Cursor(ctx, id)
 		if e != nil {
@@ -234,7 +273,8 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 			stats.Observations += len(batch.Observations)
 			stats.Usage += len(batch.Usage)
 		}
-		if review && (read.Unchanged || read.Appended) {
+		stats.Proofs[id] = GenericProof{path, old, src.Dependency()}
+		if review && (name == "kimi" || name == "kilocode") && (read.Unchanged || read.Appended) {
 			read, e = src.ReplayVerified(ctx, ai.ClockoliJSONLCursor{SourceID: old.SourceIdentity, Offset: old.Offset, SourceSize: old.SourceSize, PrefixSHA256: old.Fingerprint})
 			if e != nil || read.Cursor.PrefixSHA256 != old.Fingerprint || read.Cursor.SourceID != old.SourceIdentity || read.Cursor.Offset != old.Offset {
 				return stats, nil, store.ErrConflict
@@ -249,7 +289,7 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 		for _, r := range read.Events {
 			stats.Origins[r.Facts["human"]]++
 		}
-		if !review {
+		if !review || name != "kimi" && name != "kilocode" {
 			continue
 		}
 		var index []store.IndexedActivity
@@ -279,7 +319,8 @@ func CollectGeneric(ctx context.Context, s *store.Store, grants []ai.GenericGran
 		stats.IndexTime += time.Since(started)
 		stats.Indexed += len(index)
 	}
-	for _, name := range []string{"kimi", "kilocode", "crush"} {
+	for _, reg := range ai.GenericProviders() {
+		name := reg.Name
 		if _, e := ReconcileMissing(ctx, s, name, found[name]); e != nil {
 			return stats, nil, e
 		}

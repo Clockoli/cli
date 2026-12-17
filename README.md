@@ -2,6 +2,8 @@
 
 Local-first AI agent activity collector for Clockoli. GitHub remains the storage and synchronization backend; no Clockoli-hosted backend is required.
 
+[WakaTime parser reuse and explicit source enrollment](docs/native-generic/phase5/README.md)
+
 ## Bootstrap
 
 The repository was initialized from [WakaTime CLI](https://github.com/wakatime/wakatime-cli) at commit `7ab26b5db6fe233fd7ead543bf70ffae2dd7c188` (BSD-3-Clause). Preserve its original copyright, license and history.

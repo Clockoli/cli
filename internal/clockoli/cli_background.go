@@ -325,7 +325,7 @@ func (d *dailyRun) runGroups(selected map[string]bool, missing int, run func(str
 	d.Cases, d.Published, d.Withheld = 0, 0, 0
 	d.Partial = missing > 0
 	ok := false
-	for _, agent := range []string{"codex", "hermes", "claude", "opencode"} {
+	for _, agent := range []string{"codex", "hermes", "claude", "opencode", "generic"} {
 		if !selected[agent] {
 			continue
 		}

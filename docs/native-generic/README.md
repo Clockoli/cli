@@ -1,7 +1,7 @@
 # Native generic collectors
 
-See [Phase 4B stabilization and evaluation](phase4b/README.md) for the
-current review. The following is the original Phase 4A reference.
+See [Phase 5 parser reuse and automatic collection](phase5/README.md) for current support,
+[Phase 4B](phase4b/README.md) for the earlier stabilization work. The following is the original Phase 4A reference.
 
 **Independent review build. Disabled by default.** The four default collectors remain
 Codex, Claude Code, Hermes and OpenCode. No scheduler configuration, browser

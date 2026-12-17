@@ -29,6 +29,7 @@ const (
 )
 
 type attributionRunPublication struct {
+	generic        *genericMapping
 	live           *attributionsource.HermesInputs
 	selection      AttributionRunPreparation
 	store          *activitystore.Store
@@ -102,85 +103,104 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		}
 		tasks[alias] = PortTaskEvidence{URL: record.URL, TaskID: id, Revision: taskRevision}
 	}
-	identityKey, err := runPrivateJSON(c.prepare.IdentityKey)
-	if err != nil || len(identityKey) == 0 || len(identityKey) > 4096 {
-		return fail(errors.New("private identity key unavailable"))
-	}
-	aliasKey, err := runPrivateJSON(c.prepare.AliasKey)
-	if err != nil || len(aliasKey) == 0 || len(aliasKey) > 4096 {
-		return fail(errors.New("private alias key unavailable"))
-	}
 	var live *attributionsource.HermesInputs
-	if c.prepare.HermesLive {
-		v, e := attributionsource.ReadHermesInputs(ctx, c.prepare.HermesState, c.prepare.CohortStartUTC, c.prepare.CutoffUTC, inventory)
-		if e != nil {
-			return fail(e)
-		}
-		live = &v
-	}
-	sources := make(map[string]attributionmapping.Source, len(inventory))
 	sourceHashes := map[string]string{}
 	sqlitePage := map[string]bool{}
-	for id, entry := range inventory {
-		path := entry.SourcePath
-		if entry.Agent == "hermes" {
-			path = c.prepare.HermesState
+	evidence := map[string]PortActivityEvidence{}
+	if c.generic != nil {
+		for alias, ev := range c.generic.evidence {
+			src, ok := c.generic.sources[ev.SourceID]
+			cursor, found, e := store.Cursor(ctx, ev.SourceID)
+			if !ok || e != nil || !found || cursor != ev.Cursor || src.Cursor != cursor {
+				return fail(activitystore.ErrConflict)
+			}
+			evidence[alias] = ev
+			sourceHashes[ev.SourceID] = cursor.Fingerprint
+			sqlitePage[ev.SourceID] = true // bounded cohort, never revoke another date page
 		}
-		typ := "jsonl"
-		if entry.Agent == "hermes" || entry.Agent == "opencode" {
-			typ = "sqlite"
+	} else {
+		identityKey, err := runPrivateJSON(c.prepare.IdentityKey)
+		if err != nil || len(identityKey) == 0 || len(identityKey) > 4096 {
+			return fail(errors.New("private identity key unavailable"))
 		}
-		sourceID, err := store.SourceID(entry.Agent, typ, path)
+		aliasKey, err := runPrivateJSON(c.prepare.AliasKey)
+		if err != nil || len(aliasKey) == 0 || len(aliasKey) > 4096 {
+			return fail(errors.New("private alias key unavailable"))
+		}
+
+		if c.prepare.HermesLive {
+			v, e := attributionsource.ReadHermesInputs(ctx, c.prepare.HermesState, c.prepare.CohortStartUTC, c.prepare.CutoffUTC, inventory)
+			if e != nil {
+				return fail(e)
+			}
+			live = &v
+		}
+		sources := make(map[string]attributionmapping.Source, len(inventory))
+
+		for id, entry := range inventory {
+			path := entry.SourcePath
+			if entry.Agent == "hermes" {
+				path = c.prepare.HermesState
+			}
+			typ := "jsonl"
+			if entry.Agent == "hermes" || entry.Agent == "opencode" {
+				typ = "sqlite"
+			}
+			sourceID, err := store.SourceID(entry.Agent, typ, path)
+			if err != nil {
+				return fail(err)
+			}
+			digest := ""
+			if entry.Agent == "opencode" {
+				snapshot, snapshotErr := attributionopencode.ReadWindow(ctx, path, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
+				if snapshotErr != nil || !snapshot.Sessions[entry.NativeSessionID] {
+					return fail(errors.New("selected OpenCode source unavailable"))
+				}
+				digest = snapshot.Fingerprint
+				sqlitePage[sourceID] = true
+			} else if typ == "jsonl" {
+				digest, err = selectedJSONLCursorDigest(ctx, store, sourceID, path)
+				if err != nil {
+					return fail(errors.New("selected native source unavailable"))
+				}
+			} else {
+				if live != nil {
+					digest = live.Digest
+				} else {
+					digest, err = runPreparationHash(path)
+				}
+				if err != nil {
+					return fail(errors.New("selected native source unavailable"))
+				}
+			}
+			sources[id] = attributionmapping.Source{Agent: entry.Agent, SourcePath: path, NativeSessionID: entry.NativeSessionID, SHA256: digest}
+			sourceHashes[sourceID] = digest
+		}
+		activity := filepath.Join(prepared.Port, "activity.sqlite")
+		activityDigest, err := runPreparationHash(activity)
+		if err != nil {
+			return fail(errors.New("native activity snapshot unavailable"))
+		}
+		mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{LiveHermes: live, ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store, CohortStartUTC: c.prepare.CohortStartUTC, CutoffUTC: c.prepare.CutoffUTC})
 		if err != nil {
 			return fail(err)
 		}
-		digest := ""
-		if entry.Agent == "opencode" {
-			snapshot, snapshotErr := attributionopencode.ReadWindow(ctx, path, c.prepare.CohortStartUTC, c.prepare.CutoffUTC)
-			if snapshotErr != nil || !snapshot.Sessions[entry.NativeSessionID] {
-				return fail(errors.New("selected OpenCode source unavailable"))
-			}
-			digest = snapshot.Fingerprint
-			sqlitePage[sourceID] = true
-		} else if typ == "jsonl" {
-			digest, err = selectedJSONLCursorDigest(ctx, store, sourceID, path)
-			if err != nil {
-				return fail(errors.New("selected native source unavailable"))
-			}
-		} else {
-			if live != nil {
-				digest = live.Digest
-			} else {
-				digest, err = runPreparationHash(path)
-			}
-			if err != nil {
-				return fail(errors.New("selected native source unavailable"))
-			}
+
+		for alias, item := range mapped {
+			evidence[alias] = PortActivityEvidence{ID: item.EvidenceID, SourceID: item.SourceID, Cursor: item.Cursor}
+
 		}
-		sources[id] = attributionmapping.Source{Agent: entry.Agent, SourcePath: path, NativeSessionID: entry.NativeSessionID, SHA256: digest}
-		sourceHashes[sourceID] = digest
 	}
-	activity := filepath.Join(prepared.Port, "activity.sqlite")
-	activityDigest, err := runPreparationHash(activity)
-	if err != nil {
-		return fail(errors.New("native activity snapshot unavailable"))
-	}
-	mapped, err := attributionmapping.Build(ctx, attributionmapping.Config{LiveHermes: live, ActivityDB: activity, ActivitySHA256: activityDigest, Sources: sources, IdentityKey: identityKey, AliasKey: aliasKey, Store: store, CohortStartUTC: c.prepare.CohortStartUTC, CutoffUTC: c.prepare.CutoffUTC})
-	if err != nil {
-		return fail(err)
-	}
-	evidence := make(map[string]PortActivityEvidence, len(mapped))
-	aliases := make([]string, 0, len(mapped))
-	for alias, item := range mapped {
-		evidence[alias] = PortActivityEvidence{ID: item.EvidenceID, SourceID: item.SourceID, Cursor: item.Cursor}
+	aliases := make([]string, 0, len(evidence))
+	for alias := range evidence {
 		aliases = append(aliases, alias)
 	}
 	sort.Strings(aliases)
 	parts := make([]string, 0, len(aliases)+len(tasks)+5)
 	parts = append(parts, contextToken, fingerprint, scope, strconv.FormatInt(revision, 10))
 	for _, alias := range aliases {
-		v := mapped[alias]
-		parts = append(parts, alias+":"+v.EvidenceID+":"+v.SourceID+":"+strconv.FormatInt(v.Cursor.Generation, 10)+":"+v.Cursor.Fingerprint)
+		v := evidence[alias]
+		parts = append(parts, alias+":"+v.ID+":"+v.SourceID+":"+strconv.FormatInt(v.Cursor.Generation, 10)+":"+v.Cursor.Fingerprint)
 	}
 	taskAliases := make([]string, 0, len(tasks))
 	for alias := range tasks {
@@ -303,7 +323,7 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 		}
 	}
 	input.Results = nil
-	return &attributionRunPublication{automatic: c.automatic, withheld: withheld, live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
+	return &attributionRunPublication{generic: c.generic, automatic: c.automatic, withheld: withheld, live: live, selection: c.prepare, store: store, input: input, publications: publications, query: query, cases: cases, fullCases: cases, model: model, sourceHashes: sourceHashes}, nil
 }
 
 // Bind measured usage first, but keep choices pending until the final physical

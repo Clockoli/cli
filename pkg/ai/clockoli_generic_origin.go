@@ -26,12 +26,13 @@ const (
 	ServiceInput   InputOrigin = "service"
 )
 
-// Grants come only from an explicit offline invocation. No ambient homes,
+// Grants require an explicit local authorization. No ambient homes,
 // arbitrary database paths or parser aliases are accepted.
 type GenericGrant struct {
-	Provider string `json:"provider"`
-	Root     string `json:"root"`
-	Project  string `json:"project"`
+	Files    []string `json:"files,omitempty"`
+	Provider string   `json:"provider"`
+	Root     string   `json:"root"`
+	Project  string   `json:"project"`
 }
 type GenericSource struct {
 	path, provider, format, repository, parent, dependency string
@@ -116,6 +117,9 @@ func DiscoverGeneric(g GenericGrant) ([]GenericSource, error) {
 		a.dependency = fmt.Sprintf("%x", sha256.Sum256([]byte(repo+"\x00"+g.Project+"\x00"+parent+"\x00"+src.dependency)))
 		out = append(out, a)
 		return nil
+	}
+	if (g.Provider == "kimi" || g.Provider == "kilocode" || g.Provider == "crush") && len(g.Files) > 0 {
+		return nil, errGenericObservation
 	}
 	switch g.Provider {
 	case "kimi":
@@ -219,7 +223,26 @@ func DiscoverGeneric(g GenericGrant) ([]GenericSource, error) {
 			return nil, e
 		}
 	default:
-		return nil, errGenericObservation
+		if len(g.Files) == 0 || len(g.Files) > 512 {
+			return nil, errGenericObservation
+		}
+		profile, _ := selectedProfile(g.Provider)
+		for _, rel := range g.Files {
+			if !filepath.IsLocal(rel) || filepath.Clean(rel) != rel || strings.Contains(rel, ":") {
+				return nil, errGenericObservation
+			}
+			path := filepath.Join(g.Root, rel)
+			format := profile.formatFor(path)
+			if format == "" || !canonicalNative(filepath.Dir(path), true) {
+				return nil, errGenericObservation
+			}
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if e := add(path, format, ""); e != nil {
+				return nil, e
+			}
+		}
 	}
 	return out, nil
 }
@@ -241,7 +264,7 @@ func (g GenericSource) classify(rows []GenericEvent) error {
 			r.Child = true
 			r.Parent = g.parent
 		}
-		if r.Table == "messages" && !sessions[r.Session] {
+		if g.provider == "crush" && r.Table == "messages" && !sessions[r.Session] {
 			return errGenericObservation
 		}
 		// Kimi writes this replay marker as a complete wire turn even

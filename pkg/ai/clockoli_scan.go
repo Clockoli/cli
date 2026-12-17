@@ -23,10 +23,9 @@ func LocalScan(ctx context.Context, name, cacheDir string, since time.Time) (Hea
 	case "codex":
 		parser = Codex(config)
 	case "claude":
-		config.fullTranscript = true
-		parser = Claude(config)
+		parser = localClaude{Claude(config)}
 	case "hermes":
-		parser = Hermes(config)
+		parser = localHermes{Hermes(config)}
 	case "opencode":
 		parser = newCheckpointOpenCode(config)
 	default:

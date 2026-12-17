@@ -268,6 +268,7 @@ func genericAISQLiteDecodeRow(row map[string]any) map[string]any {
 func genericAISQLiteObservedRow(row map[string]any, table string, observer *genericObservation) map[string]any {
 	if observer != nil {
 		observer.table = table
+		observer.parent = row
 	}
 	for column, value := range row {
 		if contents, ok := value.([]byte); ok {

@@ -114,6 +114,13 @@ func incrementalPrivateDir(path string) error {
 }
 
 func incrementalSource(p *attributionRunPublication, inventory map[string]attributionsource.Entry, hermes, sourceID string) (string, int64, string, error) {
+	if p.generic != nil {
+		src, ok := p.generic.sources[sourceID]
+		if !ok {
+			return "", 0, "", activitystore.ErrConflict
+		}
+		return src.Path, src.Cursor.SourceSize, src.Cursor.Fingerprint, nil
+	}
 	for _, e := range inventory {
 		path, typ := e.SourcePath, "jsonl"
 		if e.Agent == "hermes" {
@@ -638,7 +645,11 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || path != entry.SourcePath {
 					continue
 				}
-				if ev.SourceID == hermesID && p.live != nil {
+				if p.generic != nil {
+					if ev.Cursor.SourceIdentity != entry.SourceIdentity || digest != entry.SourceSHA && (filepath.Ext(path) != ".jsonl" || !incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, false, &prefixBudget, proofs)) {
+						continue
+					}
+				} else if ev.SourceID == hermesID && p.live != nil {
 					if !verifiedHermes[c.ID] && (replay != nil || ev.Cursor.SourceIdentity != entry.SourceIdentity) {
 						continue
 					}

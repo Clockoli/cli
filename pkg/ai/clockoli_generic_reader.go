@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -105,15 +107,27 @@ func (g GenericSource) snapshot(ctx context.Context, p genericAIProvider) error 
 		return e
 	}
 	defer tx.Rollback()
-	for _, spec := range []struct{ table, q string }{
-		{"sessions", "SELECT id,parent_session_id,channel FROM sessions ORDER BY id"},
-		{"messages", "SELECT id,session_id,role,CASE WHEN role='user' THEN CASE WHEN length(CAST(parts AS blob))<=10485760 THEN parts END ELSE '[]' END AS parts,model,created_at,is_summary_message FROM messages WHERE role IN ('user','assistant') ORDER BY created_at,id"},
-	} {
+	plan := databases[p.parser.Name()]
+	if len(plan.queries) == 0 {
+		return errGenericObservation
+	}
+	for _, spec := range plan.queries {
 		var count int
 		if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=? AND sql NOT LIKE 'CREATE VIRTUAL%'", spec.table).Scan(&count); e != nil || count != 1 {
 			return errGenericObservation
 		}
-		rows, e := tx.QueryContext(ctx, spec.q)
+		if spec.q == "" {
+			continue
+		}
+		var args []any
+		if spec.q == "upstream" {
+			if p.sqliteQuery == nil || p.sqliteEvents == nil {
+				return errGenericObservation
+			}
+			spec.q, args = p.sqliteQuery(spec.table, "*", time.Time{})
+			spec.q += " ORDER BY rowid"
+		}
+		rows, e := tx.QueryContext(ctx, spec.q, args...)
 		if e != nil {
 			return e
 		}
@@ -196,7 +210,7 @@ func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, repl
 			return errGenericObservation
 		}
 		before := len(observer.events)
-		if g.format == "json" {
+		if g.provider == "kilocode" {
 			if m["type"] != "say" && m["type"] != "ask" {
 				return errGenericObservation
 			}
@@ -207,7 +221,7 @@ func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, repl
 		}
 		// Modern wire files start with a protocol header. A header
 		// anywhere else is neither a new event nor a safe continuation.
-		if g.format == "jsonl" && m["type"] == "metadata" {
+		if g.provider == "kimi" && m["type"] == "metadata" {
 			if pos != 0 || m["message"] != nil {
 				return errGenericObservation
 			}
@@ -218,16 +232,19 @@ func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, repl
 				return errGenericObservation
 			}
 		}
-		if g.format == "jsonl" && field("message.type").str(m) == "" {
+		if g.provider == "kimi" && field("message.type").str(m) == "" {
 			return errGenericObservation
 		}
-		observer.observe(g.path, table, field("id").str(m), pos, m, nil)
+		observer.observe(g.path, table, field("id").str(m), pos, m, watch.parent)
+		if table != "" {
+			pos++
+		}
 		if len(observer.events) > before {
 			r := &observer.events[before]
-			if g.format == "json" && resume && r.Kind == "user_feedback" {
+			if g.provider == "kilocode" && resume && r.Kind == "user_feedback" {
 				r.Facts["response"] = "resume"
 			}
-			if r.Session == "" || table != "" && (r.ID == "" || r.Invalid) || len(r.Text) > 256<<10 {
+			if r.Session == "" || table != "" && (g.provider == "crush" && r.ID == "" || r.Invalid) || len(r.Text) > 256<<10 {
 				return errGenericObservation
 			}
 			textBytes += len(r.Text) + len(r.ID) + len(r.Session) + len(r.Model) + len(r.Parent) + len(r.Channel)
@@ -240,13 +257,32 @@ func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, repl
 	}
 	var retryAt ClockoliJSONLCursor
 	watch.scan = func(ctx context.Context, p genericAIProvider) error {
+		if profile.formatFor(g.path) != g.format || g.format != "sqlite" && !p.fileNames[filepath.Base(g.path)] && !p.extensions[filepath.Ext(g.path)] {
+			return errGenericObservation
+		}
 		if g.format == "jsonl" {
-			if !p.fileNames["wire.jsonl"] {
-				return errGenericObservation
+			// The strict reader verifies the complete prefix before accepting
+			// an append. Recover only the header needed to interpret its suffix.
+			if head := profile.Sources[0]; head.Header != "" && prior.Offset > 0 && prior.SourceSize < info.Size() {
+				f, e := openClockoliSource(g.path)
+				if e != nil {
+					return e
+				}
+				var first map[string]any
+				e = json.NewDecoder(io.LimitReader(f, min(prior.Offset, 1<<20))).Decode(&first)
+				f.Close()
+				if e != nil || head.Kind.str(first) != head.Header || field("id").str(first) == "" {
+					prior = ClockoliJSONLCursor{}
+				} else {
+					observer.header[g.path] = field("id").str(first)
+				}
 			}
 			result, e := readClockoliJSONLSourceWithBudget(ctx, g.path, prior, func(offset int64, reset bool, b []byte) error {
 				if replay && offset > 0 && !matchesWireSelector(b, profile) {
 					return nil
+				}
+				if reset && offset == 0 {
+					delete(observer.header, g.path)
 				}
 				pos = offset
 				var m map[string]any
@@ -290,13 +326,11 @@ func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, repl
 			if len(p.sqliteRoots) == 0 {
 				return errGenericObservation
 			}
-			if e = g.snapshot(ctx, p); e != nil {
+			if e = g.snapshot(aiSQLiteBudgetContext(ctx), p); e != nil {
 				return e
 			}
 		case "json":
-			if !p.fileNames["ui_messages.json"] {
-				return errGenericObservation
-			}
+
 			f, e := openClockoliSource(g.path)
 			if e != nil {
 				return e
@@ -306,6 +340,40 @@ func (g GenericSource) read(ctx context.Context, prior ClockoliJSONLCursor, repl
 			// include part of the next row, so also check exact offsets.
 			limited := &io.LimitedReader{R: f, N: maxTranscriptLineSize}
 			d := json.NewDecoder(limited)
+			if !p.fileNames["ui_messages.json"] && !p.fileNames["chat-messages.json"] {
+				var doc map[string]any
+				if d.Decode(&doc) != nil || doc == nil || d.Decode(new(any)) != io.EOF || limited.N == 0 {
+					return errGenericObservation
+				}
+				key := p.containerKey
+				if key == "" {
+					watch.decode(doc)
+					pos++
+					for _, r := range profile.Sources {
+						if r.accepts(g.path, "") && r.Children != "" {
+							key = r.Children
+						}
+					}
+				}
+				if key != "" {
+					children, ok := doc[key].([]any)
+					if !ok {
+						return errGenericObservation
+					}
+					watch.parent = doc
+					for _, v := range children {
+						watch.decode(v)
+						pos++
+						if watch.err != nil {
+							return watch.err
+						}
+					}
+				}
+				if watch.err != nil {
+					return watch.err
+				}
+				break
+			}
 			if start, e := d.Token(); e != nil || start != json.Delim('[') {
 				return errGenericObservation
 			}

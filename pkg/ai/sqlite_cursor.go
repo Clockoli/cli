@@ -488,6 +488,9 @@ func genericAISQLiteRowHeartbeats(
 ) (Heartbeats, error) {
 	if provider.sqliteEvents != nil {
 		events := provider.sqliteEvents(table, row)
+		if provider.observer != nil {
+			return nil, provider.observer.transformed(table, events)
+		}
 		return genericAIHeartbeatsFromEvents(context.Background(), provider, path, slices.Values(events), state)
 	}
 

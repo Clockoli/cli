@@ -22,6 +22,8 @@ import (
 // Detailed traces are only held inside this process. Diagnostics never return
 // evidence, project names, source identifiers, tasks or local paths.
 type genericReview struct {
+	prepareOnly                                         bool
+	window                                              activityWindow
 	segmentation, indexing, preparation, projection     time.Duration
 	Eligible, Pending, Linked, Reused, CalendarRequests int
 	ExecutionMS, Tokens                                 *int64
@@ -35,6 +37,9 @@ type genericReview struct {
 func (g *genericReview) run(ctx context.Context, s *store.Store, snapshot ct.TransportSnapshot, items []activitycollect.GenericRequest, now time.Time, root string) error {
 	now = now.UTC().Truncate(time.Millisecond)
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -6)
+	if g.prepareOnly {
+		start, now = g.window.Start, g.window.End
+	}
 	flags, e := automaticSyncScopeForWindow(snapshot, activityWindow{start, now})
 	if e != nil {
 		return e
@@ -186,11 +191,17 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 			return errors.New("invalid offline draft")
 		}
 		g.Pending = len(submitted.Cases)
+		if g.prepareOnly {
+			return nil
+		}
 		input.BatchContextID = s.ScopedID("generic-offline", scope, string(g.draft), string(g.trace))
 		decisions, e = TranslatePortDecisions(s, input)
 		if e != nil {
 			return e
 		}
+	}
+	if g.prepareOnly {
+		return nil
 	}
 	sets := map[string]*store.ReconciliationCandidateSet{}
 	for _, d := range decisions {

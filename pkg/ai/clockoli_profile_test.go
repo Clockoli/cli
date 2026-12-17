@@ -116,10 +116,10 @@ func TestExplicitProfileRegistration(t *testing.T) {
 			n++
 		}
 	}
-	if n != 3 {
+	if n != 22 {
 		t.Fatal("unexpected registration")
 	}
-	for _, s := range []string{"codex", "opencode", "hermes", "claude", "", "all", "zcode", "typo"} {
+	for _, s := range []string{"codex", "opencode", "hermes", "claude", "", "all", "typo"} {
 		if _, e := selectedProfile(s); e == nil {
 			t.Fatal("unreviewed provider")
 		}

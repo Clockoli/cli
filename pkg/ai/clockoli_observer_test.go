@@ -10,7 +10,8 @@ import (
 // Compare the unobserved decoder and its heartbeat projection with the
 // original direct call on dated records, preserving order and categories.
 func TestClockoliHeartbeatCompatibility(t *testing.T) {
-	for _, parser := range []Parser{Kimi{}, KiloCode{}, Crush{}} {
+	for _, r := range reviewed {
+		parser := r.parser
 		p := genericAIProvider{parser: parser}
 		values := []any{map[string]any{"timestamp": 1776162400.0, "role": "user", "content": "review"}, map[string]any{"timestamp": 1776162403.0, "role": "assistant", "usage": map[string]any{"input_tokens": 10.0, "output_tokens": 5.0}}}
 		var original []genericAIEvent

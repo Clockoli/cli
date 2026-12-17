@@ -12,7 +12,7 @@ func (s *Store) OpenWireTurn(ctx context.Context, source string, c CursorState) 
 	var t Turn
 	rows, e := s.db.QueryContext(ctx, `SELECT t.id,t.session_id,t.started_ms FROM source_turns x
  JOIN turns t ON t.id=x.turn_id JOIN sources s ON s.source_id=x.source_id
- WHERE s.source_id=? AND s.generation=? AND s.fingerprint=? AND s.harness='kimi'
+ WHERE s.source_id=? AND s.generation=? AND s.fingerprint=? AND s.harness IN ('kimi','kimi-code')
  AND x.status='active' AND t.ended_ms IS NULL LIMIT 2`, source, c.Generation, c.Fingerprint)
 	if e != nil {
 		return t, e

@@ -294,7 +294,12 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	// Reuse the existing collector's four-harness discovery and incremental
 	// source checkpoints rather than introducing an unrelated source parser.
 	var collected bytes.Buffer
-	code := runPersistentCollect([]string{"collect", "--activity-start-utc", window.Start.Format(time.RFC3339Nano), "--activity-end-utc", window.End.Format(time.RFC3339Nano)}, &collected, diag)
+	var generic *genericPass
+	var opt **genericPass
+	if !*codexOnly && !*hermesOnly && *session == "" {
+		opt = &generic
+	}
+	code := collectPass([]string{"collect", "--activity-start-utc", window.Start.Format(time.RFC3339Nano), "--activity-end-utc", window.End.Format(time.RFC3339Nano)}, &collected, diag, opt)
 	if code != 0 {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_unavailable"), 1)
 	}
@@ -310,6 +315,14 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		d.Partial = d.Partial || report.State != "complete"
 		if operation.responsive {
 			changed = d.recordChanges(report.Harnesses, priorSources)
+			if generic != nil && generic.grant.Provider == "codex" {
+				if generic.stats.Sources != generic.stats.Unchanged {
+					d.Pending["generic"] = true
+					changed["generic"] = true
+				}
+			} else {
+				delete(d.Pending, "generic")
+			}
 			for name := range d.Buffered {
 				if d.Pending[name] {
 					changed[name] = true
@@ -382,10 +395,17 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_unavailable"), 1)
 	}
-	if _, err := automaticSyncScope(transport); err != nil {
+	scopeFlags, scopeErr := automaticSyncScope(transport)
+	if scopeErr != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_scope_ambiguous"), 1)
 	}
+	if generic != nil && !generic.authorized(scopeFlags.prepare) {
+		generic = nil
+	}
 	if d != nil {
+		if generic != nil {
+			selected["generic"] = true
+		}
 		repo := transport.Repository
 		if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
 			d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
@@ -414,6 +434,14 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		d.stage("matching")
 		ok := d.runGroups(selected, deferred, func(agent string) (dailyMatch, int) {
 			var buf bytes.Buffer
+			if agent == "generic" {
+				rc := generic.match(transport, window, &buf, diag)
+				var pass dailyMatch
+				if json.Unmarshal(buf.Bytes(), &pass) != nil {
+					return dailyMatch{State: "partial", Reason: "generic_preparation_incomplete"}, 1
+				}
+				return pass, rc
+			}
 			catchUpAppends(context.Background(), agent, window, &report)
 			// Pass the ordinary automatic selector a complete harness. Never
 			// narrow to a session, a particular task, or a diagnostic inventory.
@@ -438,7 +466,11 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		if !ok {
 			return 1
 		}
-		d.Partial = d.Partial || report.State != "complete" || !d.ResponsesReady || d.Direct || len(selected) < 4
+		expected := 4
+		if selected["generic"] {
+			expected++
+		}
+		d.Partial = d.Partial || report.State != "complete" || !d.ResponsesReady || d.Direct || len(selected) < expected
 		now := time.Now()
 		if !d.Direct {
 			d.Matching = now.UnixMilli()
@@ -485,6 +517,10 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		return 0
 	}
 	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag, *session)
+	if generic != nil && generic.match(transport, window, io.Discard, diag) != 0 {
+		fmt.Fprintln(diag, "Authorized generic matching incomplete")
+		code = 1
+	}
 	// A partial pass can still contain verified tasks. Export only the current
 	// publications, independently of discovery coverage and inference success.
 	if _, err := publishTaskCalendar(transport); err != nil {

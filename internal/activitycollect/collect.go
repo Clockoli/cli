@@ -40,17 +40,17 @@ func ReconcileMissing(ctx context.Context, store *activitystore.Store, harness s
 
 func reconcileMissingWithHook(ctx context.Context, store *activitystore.Store, harness string, discovered []ai.LocalActivitySource, beforeApply func()) (ReconcileOutcome, error) {
 	var result ReconcileOutcome
-	if store == nil || (harness != "codex" && harness != "claude" && harness != "hermes" && harness != "opencode" && harness != "kimi" && harness != "kilocode" && harness != "crush") {
+	if store == nil || (harness != "codex" && harness != "claude" && harness != "hermes" && harness != "opencode" && !ai.GenericFormat(harness, "")) {
 		return result, errors.New("invalid reconciliation harness")
 	}
 	validSourceType := func(typ string) bool {
 		if harness == "opencode" {
 			return typ == "sqlite" || typ == "json"
 		}
-		if harness == "kilocode" {
-			return typ == "json"
+		if ai.GenericFormat(harness, "") {
+			return ai.GenericFormat(harness, typ)
 		}
-		if harness == "hermes" || harness == "crush" {
+		if harness == "hermes" {
 			return typ == "sqlite"
 		}
 		return typ == "jsonl"

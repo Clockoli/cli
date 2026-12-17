@@ -42,7 +42,7 @@ func TestHermesPartialCursorHeartbeatsSurviveSyncAndRetry(t *testing.T) {
 	ctx := log.ToContext(context.Background(), log.New(&logs))
 	ctx = aiSQLiteBudgetContext(ctx)
 	ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).bytes = aiSQLiteByteLimit - 8192
-	first, err := (Hermes{}).Parse(ctx)
+	first, err := (localHermes{}).Parse(ctx)
 	if err == nil || len(first) != 1 || first[0].AIInputTokens != 11 {
 		t.Fatalf("partial parse: count=%d err=%v", len(first), err)
 	}
@@ -53,7 +53,7 @@ func TestHermesPartialCursorHeartbeatsSurviveSyncAndRetry(t *testing.T) {
 	if strings.Contains(logs.String(), root) {
 		t.Fatal("source path leaked in warning")
 	}
-	second, err := (Hermes{}).Parse(aiSQLiteBudgetContext(context.Background()))
+	second, err := (localHermes{}).Parse(aiSQLiteBudgetContext(context.Background()))
 	if err != nil || len(second) != 1 || second[0].AIInputTokens != 23 {
 		t.Fatalf("resume: count=%d err=%v", len(second), err)
 	}
@@ -294,7 +294,7 @@ func TestHermesParserReportsBudgetTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := aiSQLiteBudgetWithTimeout(aiSQLiteBudgetContext(context.Background()), time.Nanosecond)
-	_, err = (Hermes{}).Parse(ctx)
+	_, err = (localHermes{}).Parse(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("budget exhaustion reported complete: %v", err)
 	}
