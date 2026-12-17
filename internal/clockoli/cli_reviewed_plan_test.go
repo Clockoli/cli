@@ -55,26 +55,51 @@ func TestReviewedPlan(t *testing.T) {
 		Name, Model, Executable, BinarySHA256 string
 		Ceiling                               int64
 		Wires                                 []string
+		Protocols                             []int
+		IndexSHA256                           string
 	}
 	digest := os.Getenv("FROZEN_SHA256")
 	check(json.Unmarshal(read("manifest.json", digest), &plan))
 	if len(plan.Wires) == 0 || plan.Ceiling <= 0 || plan.Name == "" || plan.Model == "" {
 		t.Fatal("incomplete plan")
 	}
+	experimental := len(plan.Protocols) > 0
+	if experimental {
+		if os.Getenv("CLOCKOLI_EXPERIMENTAL_ACTIVE_V5") != "offline" || len(plan.Protocols) != len(plan.Wires) || plan.IndexSHA256 == "" {
+			t.Fatal("experimental review required")
+		}
+		read("map.json", plan.IndexSHA256)
+	}
 	var batches [][]byte
 	seen := map[string]bool{}
 	for i, hash := range plan.Wires {
 		raw := read(fmt.Sprintf("%03d.wire", i), hash)
-		cases, err := attributionprovider.ValidateBatchWire(raw)
-		check(err)
+		validate := attributionprovider.ValidateBatchWire
+		if experimental {
+			switch plan.Protocols[i] {
+			case 4:
+			case 5:
+				validate = attributionprovider.ValidateActiveWire
+			default:
+				t.Fatal("unsupported version")
+			}
+		}
+		cases, err := validate(raw)
+		if err != nil {
+			t.Fatalf("wire %d: %v", i, err)
+		}
 		if len(cases) > 128 {
 			t.Fatal("oversized batch")
 		}
 		for _, item := range cases {
-			if seen[item.ID] {
+			key := item.ID
+			if experimental {
+				key = fmt.Sprintf("%d:%s", i, item.ID)
+			}
+			if seen[key] {
 				t.Fatal("repeated case")
 			}
-			seen[item.ID] = true
+			seen[key] = true
 		}
 		batches = append(batches, raw)
 	}
@@ -107,7 +132,11 @@ func TestReviewedPlan(t *testing.T) {
 		}
 		_, err = db.Exec("INSERT INTO calls(ordinal,wire) VALUES(?,?)", i, plan.Wires[i])
 		check(err)
-		result, err := p.RunBatch(context.Background(), attributionprovider.BatchRequest{Prompt: wire, Consent: true, Timeout: 2 * time.Minute})
+		run := p.RunBatch
+		if experimental && plan.Protocols[i] == 5 {
+			run = p.RunActiveBatch
+		}
+		result, err := run(context.Background(), attributionprovider.BatchRequest{Prompt: wire, Consent: true, Timeout: 2 * time.Minute})
 		check(err)
 		// RunBatch validates selections, exact case coverage and abstentions via
 		// DecodeBatchResponse. Store accepted IDs and native counters locally only.

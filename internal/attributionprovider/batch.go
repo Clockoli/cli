@@ -242,6 +242,12 @@ func batchSchema(n int) []byte {
 }
 
 func decodeBatchEvents(output []byte, cases []BatchCase) (BatchResult, error) {
+	return parseEvents(output, cases, DecodeBatchResponse)
+}
+
+type responseDecoder func([]byte, []BatchCase) ([]BatchDecision, error)
+
+func parseEvents(output []byte, cases []BatchCase, decode responseDecoder) (BatchResult, error) {
 	var result BatchResult
 	messages, completed := 0, 0
 	for _, line := range bytes.Split(bytes.TrimSpace(output), []byte("\n")) {
@@ -267,7 +273,7 @@ func decodeBatchEvents(output []byte, cases []BatchCase) (BatchResult, error) {
 			}
 			messages++
 			var err error
-			result.Results, err = DecodeBatchResponse([]byte(e.Item.Text), cases)
+			result.Results, err = decode([]byte(e.Item.Text), cases)
 			if err != nil {
 				return BatchResult{}, err
 			}
@@ -315,7 +321,11 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 	if !r.Consent {
 		return BatchResult{}, ErrConsentRequired
 	}
-	cases, err := ValidateBatchWire(r.Prompt)
+	return p.runProtocol(ctx, r, ValidateBatchWire, batchSchema, DecodeBatchResponse)
+}
+
+func (p Provider) runProtocol(ctx context.Context, r BatchRequest, validate func([]byte) ([]BatchCase, error), makeSchema func(int) []byte, decode responseDecoder) (BatchResult, error) {
+	cases, err := validate(r.Prompt)
 	if err != nil || !modelSlug.MatchString(p.Model) || strings.Contains(p.Model, "..") || sensitiveText.MatchString(p.Model) || r.Timeout < 0 || r.Timeout > 2*time.Minute || ctx == nil {
 		return BatchResult{}, ErrInvalidRequest
 	}
@@ -363,7 +373,7 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 		return BatchResult{}, ErrUnavailable
 	}
 	schema := filepath.Join(work, "reply-schema.json")
-	if os.WriteFile(schema, batchSchema(len(cases)), 0600) != nil {
+	if os.WriteFile(schema, makeSchema(len(cases)), 0600) != nil {
 		return BatchResult{}, ErrUnavailable
 	}
 	command, err := sandboxedCommand(runctx, exe, work, p.Model, schema)
@@ -393,7 +403,7 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 	if err != nil {
 		return BatchResult{}, ErrFailed
 	}
-	result, err := decodeBatchEvents(out.b.Bytes(), cases)
+	result, err := parseEvents(out.b.Bytes(), cases, decode)
 	if err != nil {
 		return BatchResult{}, err
 	}

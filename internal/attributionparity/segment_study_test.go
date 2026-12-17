@@ -28,6 +28,7 @@ type studyTask struct {
 }
 
 type diagnostic struct {
+	Active                                       *activeEvidence `json:",omitempty"`
 	OnlineExact, OnlineEligible, Previous, Scope []string
 	Run, Alias, Segment                          string
 	Safe                                         bool
@@ -55,7 +56,12 @@ func TestSegmentStudy(t *testing.T) {
 	if real != dir || !filepath.IsAbs(dir) || st.Mode().Perm()&0077 != 0 {
 		t.Fatal("private canonical directory required")
 	}
-	out, e := os.OpenFile(filepath.Join(dir, "study.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	active := os.Getenv("CLOCKOLI_EXPERIMENTAL_ACTIVE_V5") == "offline"
+	name := "study.jsonl"
+	if active {
+		name = "active.jsonl"
+	}
+	out, e := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	check(e)
 	defer out.Close()
 	w := bufio.NewWriter(out)
@@ -147,6 +153,32 @@ func TestSegmentStudy(t *testing.T) {
 			}
 		}
 		orderTurns(turns)
+		if active {
+			// Replace mutable titles and start-only estimates for the chronological
+			// control with first-observed, version-bounded descriptions.
+			var revisions map[string]struct {
+				Title  string
+				Starts []string
+			}
+			check(readJSON(filepath.Join(dir, "availability.json"), &revisions))
+			if len(revisions) != len(raw.Tasks) {
+				t.Fatal("unbound catalog")
+			}
+			for k, v := range raw.Tasks {
+				rev, ok := revisions[k]
+				if !ok {
+					t.Fatal("unknown project")
+				}
+				v.Title = rev.Title
+				raw.Tasks[k] = v
+				t := m.Tasks[k]
+				t.Intervals = nil
+				for _, st := range rev.Starts {
+					t.Intervals = append(t.Intervals, interval{Start: st})
+				}
+				m.Tasks[k] = t
+			}
+		}
 		online := causalTurns(turns, raw.Tasks, m.Tasks)
 		var prev *turnEvidence
 		group := ""
@@ -210,6 +242,11 @@ func TestSegmentStudy(t *testing.T) {
 				t.Fatal("empty identity")
 			}
 			chronological(&d, online, i)
+			if active {
+				d.Active = projectActive(turns, i, raw.Tasks, projects)
+				d.Text = nil
+				d.Expansions = map[string][]extension{"chronF": d.Expansions["chronF"]}
+			}
 			check(enc.Encode(d))
 		}
 	}
