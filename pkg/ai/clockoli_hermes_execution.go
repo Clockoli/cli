@@ -506,9 +506,12 @@ func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage
  SELECT marker.id,marker.timestamp,tail.role,tail.timestamp,
  CASE WHEN tail.role='user' THEN (SELECT substr(content,1,180) FROM messages WHERE id=tail.id) ELSE '' END
  FROM messages marker CROSS JOIN tail
- WHERE marker.session_id=?3 AND marker.role='user' AND marker._compressed_summary=1
+ WHERE marker.session_id=?3 AND marker._compressed_summary=1
  AND marker.timestamp>=?4 AND marker.timestamp<?5
- AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4)=1
+ AND ((marker.role='user' AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4)=1)
+ OR (marker.role='assistant' AND tail.role='tool' AND marker.timestamp<?4+1
+ AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4 AND timestamp<?4+1)=1
+ AND EXISTS(SELECT 1 FROM messages WHERE session_id=?3 AND message_uid=tail.message_uid AND id>marker.id)))
  AND NOT EXISTS(SELECT 1 FROM messages direct WHERE direct.session_id=?3 AND direct.timestamp>=?4 AND direct.timestamp<marker.timestamp AND direct.role='user' AND coalesce(direct._compressed_summary,0)=0)
  AND ((SELECT count(*) FROM tail t JOIN messages copy ON copy.session_id=?3 AND copy.message_uid=t.message_uid
  AND copy.role='tool' AND copy.tool_call_id=t.tool_call_id AND copy.tool_name=t.tool_name AND copy.timestamp=t.timestamp
