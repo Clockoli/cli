@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"sort"
 	"time"
 
@@ -24,9 +25,15 @@ type HermesSessionUsage struct {
 }
 
 func ReadHermesResources(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, []HermesSessionUsage, error) {
+	return ReadHermesResourcesWithHistory(ctx, path, start, end, nil, match)
+}
+
+// ReadHermesResourcesWithHistory uses explicitly supplied TUI provenance.
+// The default SQLite-only path remains closed to unverified steering.
+func ReadHermesResourcesWithHistory(ctx context.Context, path string, start, end time.Time, history io.Reader, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, []HermesSessionUsage, error) {
 	var spans []HermesInterval
 	var sessions []HermesSessionUsage
-	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, &sessions)
+	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, &sessions, history)
 	return workers, spans, sessions, err
 }
 
@@ -100,11 +107,13 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 		}
 	}
 	deps := map[string]bool{}
+	var predecessor string
 	if parent.Valid {
 		ev, err := hermesPredecessor(ctx, tx, parent.String, links)
 		if err != nil || ev == "" {
 			return nil, err
 		}
+		predecessor = ev
 		deps[ev] = true
 	}
 	usage := hermesOwnedUsage(ctx, tx, sid, nil, end)
@@ -172,7 +181,8 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 				}
 				continue
 			}
-			if kind != "" || direct[id] == "" {
+			// Only the verified resource reader populates direct for steering.
+			if (kind != "" && kind != "steer") || direct[id] == "" {
 				return nil, nil
 			}
 			deps[direct[id]] = true
@@ -228,6 +238,20 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 				owner = part.Evidence
 			}
 		}
+		// A direct terminal answer immediately after a redirect is one
+		// response with no independent measured start. Bind the dependency
+		// without manufacturing an interval from the steer timestamp.
+		if owner == "" && finish == "stop" && kind == "" && len(direct) > 0 {
+			var previous sql.NullInt64
+			err := tx.QueryRowContext(ctx, `SELECT (SELECT CASE WHEN role='user' AND display_kind='steer' AND timestamp<?3 THEN id END
+ FROM messages WHERE session_id=?1 AND id<?2 ORDER BY id DESC LIMIT 1)`, sid, id, ts).Scan(&previous)
+			if err != nil {
+				return nil, err
+			}
+			if previous.Valid {
+				owner = direct[previous.Int64]
+			}
+		}
 		if owner == "" {
 			return nil, nil
 		}
@@ -237,7 +261,19 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	if responses+folded != calls || users == 0 && (!parent.Valid || len(deps) != 1) {
+	// With no new input, a second owner needs an independently linked
+	// dispatch receipt. Store publication still requires a single task.
+	if users == 0 {
+		if !parent.Valid {
+			return nil, nil
+		}
+		for _, part := range spans {
+			if !part.receipt && part.Evidence != predecessor {
+				return nil, nil
+			}
+		}
+	}
+	if responses+folded != calls {
 		return nil, nil
 	}
 	at, err := localHermesPageTime(closed)
@@ -265,7 +301,7 @@ func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map
 		var prior sql.NullString
 		var last sql.NullInt64
 		err := tx.QueryRowContext(ctx, `SELECT parent_session_id,
- (SELECT id FROM messages WHERE session_id=?1 AND role='user' AND display_kind IS NULL
+ (SELECT id FROM messages WHERE session_id=?1 AND role='user' AND (display_kind IS NULL OR display_kind='steer')
  AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0 ORDER BY timestamp DESC,id DESC LIMIT 1)
  FROM sessions WHERE id=?1 AND created_source='tui' AND end_reason='compression' AND rewind_count=0
  AND (SELECT count(*) FROM sessions WHERE parent_session_id=?1 AND created_source='tui')=1`, parent).Scan(&prior, &last)
@@ -331,7 +367,7 @@ func compactSummaryCopy(ctx context.Context, tx *sql.Tx, id int64) bool {
 // Hermes turn_truncation.continue_codex_incomplete: the first replayable
 // incomplete gets a bare retry. An immediate native nudge after it proves
 // another attempt, even if identical visible output refreshed the same row.
-// Require a reset before this sequence and a terminal response after it.
+// Require a reset before this sequence and a completed model step after it.
 // This is a minimum call count, never a fabricated response or usage event.
 func hermesFoldedRetry(ctx context.Context, tx *sql.Tx, id int64, born float64) bool {
 	if !hermesRetry(ctx, tx, id) {
@@ -350,7 +386,7 @@ func hermesFoldedRetry(ctx context.Context, tx *sql.Tx, id int64, born float64) 
  AND json_valid(a.codex_reasoning_items) AND json_extract(a.codex_reasoning_items,'$[0].type')='reasoning'
  AND (SELECT finish_reason IN ('stop','tool_calls') FROM messages
  WHERE session_id=a.session_id AND id<a.id AND timestamp>=?2 AND role='assistant' ORDER BY id DESC LIMIT 1)
- AND (SELECT role='assistant' AND finish_reason='stop' AND timestamp>u.timestamp FROM messages
+ AND (SELECT role='assistant' AND finish_reason IN ('stop','tool_calls') AND timestamp>u.timestamp FROM messages
  WHERE session_id=u.session_id AND id>u.id ORDER BY id LIMIT 1))`, id, born).Scan(&ok)
 	return err == nil && ok
 }

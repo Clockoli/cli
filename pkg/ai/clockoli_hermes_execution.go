@@ -7,12 +7,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
 var delegationID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
@@ -93,7 +96,7 @@ type HermesExecution struct {
 // Only matched direct instructions cause a targeted delegation lookup. A
 // compression copy cannot own work dispatched in another native session.
 func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, error) {
-	return readHermesExecutions(ctx, path, start, end, match, nil, nil)
+	return readHermesExecutions(ctx, path, start, end, match, nil, nil, nil)
 }
 
 type HermesInterval struct {
@@ -102,20 +105,22 @@ type HermesInterval struct {
 	Evidence   string
 	Start, End int64
 	Partial    bool
+	Related    []string
+	receipt    bool
 }
 
 func ReadHermesWork(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, error) {
 	var spans []HermesInterval
-	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, nil)
+	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, nil, nil)
 	return workers, spans, err
 }
-func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage) ([]HermesExecution, error) {
+func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage, history io.Reader) ([]HermesExecution, error) {
 	var out []HermesExecution
 	direct := map[string]map[int64]string{}
 	localOwner := map[string]bool{}
 	seen := map[string]bool{}
 	charged := map[int64]bool{}
-	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, func(tx *sql.Tx, m LocalHermesDateMessage) error {
+	inspect := func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
 		if ev == "" {
 			return nil
@@ -175,9 +180,104 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 		}
 		out = append(out, ops...)
 		return nil
-	}, func(tx *sql.Tx) error {
+	}
+	returnWork := func(tx *sql.Tx) error {
 		if sessions == nil {
 			return nil
+		}
+		// Only a corroborated delivery from this same native snapshot can
+		// extend the direct evidence set. Never interpret a restored copy as input.
+		verified, err := hermesinput.Steering(ctx, tx, history, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000)
+		if err != nil {
+			return err
+		}
+		for _, v := range verified {
+			if direct[v.Session][v.Parent] == "" {
+				continue
+			}
+			var interrupted bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND id>? AND id<? AND (display_kind='failed_turn' OR (display_kind='hidden' AND finish_reason IS NULL)))`, v.Session, v.Parent, v.ID).Scan(&interrupted); err != nil {
+				return err
+			}
+			if interrupted {
+				continue
+			}
+			when, err := localHermesPageTime(v.At)
+			if err != nil {
+				return err
+			}
+			m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: v.ID, SessionID: v.Session, Timestamp: when}, DisplayKind: sql.NullString{String: "steer", Valid: true}}
+			m.MessageUID = v.UID
+			if match(m) == "" {
+				// A UID observation can be indexed on the compression successor.
+				// Accept that locator only when it resolves to this exact original.
+				var copyID int64
+				var child string
+				err = tx.QueryRowContext(ctx, `SELECT c.id,c.session_id FROM messages o JOIN sessions s ON s.parent_session_id=o.session_id
+ JOIN messages c ON c.session_id=s.id AND c.timestamp=o.timestamp AND c.message_uid=o.message_uid
+ WHERE o.id=? AND c.role='user' AND c.display_kind=o.display_kind AND c.content IS o.content
+ AND c.timestamp<s.started_at AND s.created_source='tui' AND coalesce(c._compressed_summary,0)=0`, m.ID).Scan(&copyID, &child)
+				if err == sql.ErrNoRows {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				m.ID, m.SessionID = copyID, child
+				orig, ok, e := hermesOriginal(ctx, tx, m)
+				if e != nil {
+					return e
+				}
+				if !ok || orig.ID != v.ID {
+					continue
+				}
+			}
+			if err = inspect(tx, m); err != nil {
+				return err
+			}
+			if direct[v.Session][v.ID] != "" {
+				// A later steer can interrupt a process launched by an earlier one.
+				var launch int64
+				if err := tx.QueryRowContext(ctx, `SELECT max(id) FROM messages WHERE session_id=? AND id>=? AND id<? AND role='user' AND (id=? OR display_kind='steer')`, v.Session, v.Parent, v.ID, v.Parent).Scan(&launch); err != nil {
+					return err
+				}
+				owner := direct[v.Session][launch]
+				if owner == "" {
+					continue
+				}
+				active := direct[v.Session][v.ID]
+				targets := map[string]bool{v.Session: true}
+				for _, span := range *parents {
+					if span.Evidence == active {
+						targets[span.SessionID] = true
+					}
+				}
+				for target := range targets {
+					if err = steeredProcessReceipts(ctx, tx, v.Session, target, launch, v.ID, owner, active, out, end, parents); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		// Workers already running at a redirection keep their dispatch owner.
+		// Remove their measured intervals from every continuation of that turn.
+		groups := map[string][]string{}
+		for _, v := range verified {
+			prior, current := direct[v.Session][v.Parent], direct[v.Session][v.ID]
+			if prior != "" && current != "" {
+				groups[prior] = append(groups[prior], current)
+			}
+		}
+		for prior, group := range groups {
+			group = append(group, prior)
+			for j, part := range *parents {
+				for _, ev := range group {
+					if part.Evidence == ev {
+						(*parents)[j].Related = group
+						break
+					}
+				}
+			}
 		}
 		bySession := map[string][]HermesInterval{}
 		for _, v := range *parents {
@@ -194,7 +294,8 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			}
 		}
 		return nil
-	})
+	}
+	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, inspect, returnWork)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +401,12 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 	defer rows.Close()
 	var out []HermesInterval
 	start, last := m.Timestamp.UnixMilli(), m.Timestamp.UnixMilli()
+	// A steer is a boundary, not a new turn start. Require subsequent
+	// native work before opening a continuation, even for a linked steer.
+	awaitingWork := m.DisplayKind.String == "steer"
+	if awaitingWork {
+		start = 0
+	}
 	closePart := func(partial bool) {
 		if start > 0 && last > start {
 			out = append(out, HermesInterval{SessionID: m.SessionID, Start: start, End: last, Partial: partial})
@@ -319,6 +426,13 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 			return nil, e
 		}
 		ms := t.UnixMilli()
+		if awaitingWork {
+			if role != "assistant" && role != "tool" || display == "failed_turn" || display == "hidden" || finish == "stop" || tool == "clarify" || tool == "ask_user" {
+				break
+			}
+			start, last = ms, ms
+			awaitingWork = false
+		}
 		if role == "user" {
 			if display == "" && (hermesRetry(ctx, tx, id) || (start != 0 && hermesRestated(ctx, tx, id))) {
 				continue
@@ -780,4 +894,123 @@ func hermesCarriedTool(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage
 	resume.LocalHermesRow = LocalHermesRow{ID: id, SessionID: next, Timestamp: t}
 	_, ok := hermesCompressionInterval(ctx, tx, m, resume)
 	return resume, ok, e
+}
+
+// A terminal tool can yield just before a steer and report back even
+// after a later request. Keep the continuation with the original launcher.
+// A receipt is not an instruction. Require a unique native dispatch and
+// an otherwise uncovered, bounded response before accepting any time.
+func steeredProcessReceipts(ctx context.Context, tx *sql.Tx, sid, target string, parent, steer int64, owner, active string, work []HermesExecution, end time.Time, spans *[]HermesInterval) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id,timestamp,substr(content,1,180),display_kind FROM messages
+ WHERE session_id=?1 AND id>?2 AND timestamp>=(SELECT timestamp FROM messages WHERE id=?2) AND timestamp<?3 AND role='user' AND display_kind IN ('process_complete','async_delegation_complete')
+ AND coalesce(_compressed_summary,0)=0 `+hermesOriginalRows(ctx, tx)+` ORDER BY timestamp,id`, target, steer, float64(end.UnixMilli())/1000)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var ts float64
+		var note sql.NullString
+		var kind string
+		if err = rows.Scan(&id, &ts, &note, &kind); err != nil {
+			return err
+		}
+		when, e := localHermesPageTime(ts)
+		if e != nil {
+			return e
+		}
+		recipient := owner
+		if kind == "async_delegation_complete" {
+			if target == sid {
+				continue
+			}
+			hit := hermesResume.FindStringSubmatch(note.String)
+			if len(hit) != 2 {
+				continue
+			}
+			recipient = ""
+			for _, op := range work {
+				if op.Delegation != hit[1] {
+					continue
+				}
+				if (op.Evidence != owner && op.Evidence != active) || op.CompletedMS > when.UnixMilli() || (recipient != "" && recipient != op.Evidence) {
+					recipient = ""
+					break
+				}
+				recipient = op.Evidence
+			}
+			if recipient == "" {
+				continue
+			}
+			var intervening bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages u JOIN sessions s ON s.id=u.session_id WHERE s.id=? AND u.timestamp>=s.started_at AND u.id<? AND u.role='user' AND coalesce(u._compressed_summary,0)=0 AND coalesce(u.display_kind,'') NOT IN ('process_complete','async_delegation_complete'))`, target, id).Scan(&intervening); err != nil {
+				return err
+			}
+			if intervening {
+				continue
+			}
+		} else {
+			hit := hermesProcess.FindStringSubmatch(note.String)
+			if len(hit) != 2 {
+				continue
+			}
+			var ok bool
+			err = tx.QueryRowContext(ctx, `SELECT count(*)=1 AND coalesce(max(id>?2 AND id<?3 AND
+ timestamp>=(SELECT timestamp FROM messages WHERE id=?2) AND timestamp<=(SELECT timestamp FROM messages WHERE id=?3)
+ AND json_extract(content,'$.notify_on_complete')=1 AND json_extract(content,'$.status')='yielded_to_background'
+ AND json_type(content,'$.exit_code')='null'
+ AND NOT EXISTS(SELECT 1 FROM messages prior WHERE prior.session_id=?1 AND prior.id>?3 AND prior.id<?5 AND prior.role='user' AND prior.display_kind='process_complete' AND instr(prior.content,'Background process '||?4||' ')>0)
+ AND NOT EXISTS(SELECT 1 FROM messages u WHERE u.session_id=?1 AND u.id>?2 AND u.id<messages.id AND u.role='user')),0)
+ FROM messages WHERE session_id=?1 AND role='tool' AND tool_name='terminal' AND tool_call_id<>'' AND
+ CASE WHEN octet_length(content)<=65536 AND json_valid(content) THEN json_extract(content,'$.session_id')=?4 END `+hermesOriginalRows(ctx, tx), sid, parent, steer, hit[1], id).Scan(&ok)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			// A continuation in a successor must also carry the exact tool
+			// dispatch, and cannot cross another direct delivery.
+			if target != sid {
+				err = tx.QueryRowContext(ctx, `SELECT count(*)=1 FROM messages o JOIN messages c ON c.message_uid=o.message_uid
+ AND c.timestamp=o.timestamp AND c.content=o.content AND c.tool_call_id=o.tool_call_id
+ JOIN sessions s ON s.id=c.session_id AND s.parent_session_id=o.session_id
+ WHERE o.session_id=? AND c.session_id=? AND o.role='tool' AND c.role='tool'
+ AND o.tool_name='terminal' AND o.message_uid<>'' AND c.timestamp<s.started_at AND ? >=s.started_at
+ AND CASE WHEN octet_length(o.content)<=65536 AND json_valid(o.content) THEN json_extract(o.content,'$.session_id')=? END
+ AND NOT EXISTS(SELECT 1 FROM messages u WHERE u.session_id=s.id AND u.timestamp>=s.started_at AND u.id<? AND u.role='user' AND coalesce(u._compressed_summary,0)=0)`, sid, target, ts, hit[1], id).Scan(&ok)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+			}
+		}
+		m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: target, Timestamp: when}, DisplayKind: sql.NullString{Valid: true, String: kind}}
+		parts, e := hermesParent(ctx, tx, m, end, nil)
+		if e != nil {
+			return e
+		}
+		for _, part := range parts {
+			if part.Partial {
+				break
+			}
+			part.Evidence = recipient
+			part.receipt = true
+			ok := true
+			for _, span := range *spans {
+				if span.SessionID == target && span.Start < part.End && part.Start < span.End {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			*spans = append(*spans, part)
+		}
+	}
+	return rows.Err()
 }

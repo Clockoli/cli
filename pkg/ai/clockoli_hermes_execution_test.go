@@ -335,6 +335,36 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	if v := read(parts); v == nil || v.ClosedMS != 9000 || len(v.Evidence) != 2 || v.Usage.Model != "gpt-6-sol" || v.Usage.Counters != [5]int64{6, 10, 3, 9, 4} {
 		t.Fatalf("closed usage %+v", v)
 	}
+	exec("SAVEPOINT steering")
+	exec("INSERT INTO messages VALUES(5,'s',8.5,'user',NULL,'steer',0,0)")
+	if read(parts) != nil {
+		t.Fatal("unverified steering admitted")
+	}
+	links["s"][5] = "steered"
+	if v := read(parts); v == nil || len(v.Evidence) != 3 || v.Evidence[2] != "steered" {
+		t.Fatal("verified dependency without a separate interval lost")
+	}
+	exec("SAVEPOINT immediate")
+	exec("INSERT INTO messages VALUES(7,'s',8.7,'assistant','stop',NULL,0,0);UPDATE sessions SET api_call_count=3 WHERE id='s';UPDATE session_model_usage SET api_call_count=3 WHERE task=''")
+	if v := read(parts); v == nil || len(v.Evidence) != 3 {
+		t.Fatal("terminal answer after a verified steer needs no synthetic time")
+	}
+	exec("INSERT INTO messages VALUES(6,'s',8.6,'assistant',NULL,'hidden',0,0)")
+	if read(parts) != nil {
+		t.Fatal("crossed an interruption")
+	}
+	exec("ROLLBACK TO immediate; RELEASE immediate")
+	exec("INSERT INTO messages VALUES(6,'p',2.5,'user',NULL,'steer',0,0)")
+	if read(parts) != nil {
+		t.Fatal("skipped unverified predecessor")
+	}
+	links["p"][6] = "redirect"
+	if v := read(parts); v == nil || len(v.Evidence) != 4 {
+		t.Fatal("missing compression dependency")
+	}
+	delete(links["p"], 6)
+	delete(links["s"], 5)
+	exec("ROLLBACK TO steering; RELEASE steering")
 	exec("SAVEPOINT charged")
 	exec("UPDATE messages SET finish_reason='incomplete' WHERE id=2; INSERT INTO messages VALUES(9,'s',6,'assistant',NULL,'hidden',0,0)")
 	if read(parts) == nil {
@@ -502,5 +532,67 @@ func TestHermesLifecycleAndInterruptedWork(t *testing.T) {
 	exec("UPDATE messages SET message_uid='other' WHERE id=8")
 	if len(parts()) != 0 {
 		t.Fatal("distinct request suppressed")
+	}
+}
+
+func TestHermesRepeatedSteeringOwnership(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	tx, e := db.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	_, e = tx.Exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id DEFAULT 'x',timestamp,role,display_kind,finish_reason,tool_name,tool_call_id,content,_compressed_summary DEFAULT 0,message_uid);
+ INSERT INTO messages(id,timestamp,role,display_kind,finish_reason,tool_name,tool_call_id,content) VALUES
+ (1,10,'user',NULL,NULL,NULL,NULL,'launch'),
+ (2,11,'tool',NULL,NULL,'terminal','a','{"status":"yielded_to_background","exit_code":null,"notify_on_complete":true,"session_id":"proc_demo"}'),
+ (3,12,'user','steer',NULL,NULL,NULL,'change'),
+ (4,15,'assistant',NULL,'tool_calls',NULL,NULL,''),
+ (5,16,'tool',NULL,NULL,'read','b',''),
+ (6,18,'user','steer',NULL,NULL,NULL,'again'),
+ (7,20,'assistant',NULL,'stop',NULL,NULL,''),
+ (8,22,'user','process_complete',NULL,NULL,NULL,'[IMPORTANT: Background process proc_demo ended]'),
+ (9,24,'assistant',NULL,'stop',NULL,NULL,'')`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	end := time.Unix(30, 0)
+	read := func(id, ts int64) []HermesInterval {
+		m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: "x", Timestamp: time.Unix(ts, 0)}, DisplayKind: sql.NullString{String: "steer", Valid: true}}
+		parts, err := hermesParent(ctx, tx, m, end, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parts
+	}
+	if v := read(3, 12); len(v) != 1 || v[0].Start != 15000 || v[0].End != 16000 || !v[0].Partial {
+		t.Fatal(v)
+	}
+	if v := read(6, 18); len(v) > 0 {
+		t.Fatal("invented interval", v)
+	}
+	var parts []HermesInterval
+	check := func() {
+		if err := steeredProcessReceipts(ctx, tx, "x", "x", 1, 3, "first", "second", nil, end, &parts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	check()
+	if len(parts) != 1 || parts[0].Evidence != "first" || parts[0].Start != 22000 || parts[0].End != 24000 {
+		t.Fatal(parts)
+	}
+	parts = nil
+	if _, e = tx.Exec("UPDATE messages SET content='{}' WHERE id=2"); e != nil {
+		t.Fatal(e)
+	}
+	check()
+	if len(parts) != 0 {
+		t.Fatal("unproved launch", parts)
 	}
 }

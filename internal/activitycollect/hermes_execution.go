@@ -4,6 +4,7 @@ package activitycollect
 
 import (
 	"context"
+	"io"
 	"sort"
 	"strconv"
 	"time"
@@ -13,6 +14,12 @@ import (
 )
 
 func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path string, start, end time.Time) error {
+	return CollectLinkedHermesWithHistory(ctx, store, path, start, end, nil)
+}
+
+// CollectLinkedHermesWithHistory accepts an authorized local TUI stream.
+// Its contents are consumed by the provenance verifier and never persisted.
+func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.Store, path string, start, end time.Time, history io.Reader) error {
 	id, e := store.SourceID("hermes", "sqlite", path)
 	if e != nil {
 		return e
@@ -25,7 +32,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	if e != nil || len(requests) == 0 {
 		return e
 	}
-	ops, parents, sessions, e := ai.ReadHermesResources(ctx, path, start, end, func(row ai.LocalHermesDateMessage) string {
+	ops, parents, sessions, e := ai.ReadHermesResourcesWithHistory(ctx, path, start, end, history, func(row ai.LocalHermesDateMessage) string {
 		ev := store.ScopedID("observation", id, row.SessionID, "id:"+strconv.FormatInt(row.ID, 10))
 		if row.MessageUID != "" {
 			ev = store.ScopedID("observation", id, "uid:"+row.MessageUID, "user", strconv.FormatInt(row.Timestamp.UnixMilli(), 10))
@@ -48,7 +55,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		if independent[store.ScopedID("session", "hermes", id, op.Child)] {
 			continue
 		}
-		work = append(work, activitystore.NativeExecution{Derived:op.Derived,Proof: hermesProof(op.Usage), Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
+		work = append(work, activitystore.NativeExecution{Derived: op.Derived, Proof: hermesProof(op.Usage), Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
 	}
 	if e = store.SaveExecutions(ctx, id, cursor.Generation, requests, work); e != nil {
 		return e
@@ -65,7 +72,13 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		if parent.Partial {
 			basis = "derived-prefix"
 		}
-		parts := parentOnly(parent.Start, parent.End, workers[parent.Evidence])
+		busy := workers[parent.Evidence]
+		for _, ev := range parent.Related {
+			if ev != parent.Evidence {
+				busy = append(append([][2]int64(nil), busy...), workers[ev]...)
+			}
+		}
+		parts := parentOnly(parent.Start, parent.End, busy)
 		for i, span := range parts {
 			var proof *activitystore.HermesProof
 			if i == len(parts)-1 && span[1] == parent.End && !parent.Partial {
@@ -77,7 +90,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	var proofs []activitystore.HermesSessionProof
 	for _, v := range sessions {
 		proofs = append(proofs, activitystore.HermesSessionProof{
-			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS,SnapshotMS:v.SnapshotMS,
+			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS, SnapshotMS: v.SnapshotMS,
 			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
 	}
 	return store.SaveWindowSpans(ctx, id, cursor, spans, requests, proofs...)
