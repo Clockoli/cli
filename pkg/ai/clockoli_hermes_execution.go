@@ -100,6 +100,7 @@ func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time
 }
 
 type HermesInterval struct {
+	Delegated  [][2]int64
 	Usage      *HermesOwnedUsage
 	SessionID  string
 	Evidence   string
@@ -277,6 +278,22 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 						break
 					}
 				}
+			}
+		}
+		var legacy bool
+		if err := tx.QueryRowContext(ctx, "SELECT count(*)=3 FROM pragma_table_info('sessions') WHERE name in ('created_source','source','parent_session_id')").Scan(&legacy); err != nil {
+			return err
+		}
+		if legacy {
+			var hasTools bool
+			if err := tx.QueryRowContext(ctx, "SELECT count(*)=3 FROM pragma_table_info('messages') WHERE name in ('tool_calls','tool_call_id','tool_name')").Scan(&hasTools); err != nil {
+				return err
+			}
+			legacy = hasTools
+		}
+		if legacy {
+			if err := legacyDelegates(ctx, tx, *parents); err != nil {
+				return err
 			}
 		}
 		bySession := map[string][]HermesInterval{}
@@ -1013,4 +1030,47 @@ func steeredProcessReceipts(ctx context.Context, tx *sql.Tx, sid, target string,
 		}
 	}
 	return rows.Err()
+}
+
+// Legacy foreground delegates used CLI sessions. Only subtract an already
+// measured child with a unique full goal, matching dispatch and terminal
+// receipt inside the parent. Never create links or bill the receipt again.
+func legacyDelegates(ctx context.Context, tx *sql.Tx, spans []HermesInterval) error {
+	for j, child := range spans {
+		if child.Partial || child.Start >= child.End {
+			continue
+		}
+		var parent sql.NullString
+		if err := tx.QueryRowContext(ctx, "SELECT parent_session_id FROM sessions WHERE id=? AND source='cli' AND created_source IS NULL", child.SessionID).Scan(&parent); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if !parent.Valid {
+			continue
+		}
+		for i, p := range spans {
+			if i == j || p.SessionID != parent.String || p.Start > child.Start || p.End < child.End || p.Evidence == child.Evidence {
+				continue
+			}
+			var hits int
+			err := tx.QueryRowContext(ctx, `WITH calls AS (
+ SELECT json_extract(x.value,'$.function.arguments') args, t.content result FROM messages t JOIN messages a ON a.session_id=t.session_id AND a.role='assistant' AND a.id<t.id,
+ json_each(CASE WHEN json_valid(a.tool_calls) THEN a.tool_calls END) x
+ WHERE t.session_id=?1 AND t.role='tool' AND t.tool_name='delegate_task' AND t.timestamp>=?2 AND t.timestamp<?3
+ AND json_valid(t.content) AND json_extract(x.value,'$.function.name')='delegate_task'
+ AND coalesce(json_extract(x.value,'$.call_id'),json_extract(x.value,'$.id'))=t.tool_call_id),
+ goals AS (SELECT g.key idx,json_extract(g.value,'$.goal') goal,result FROM calls,
+ json_each(CASE WHEN json_valid(args) THEN coalesce(json_extract(args,'$.tasks'),json_array(json(args))) END) g)
+ SELECT count(*) FROM goals g, json_each(g.result,'$.results') r
+ WHERE json_extract(r.value,'$.status')='completed' AND json_extract(r.value,'$.task_index')=g.idx
+ AND (SELECT count(*)=1 AND min(session_id)=?4 FROM messages u JOIN sessions s ON s.id=u.session_id WHERE s.parent_session_id=?1 AND u.role='user' AND u.content=g.goal)
+ AND (SELECT count(*) FROM messages WHERE session_id=?4 AND role='user')=1`, p.SessionID, float64(child.End)/1000, float64(p.End+1)/1000, child.SessionID).Scan(&hits)
+			if err != nil {
+				return err
+			}
+			if hits == 1 {
+				spans[i].Delegated = append(spans[i].Delegated, [2]int64{child.Start, child.End})
+			}
+		}
+	}
+	return nil
 }

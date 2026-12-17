@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 26
+const schemaVersion = 27
 
 type Options struct {
 	ConfigDir string
@@ -1249,6 +1249,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=26"); e != nil {
+			return e
+		}
+	}
+	if v < 27 {
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS codex_turn_proofs(
+ source_id TEXT NOT NULL, operation_id TEXT NOT NULL, dependencies TEXT NOT NULL,
+ initial_ordinal INTEGER, interrupted INTEGER NOT NULL,
+ PRIMARY KEY(source_id,operation_id),
+ FOREIGN KEY(source_id,operation_id) REFERENCES instruction_spans(source_id,operation_id) ON DELETE CASCADE);
+ PRAGMA user_version=27`); e != nil {
 			return e
 		}
 	}

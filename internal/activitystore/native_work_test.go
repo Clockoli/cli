@@ -348,6 +348,14 @@ func TestCodexResponseUsageReplacesLegacyStreamOnReplay(t *testing.T) {
 			}
 		}
 	}
+	span.Dependencies = []string{d.EvidenceID, s.ScopedID("absent", "other")}
+	if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
+		t.Fatal(e)
+	}
+	r, err := s.TimeReport(ctx, 0, 2000)
+	if err != nil || r.AIWork == nil || r.AIWork.Total.Timed != 0 || r.AIWork.Total.TokenEvents != 0 {
+		t.Fatalf("unverified shared operation: %+v %v", r.AIWork, err)
+	}
 }
 
 func TestCompletedCodexPublicationSurvivesVerifiedAppendOnly(t *testing.T) {

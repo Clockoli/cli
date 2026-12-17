@@ -335,6 +335,27 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	if v := read(parts); v == nil || v.ClosedMS != 9000 || len(v.Evidence) != 2 || v.Usage.Model != "gpt-6-sol" || v.Usage.Counters != [5]int64{6, 10, 3, 9, 4} {
 		t.Fatalf("closed usage %+v", v)
 	}
+	exec("SAVEPOINT legacy")
+	exec("ALTER TABLE sessions ADD COLUMN source TEXT")
+	exec("UPDATE sessions SET created_source=NULL,source='cli',parent_session_id=NULL WHERE id='s'")
+	exec("UPDATE messages SET role='user',finish_reason=NULL WHERE id=2")
+	exec("INSERT INTO messages VALUES(5,'s',4.5,'assistant','stop',NULL,0,0)")
+	links["s"][2] = "previous"
+	parts[0].End = 4500
+	if read(parts) == nil {
+		t.Fatal("closed legacy root not recovered")
+	}
+	exec("UPDATE sessions SET source='subagent' WHERE id='s'")
+	if read(parts) != nil {
+		t.Fatal("child accepted as legacy root")
+	}
+	exec("UPDATE sessions SET source='cli',parent_session_id='p' WHERE id='s'")
+	if read(parts) != nil {
+		t.Fatal("legacy child accepted as root")
+	}
+	exec("ROLLBACK TO legacy")
+	delete(links["s"], 2)
+	parts[0].End = 4000
 	exec("SAVEPOINT steering")
 	exec("INSERT INTO messages VALUES(5,'s',8.5,'user',NULL,'steer',0,0)")
 	if read(parts) != nil {

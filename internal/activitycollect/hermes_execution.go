@@ -25,7 +25,12 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 		return e
 	}
 	cursor, found, e := store.Cursor(ctx, id)
-	if e != nil || !found || cursor.Status != "complete" || cursor.SourceIdentity != SQLiteWindowIdentity(store, "hermes", id, start, end) {
+	// An undiscovered source cannot have linked work. A known source still
+	// needs a complete authenticated cursor for the requested window.
+	if e != nil || !found {
+		return e
+	}
+	if cursor.Status != "complete" || cursor.SourceIdentity != SQLiteWindowIdentity(store, "hermes", id, start, end) {
 		return activitystore.ErrConflict
 	}
 	requests, e := store.LinkedRequests(ctx, id, cursor.Generation, start.UnixMilli(), end.UnixMilli())
@@ -72,7 +77,7 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 		if parent.Partial {
 			basis = "derived-prefix"
 		}
-		busy := workers[parent.Evidence]
+		busy := append(append([][2]int64(nil), workers[parent.Evidence]...), parent.Delegated...)
 		for _, ev := range parent.Related {
 			if ev != parent.Evidence {
 				busy = append(append([][2]int64(nil), busy...), workers[ev]...)

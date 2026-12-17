@@ -14,6 +14,10 @@ import (
 	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
+// The legacy writer used the CLI origin with no creator field for
+// local sessions. This only qualifies a source for further evidence checks.
+const legacyCLIOrigin = "(created_source IS NULL AND source='cli')"
+
 // StreamHermesWindow pins one committed WAL view. A writer can keep using the
 // database. Only replacement of the opened file, not a WAL append, breaks the
 // identity check. The caller stages pages and publishes only after success.
@@ -61,6 +65,26 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 		return err
 	}
 	defer tx.Rollback()
+	// An empty, initialized history needs neither of the range indexes.
+	var empty bool
+	if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM messages)").Scan(&empty); err != nil {
+		return err
+	}
+	if empty {
+		if finish != nil {
+			if err = finish(tx); err != nil {
+				return err
+			}
+		}
+		if err = check(); err != nil {
+			return err
+		}
+		current, e := os.Stat(path)
+		if e != nil || !os.SameFile(initial, current) {
+			return errors.New("Hermes source replaced")
+		}
+		return tx.Commit()
+	}
 	mi, err := localHermesDateIndex(ctx, tx, "session_id", "timestamp")
 	if err != nil {
 		return err
@@ -90,7 +114,11 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 	selection := "SELECT id FROM sessions INDEXED BY " + si + " WHERE COALESCE(last_activity_at,started_at)>=? UNION ALL SELECT s.id FROM sessions s WHERE (COALESCE(s.last_activity_at,s.started_at)<? OR COALESCE(s.last_activity_at,s.started_at) IS NULL) AND EXISTS(SELECT 1 FROM messages AS m INDEXED BY " + mi + " WHERE m.session_id=s.id AND m.timestamp>=? AND m.timestamp<?)"
 	idsQuery := "SELECT id FROM (" + selection + ")"
 	if directOnly && sc["created_source"] {
-		idsQuery = "SELECT eligible.id,p.created_source FROM (" + selection + ") AS eligible JOIN sessions p ON p.id=eligible.id WHERE p.created_source IN ('tui','unknown') OR p.created_source IS NULL"
+		legacy := "p.created_source IS NULL"
+		if sc["source"] {
+			legacy = legacyCLIOrigin
+		}
+		idsQuery = "SELECT eligible.id,p.created_source FROM (" + selection + ") AS eligible JOIN sessions p ON p.id=eligible.id WHERE p.created_source IN ('tui','unknown') OR " + legacy
 	}
 	ids, err := tx.QueryContext(ctx, idsQuery+" ORDER BY 1", lo, lo, lo, hi)
 	if err != nil {

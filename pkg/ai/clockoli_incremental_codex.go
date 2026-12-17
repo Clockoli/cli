@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -269,6 +271,24 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 			// Preserve source offsets; the coordinator must not infer an exact
 			// aggregate by value-based deduplication.
 			record.Kind, record.Usage = "token_count", usage
+			if len(committed) > 0 && committed[0] && semantics == "cumulative" && event.Payload.Info.Last != nil && reflect.DeepEqual(counters, event.Payload.Info.Last) {
+				record.Status = "initial-counter"
+			}
+		case event.Type == "event_msg" && event.Payload.Type == "item_completed" && len(committed) > 0 && committed[0]:
+			var msg struct {
+				Payload struct {
+					Item struct {
+						Type    string
+						Content []struct{ Type, Text string }
+					}
+				}
+			}
+			if json.Unmarshal(line, &msg) != nil || msg.Payload.Item.Type != "UserMessage" || event.Payload.TurnID == "" {
+				return nil
+			}
+			record.Kind = "user_receipt"
+			record.TurnID = event.Payload.TurnID
+			record.NodeID = codexMessageDigest(msg.Payload.Item.Content)
 		case event.Type == "event_msg" && event.Payload.Type == "user_message":
 			record.Kind, record.Role = "message", "user"
 		case event.Type == "event_msg" && event.Payload.Type == "agent_message":
@@ -283,6 +303,21 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 				}
 				if json.Unmarshal(line, &msg) == nil {
 					record.ContextOnly = codexContextOnly(msg.Payload.Content)
+					if len(committed) > 0 && committed[0] {
+						record.NodeID = codexMessageDigest(msg.Payload.Content)
+						if len(msg.Payload.Content) > 0 && contextSuffix(msg.Payload.Content[1:]) && msg.Payload.Content[0].Type == "input_text" {
+							body := strings.TrimSpace(msg.Payload.Content[0].Text)
+							for _, tag := range []string{"recommended_plugins", "turn_aborted"} {
+								if strings.HasPrefix(body, "<"+tag+">") && strings.HasSuffix(body, "</"+tag+">") {
+									record.ContextOnly = true
+								}
+							}
+						}
+						if len(msg.Payload.Content) > 0 && contextSuffix(msg.Payload.Content[1:]) && strings.HasPrefix(msg.Payload.Content[0].Text, "# AGENTS.md instructions for ") && strings.Contains(msg.Payload.Content[0].Text, "<INSTRUCTIONS>") && strings.HasSuffix(strings.TrimSpace(msg.Payload.Content[0].Text), "</INSTRUCTIONS>") {
+							record.ContextOnly = true
+						}
+						record.TurnID = event.Payload.TurnID
+					}
 				}
 			}
 		case event.Type == "token_usage_record" && len(committed) > 0 && committed[0]:
@@ -375,6 +410,47 @@ func localCodexUsage(c *localCodexCounters, semantics string) (*LocalActivityUsa
 		usage.Input = &input
 	}
 	return usage, true
+}
+
+func contextSuffix(parts []struct{ Type, Text string }) bool {
+	for _, p := range parts {
+		if p.Type != "input_text" || !strings.HasPrefix(p.Text, "<environment_context>") || !strings.HasSuffix(strings.TrimSpace(p.Text), "</environment_context>") {
+			return false
+		}
+	}
+	return true
+}
+
+// Used only in memory during a verified resource pass. No text is stored.
+func codexMessageDigest(parts []struct{ Type, Text string }) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	var filtered []struct{ Type, Text string }
+	images := 0
+	for _, p := range parts {
+		if p.Type == "input_image" || p.Type == "local_image" || p.Type == "image" {
+			images++
+			continue
+		}
+		if strings.HasPrefix(p.Text, "<image name=") && strings.HasSuffix(p.Text, ">") || p.Text == "</image>" {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	if len(filtered) == 0 {
+		return ""
+	}
+	parts = filtered
+	for i, p := range parts {
+		if p.Type != "text" && p.Type != "input_text" || p.Text == "" {
+			return ""
+		}
+		parts[i].Type = "text"
+	}
+	b, _ := json.Marshal([]any{parts, images})
+	h := sha256.Sum256(b)
+	return string(h[:])
 }
 
 // An empty desktop image envelope can supplement an existing instruction

@@ -62,8 +62,18 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	var born, closed float64
 	var terminal sql.NullFloat64
 	var calls int64
+	// Older CLI roots have no creator metadata. Only accept a closed
+	// native root; the ledger, response and direct-link checks below still apply.
+	legacy := ""
+	var sourceColumn bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='source')").Scan(&sourceColumn); err != nil {
+		return nil, err
+	}
+	if sourceColumn {
+		legacy = " OR (" + legacyCLIOrigin + " AND parent_session_id IS NULL AND ended_at IS NOT NULL)"
+	}
 	var creator string
-	err := tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count,created_source FROM sessions WHERE id=? AND created_source IN ('tui','unknown')
+	err := tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count,coalesce(created_source,'') FROM sessions WHERE id=? AND (created_source IN ('tui','unknown')`+legacy+`)
  AND rewind_count=0 AND started_at>=? AND (ended_at IS NULL OR (ended_at>=started_at AND ended_at<?)) AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &terminal, &calls, &creator)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

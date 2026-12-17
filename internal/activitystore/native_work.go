@@ -5,6 +5,7 @@ package activitystore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"regexp"
@@ -184,6 +185,9 @@ type CodexResponse struct {
 }
 
 type InstructionSpan struct {
+	Dependencies            []string // indivisible turn, checked against live links on each read
+	InitialOrdinal          int64
+	Interrupted             bool
 	Proof                   *HermesProof
 	Responses               []CodexResponse
 	Evidence, Basis         string
@@ -272,6 +276,22 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		}
 		if n, err := r.RowsAffected(); err != nil || n != 1 {
 			return ErrConflict
+		}
+		if harness == "codex" && (len(v.Dependencies) > 0 || v.InitialOrdinal > 0 || v.Interrupted) {
+			deps, err := json.Marshal(v.Dependencies)
+			if err != nil {
+				return err
+			}
+			var first any
+			if v.InitialOrdinal > 0 {
+				if v.InitialOrdinal <= v.First || v.InitialOrdinal >= v.Last {
+					return ErrConflict
+				}
+				first = v.InitialOrdinal
+			}
+			if _, err = tx.ExecContext(ctx, "INSERT INTO codex_turn_proofs VALUES(?,?,?,?,?)", id, op, string(deps), first, v.Interrupted); err != nil {
+				return err
+			}
 		}
 		for _, u := range v.Responses {
 			if harness != "codex" || !digest(u.ID) {
@@ -430,12 +450,16 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,i.operation_id,i.end_ms-i.start_ms,i.usage_id,a.session_id,i.end_ms,i.basis,i.first_offset,i.last_offset
+ SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,CASE WHEN json_array_length(proof.dependencies)>1 THEN 'shared-turn' ELSE i.basis END,i.first_offset,i.last_offset
  FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
+ LEFT JOIN codex_turn_proofs proof ON proof.operation_id=i.operation_id AND proof.source_id=i.source_id
  WHERE i.end_ms>=?1 AND i.end_ms<?2
  UNION ALL
  SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0 FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
- WHERE a.harness IN ('codex','kimi') AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
+ WHERE a.harness IN ('codex','kimi')
+ AND (a.harness<>'codex' OR (NOT EXISTS(SELECT 1 FROM instruction_spans x WHERE x.source_id=a.source_id AND x.generation=a.source_generation)
+ AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.turn_id=t.id AND (o.role='assistant' OR o.kind='usage') AND o.timestamp_ms<a.timestamp_ms)))
+ AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
  UNION ALL
  SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0
@@ -507,13 +531,26 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 				usage.Valid = false
 			}
 		}
+		// Placeholder rows have no operation. Their override result must
+		// never substitute for checking the dependencies of a shared turn.
 		lookup := [3]string{scope, ev, task}
+		if basis == "shared-turn" {
+			lookup[1] = op.String
+		}
 		blocked, checked := overrides[lookup]
 		if !checked {
 			blocked, e = s.workBlocked(ctx, tx, scope, ev, task)
 			if e != nil {
 				return nil, e
 			}
+			overrides[lookup] = blocked
+		}
+		if basis == "shared-turn" && !blocked && !checked {
+			ok, err := s.sharedTurn(ctx, tx, op.String, scope, task)
+			if err != nil {
+				return nil, err
+			}
+			blocked = !ok
 			overrides[lookup] = blocked
 		}
 		if blocked {
@@ -784,7 +821,14 @@ func (s *Store) codexIncrement(ctx context.Context, tx *sql.Tx, id string, in, c
 		}
 	}
 	if !found {
-		return false, rows.Err()
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		// Missing baseline is usable only if the native first cumulative
+		// snapshot equals its own last-response record and has no other owner.
+		var ok bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events u JOIN codex_turn_proofs p ON p.source_id=u.source_id AND p.initial_ordinal=u.ordinal WHERE u.id=? AND NOT EXISTS(SELECT 1 FROM usage_events z WHERE z.scope_id=u.scope_id AND z.scope_kind='owner' AND (z.source_id<>u.source_id OR z.session_id<>u.session_id OR z.ordinal<u.ordinal OR z.semantics<>'cumulative')))`, id).Scan(&ok)
+		return ok, err
 	}
 	for i, v := range []*sql.NullInt64{in, cached, write, output, reason} {
 		if !v.Valid || !prev[i].Valid {
@@ -869,4 +913,35 @@ func (s *Store) workBlocked(ctx context.Context, tx *sql.Tx, scope, ev, task str
 		return false, err
 	}
 	return err == nil && choice != task, nil
+}
+
+// A physical turn is counted once, only while every constituent input
+// still has the same single authorized owner, including overrides.
+func (s *Store) sharedTurn(ctx context.Context, tx *sql.Tx, op, scope, task string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `WITH linked AS (`+currentWorkLinks+` AND d.scope_id=?1)
+ SELECT j.value,coalesce(min(l.task_id),''),count(distinct l.task_id)
+ FROM codex_turn_proofs p,json_each(p.dependencies) j LEFT JOIN linked l
+ ON l.evidence_id=j.value AND l.source_id=p.source_id
+ WHERE p.operation_id=?2 GROUP BY j.value`, scope, op)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var ev, t string
+		var count int
+		if err = rows.Scan(&ev, &t, &count); err != nil {
+			return false, err
+		}
+		if count != 1 || t != task {
+			return false, nil
+		}
+		blocked, err := s.workBlocked(ctx, tx, scope, ev, task)
+		if err != nil || blocked {
+			return false, err
+		}
+		n++
+	}
+	return n > 1, rows.Err()
 }
