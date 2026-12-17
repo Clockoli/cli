@@ -144,6 +144,10 @@ func TestGenericSameFrozenScope(t *testing.T) {
 			}
 			kept = append(kept, w)
 		}
+		v1, limited := bridgeCalendarV1(g.calendar)
+		if !limited || gjson(v1.Work) != gjson(kept) || gjson(v1.Tasks) != gjson(prior.Tasks) {
+			t.Fatal("v1 compatibility")
+		}
 		if extra != 1 || gjson(prior.Tasks) != gjson(g.calendar.Tasks) || len(prior.Work) != len(kept) {
 			t.Fatal("calendar drift")
 		}

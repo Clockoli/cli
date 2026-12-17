@@ -14,13 +14,17 @@ The generic scheduler group uses the current actor and complete bridge catalog. 
 
 The original diagnostics `generic list`, `generic collect` and `generic review` remain separate. Offline review continues to leave semantic cases pending. Its optional adjacent-input context is limited to granted generic requests in diagnostics. Automatic processing does not enable that experiment. The original ranking, admission thresholds, prompt, batch format, case keys, cost semantics and calendar are unchanged.
 
+## Browser compatibility
+
+The existing extension at `b6ad4f9` rejects the entire v1 document on an unknown agent, and rejects unlinked task entries. The full internal calendar projection and task ledger contain generic assignments. The final v1 writer exposes only supported agents, remaps task ordinals and marks the daily run partial if it omits generic work. Specialist-only documents pass through unchanged. The browser cannot display Kimi or KiloCode until its agent allowlist, counter checks, timing validation and labels support them. No agent is relabeled. This branch does not change the extension.
+
 ## Explicit enrollment
 
 No file is created by installation. In a private test profile initialize Clockoli normally, with its existing history consent. For additional reads, create `generic-grants.json` alongside `activity.sqlite` in the user config directory under `clockoli/activity`. Use an owner-only directory and file (0700 and 0600 on Unix, equivalent owner ACL on Windows). Example local-only enrollment for a fictional account follows.
 
 ```json
 {
-  "destination": "github:12345:main",
+  "destination": "github:12345:clockoli/users/100",
   "login": "example",
   "actor_kind": "human",
   "actor_id": "github:100",

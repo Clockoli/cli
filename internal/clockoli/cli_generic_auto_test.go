@@ -131,3 +131,31 @@ func TestGenericAuthorizedAutomaticGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestGenericBridgeV1PreservesSharedTasks(t *testing.T) {
+	full := taskCalendar{Version: 1, Repo: 42, Branch: "clockoli/users/1", Login: "example", From: 1000, Generated: 5000,
+		Tasks: []calendarTask{
+			{URL: "https://github.com/example/project/issues/1", Title: "Local only", Human: [][2]int64{}},
+			{URL: "https://github.com/example/project/issues/2", Title: "Shared", Human: [][2]int64{}},
+			{URL: "https://github.com/example/project/issues/3", Title: "Original", Human: [][2]int64{}},
+		},
+		Work: []calendarWork{
+			{Agent: "kimi", Request: 1, Tasks: []int{0, 1}, At: 1200, End: 1400},
+			{Agent: "codex", Request: 2, Tasks: []int{2, 1}, At: 1600, End: 1800},
+			{Agent: "kilocode", Request: 3, Tasks: []int{0}, At: 2400, End: 2400},
+		}}
+	raw := gjson(full)
+	v1, limited := bridgeCalendarV1(full)
+	if !limited || len(v1.Tasks) != 2 || len(v1.Work) != 1 || v1.Work[0].Agent != "codex" || gjson(v1.Work[0].Tasks) != "[1,0]" || v1.Tasks[0].Title != "Shared" || gjson(full) != raw {
+		t.Fatal("bridge scope or mutation")
+	}
+	same, limited := bridgeCalendarV1(v1)
+	if limited || gjson(v1) != gjson(same) {
+		t.Fatal("specialist drift")
+	}
+	full.Work = full.Work[:1]
+	empty, limited := bridgeCalendarV1(full)
+	if !limited || gjson(empty.Work) != "[]" || gjson(empty.Tasks) != "[]" {
+		t.Fatal("orphaned tasks")
+	}
+}

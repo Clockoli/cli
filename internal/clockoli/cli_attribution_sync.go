@@ -454,7 +454,7 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			// groups. The final projection still runs, even if this one fails.
 			if (operation.Fresh > 0 || operation.responsive) && pass.Published > 0 && len(selected) > 1 && (rc == 0 || pass.Reason == "sources_deferred_retryable") {
 				at := time.Now()
-				if _, e := publishCalendarAt(transport, at, true); e == nil {
+				if _, _, e := publishCalendarAt(transport, at, true); e == nil {
 					d.Publication = at.UnixMilli()
 					d.Partial = true
 					operation.EarlyPublication = time.Now().UnixMilli()
@@ -477,7 +477,9 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		// Never replace a historical export just because an interrupted pass
 		// has not revalidated its sources yet.
-		if _, e := publishCalendarAt(transport, now, d.Partial); e != nil {
+		_, limited, exportErr := publishCalendarAt(transport, now, d.Partial)
+		d.Partial = d.Partial || limited
+		if exportErr != nil {
 			if d.Reason == "" {
 				d.Reason = "export_unavailable"
 			}

@@ -127,32 +127,87 @@ func projectScope(s *activitystore.Store, t clockolitime.TransportSnapshot, scop
 	return out, nil
 }
 
-func publishTaskCalendar(t clockolitime.TransportSnapshot) (int, error) {
-	return publishCalendarAt(t, time.Now(), false)
+// The installed v1 reader rejects the entire document on an unknown
+// agent or an unreferenced task. Keep the complete ledger projection intact
+// and restrict only the final write until the receiver supports more agents.
+func bridgeCalendarV1(full taskCalendar) (taskCalendar, bool) {
+	supported := func(agent string) bool {
+		switch agent {
+		case "codex", "claude", "hermes", "opencode":
+			return true
+		}
+		return false
+	}
+	limited := false
+	for _, w := range full.Work {
+		if !supported(w.Agent) {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		return full, false
+	}
+	out := full
+	out.Tasks = []calendarTask{}
+	out.Work = []calendarWork{}
+	remap := make(map[int]int)
+	for _, w := range full.Work {
+		if !supported(w.Agent) {
+			continue
+		}
+		for _, i := range w.Tasks {
+			remap[i] = 0
+		}
+	}
+	for i, t := range full.Tasks {
+		if _, ok := remap[i]; ok {
+			remap[i] = len(out.Tasks)
+			out.Tasks = append(out.Tasks, t)
+		}
+	}
+	for _, w := range full.Work {
+		if !supported(w.Agent) {
+			continue
+		}
+		tasks := make([]int, len(w.Tasks))
+		for j, i := range w.Tasks {
+			tasks[j] = remap[i]
+		}
+		w.Tasks = tasks
+		out.Work = append(out.Work, w)
+	}
+	return out, true
 }
-func publishCalendarAt(t clockolitime.TransportSnapshot, now time.Time, partial bool) (int, error) {
+
+func publishTaskCalendar(t clockolitime.TransportSnapshot) (int, error) {
+	n, _, e := publishCalendarAt(t, time.Now(), false)
+	return n, e
+}
+func publishCalendarAt(t clockolitime.TransportSnapshot, now time.Time, partial bool) (int, bool, error) {
 	path, e := attributionConsentPath()
 	if e != nil || !attributionRunHasConsent() {
-		return 0, errors.New("history consent unavailable")
+		return 0, false, errors.New("history consent unavailable")
 	}
 	root := filepath.Dir(path)
 	s, e := activitystore.OpenExisting(context.Background(), activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if e != nil {
-		return 0, e
+		return 0, false, e
 	}
 	defer s.Close()
 	calendar, e := calendarProjection(s, t, now)
 	if e != nil {
-		return 0, e
+		return 0, false, e
 	}
+	calendar, limited := bridgeCalendarV1(calendar)
 	if partial && len(calendar.Work) == 0 {
-		return 0, errors.New("partial sync has no current work")
+		return 0, false, errors.New("partial sync has no current work")
 	}
 	b, e := json.Marshal(calendar)
 	if e != nil {
-		return 0, e
+		return 0, false, e
 	}
-	return len(calendar.Tasks), clockolitime.WriteCalendar(t, b)
+	return len(calendar.Tasks), limited, clockolitime.WriteCalendar(t, b)
 }
 
 func runAttributionCalendar(args []string, out, diag io.Writer) int {
