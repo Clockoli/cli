@@ -8,6 +8,8 @@ import (
 	"errors"
 	"sort"
 	"time"
+
+	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
 // HermesSessionUsage is one indivisible main-stream counter. Evidence
@@ -53,13 +55,25 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	var born, closed float64
 	var terminal sql.NullFloat64
 	var calls int64
-	err := tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count FROM sessions WHERE id=? AND created_source='tui'
- AND rewind_count=0 AND started_at>=? AND (ended_at IS NULL OR (ended_at>=started_at AND ended_at<?)) AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &terminal, &calls)
+	var creator string
+	err := tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count,created_source FROM sessions WHERE id=? AND created_source IN ('tui','unknown')
+ AND rewind_count=0 AND started_at>=? AND (ended_at IS NULL OR (ended_at>=started_at AND ended_at<?)) AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &terminal, &calls, &creator)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if creator == "unknown" {
+		proof, e := hermesinput.Deliveries(ctx, tx, sid, born, float64(end.UnixMilli())/1000)
+		if e != nil || len(proof) == 0 || len(proof) != len(direct) {
+			return nil, e
+		}
+		for id := range direct {
+			if !proof[id] {
+				return nil, nil
+			}
+		}
 	}
 	closed = terminal.Float64
 	if !terminal.Valid {
@@ -108,7 +122,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	}
 	defer rows.Close()
 
-	var responses int64
+	var responses, folded int64
 	users := 0
 	for rows.Next() {
 		var id int64
@@ -139,6 +153,9 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			if kind == "process_complete" || (kind == "" && direct[id] == "" && (hermesRetry(ctx, tx, id) || hermesRestated(ctx, tx, id))) {
 				// Only an interval established by the native lifecycle reader
 				// can absorb a system continuation.
+				if kind == "" && hermesFoldedRetry(ctx, tx, id, born) {
+					folded++
+				}
 				covered := false
 				when, e := localHermesPageTime(ts)
 				if e != nil {
@@ -220,7 +237,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	if responses != calls || users == 0 && (!parent.Valid || len(deps) != 1) {
+	if responses+folded != calls || users == 0 && (!parent.Valid || len(deps) != 1) {
 		return nil, nil
 	}
 	at, err := localHermesPageTime(closed)
@@ -309,4 +326,31 @@ func compactSummaryCopy(ctx context.Context, tx *sql.Tx, id int64) bool {
  ON orig.session_id=m.session_id AND orig.timestamp=m.timestamp AND orig.message_uid=m.message_uid
  WHERE m.id=? AND m.message_uid<>'' AND m.role='assistant' AND orig.role=m.role AND orig.id<m.id
  AND orig.finish_reason=m.finish_reason AND orig._compressed_summary=0)`, id).Scan(&ok) == nil && ok
+}
+
+// Hermes turn_truncation.continue_codex_incomplete: the first replayable
+// incomplete gets a bare retry. An immediate native nudge after it proves
+// another attempt, even if identical visible output refreshed the same row.
+// Require a reset before this sequence and a terminal response after it.
+// This is a minimum call count, never a fabricated response or usage event.
+func hermesFoldedRetry(ctx context.Context, tx *sql.Tx, id int64, born float64) bool {
+	if !hermesRetry(ctx, tx, id) {
+		return false
+	}
+	var ok bool
+	err := tx.QueryRowContext(ctx, `WITH trail AS (
+ SELECT id,session_id,role,finish_reason,content,timestamp,display_kind,platform_message_id,display_metadata,active,compacted,_compressed_summary,codex_reasoning_items FROM messages WHERE session_id=(SELECT session_id FROM messages WHERE id=?1)
+ AND timestamp>=?2 AND id<=?1 ORDER BY id DESC LIMIT 2
+ )
+ SELECT EXISTS(SELECT 1 FROM trail u JOIN trail a ON a.id<u.id
+ WHERE u.id=?1 AND u.platform_message_id IS NULL AND u.display_metadata IS NULL
+ AND u.active=1 AND a.active=1 AND a.compacted=0 AND u.compacted=0
+ AND a.role='assistant' AND a.finish_reason='incomplete' AND a.display_kind IS NULL
+ AND a.timestamp<u.timestamp AND coalesce(a.content,'')='' AND a._compressed_summary=0
+ AND json_valid(a.codex_reasoning_items) AND json_extract(a.codex_reasoning_items,'$[0].type')='reasoning'
+ AND (SELECT finish_reason IN ('stop','tool_calls') FROM messages
+ WHERE session_id=a.session_id AND id<a.id AND timestamp>=?2 AND role='assistant' ORDER BY id DESC LIMIT 1)
+ AND (SELECT role='assistant' AND finish_reason='stop' AND timestamp>u.timestamp FROM messages
+ WHERE session_id=u.session_id AND id>u.id ORDER BY id LIMIT 1))`, id, born).Scan(&ok)
+	return err == nil && ok
 }

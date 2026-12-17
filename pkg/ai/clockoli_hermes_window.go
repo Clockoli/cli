@@ -10,6 +10,8 @@ import (
 	"errors"
 	"os"
 	"time"
+
+	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
 // StreamHermesWindow pins one committed WAL view. A writer can keep using the
@@ -88,9 +90,9 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 	selection := "SELECT id FROM sessions INDEXED BY " + si + " WHERE COALESCE(last_activity_at,started_at)>=? UNION ALL SELECT s.id FROM sessions s WHERE (COALESCE(s.last_activity_at,s.started_at)<? OR COALESCE(s.last_activity_at,s.started_at) IS NULL) AND EXISTS(SELECT 1 FROM messages AS m INDEXED BY " + mi + " WHERE m.session_id=s.id AND m.timestamp>=? AND m.timestamp<?)"
 	idsQuery := "SELECT id FROM (" + selection + ")"
 	if directOnly && sc["created_source"] {
-		idsQuery += " AS eligible WHERE EXISTS (SELECT 1 FROM sessions p WHERE p.id=eligible.id AND (p.created_source='tui' OR p.created_source IS NULL))"
+		idsQuery = "SELECT eligible.id,p.created_source FROM (" + selection + ") AS eligible JOIN sessions p ON p.id=eligible.id WHERE p.created_source IN ('tui','unknown') OR p.created_source IS NULL"
 	}
-	ids, err := tx.QueryContext(ctx, idsQuery+" ORDER BY id", lo, lo, lo, hi)
+	ids, err := tx.QueryContext(ctx, idsQuery+" ORDER BY 1", lo, lo, lo, hi)
 	if err != nil {
 		return err
 	}
@@ -121,8 +123,23 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 	}
 	for ids.Next() {
 		var sid string
-		if err = ids.Scan(&sid); err != nil || sid == "" || len(sid) > localHermesMaxFieldBytes {
+		var origin sql.NullString
+		fields := []any{&sid}
+		if directOnly && sc["created_source"] {
+			fields = append(fields, &origin)
+		}
+		if err = ids.Scan(fields...); err != nil || sid == "" || len(sid) > localHermesMaxFieldBytes {
 			return localHermesInvalid("invalid session")
+		}
+		var proof map[int64]bool
+		if origin.String == "unknown" {
+			proof, err = hermesinput.Deliveries(ctx, tx, sid, lo, hi)
+			if err != nil {
+				return err
+			}
+			if len(proof) == 0 {
+				continue
+			}
 		}
 		rows, e := stmt.QueryContext(ctx, sid, lo, hi)
 		if e != nil {
@@ -135,6 +152,9 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 			var stamp float64
 			if e = rows.Scan(&m.ID, &stamp, &m.Role, &uid, &text, &m.DisplayKind, &m.CompressedSummary); e != nil {
 				break
+			}
+			if origin.String == "unknown" && !proof[m.ID] {
+				continue
 			}
 			if m.ID <= 0 || len(uid.String) > localHermesMaxFieldBytes || m.Role == "" || len(m.Role) > localHermesMaxFieldBytes {
 				e = localHermesInvalid("invalid message metadata")

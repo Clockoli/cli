@@ -23,6 +23,8 @@ import (
 
 	"github.com/Clockoli/cli/internal/attributionopencode"
 	_ "modernc.org/sqlite"
+
+	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
 func effectiveCutoff(s string) (time.Time, error) {
@@ -436,6 +438,23 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		return result, errors.New("selected Hermes state mismatch")
 	}
 	origin := map[string]string{}
+	verified := map[string]bool{}
+	verify := func(db hermesinput.Reader, id, sid string) error {
+		var lower float64
+		if cohortStart != "" {
+			stamp, _ := effectiveCutoff(c.CohortStartUTC)
+			lower = float64(stamp.UnixMilli()) / 1000
+		}
+		proof, e := hermesinput.Deliveries(ctx, db, id, lower, float64(cutoff.UnixMilli())/1000)
+		if e != nil {
+			return e
+		}
+		for row := range proof {
+			eid := "H" + keyed(idKey, "event", "hermes", sid, fmt.Sprintf("row:%d", row))
+			verified[corpusAlias(aliasKey, eid)] = true
+		}
+		return nil
+	}
 	if len(hermesNative) != 0 {
 		state, err := readOnly(c.HermesState, immutableState && !c.HermesLive)
 		if err != nil {
@@ -463,6 +482,11 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				}
 				if e != nil {
 					return result, e
+				}
+				if kind.String == "unknown" {
+					if e = verify(tx, id, hermesNative[id]); e != nil {
+						return result, e
+					}
 				}
 				if kind.Valid {
 					origin[hermesNative[id]] = kind.String
@@ -494,6 +518,15 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				err = stateRows.Err()
 			}
 			stateRows.Close()
+			if err == nil {
+				for id, sid := range hermesNative {
+					if origin[sid] == "unknown" {
+						if err = verify(state, id, sid); err != nil {
+							return result, err
+						}
+					}
+				}
+			}
 			if err != nil {
 				return result, err
 			}
@@ -560,7 +593,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				counts["hermes_subagent_excluded"]++
 				continue
 			}
-			if origin[sid] != "tui" && origin[sid] != "legacy_null" {
+			if origin[sid] != "tui" && origin[sid] != "legacy_null" && !(origin[sid] == "unknown" && verified[event]) {
 				counts["hermes_nonhuman_or_unverified_excluded"]++
 				continue
 			}
