@@ -358,3 +358,57 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 		exec("ROLLBACK TO changed;RELEASE changed")
 	}
 }
+
+func TestNativeCompressionIdentity(t *testing.T) {
+	db, _ := hermesPageTestDB(t,
+		"CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, parent_session_id TEXT, created_source TEXT,end_reason TEXT)",
+		"CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,message_uid TEXT,timestamp REAL,display_kind TEXT,_compressed_summary INTEGER,content TEXT)",
+		"INSERT INTO sessions VALUES ('a',100,NULL,'tui','compression'),('b',120,'a','tui','compression'),('c',140,'b','tui',NULL),('worker',111,'a','subagent',NULL)",
+		"INSERT INTO messages VALUES (1,'a','user','u',110,NULL,0,'same'),(2,'b','user','u',110,NULL,0,'same'),(3,'c','user','u',110,NULL,0,'same'),(4,'c','user','v',150,NULL,0,'same'),(5,'worker','user','w',112,NULL,0,'same')")
+	check := func(id int64, sid, uid string, ts, want int64) {
+		t.Helper()
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		m, ok, err := hermesOriginal(context.Background(), tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: sid, MessageUID: uid, Timestamp: time.Unix(ts, 0)}})
+		if err != nil || ok != (want != 0) || ok && m.ID != want {
+			t.Fatal(id, m.ID, ok, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		check(2, "b", "u", 110, 1)
+		check(3, "c", "u", 110, 1)
+		check(4, "c", "v", 150, 4)
+		check(5, "worker", "w", 112, 5)
+	}
+	if _, err := db.Exec("UPDATE messages SET message_uid='replaced' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	check(3, "c", "u", 110, 0)
+}
+
+func TestAssistantCompressionBoundary(t *testing.T) {
+	db, _ := hermesPageTestDB(t,
+		"CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,message_uid TEXT,timestamp REAL,display_kind TEXT,_compressed_summary INTEGER,content TEXT,tool_name TEXT,tool_call_id TEXT)",
+		"INSERT INTO messages VALUES (1,'a','user','u',110,NULL,0,'start',NULL,NULL),(2,'a','tool','step',118,NULL,0,'','read','call'),(3,'b','assistant','summary',120.01,NULL,1,'',NULL,NULL),(4,'b','tool','step',118,NULL,0,'','read','call')")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1, SessionID: "a", Timestamp: time.Unix(110, 0)}}
+	check := func(want bool) {
+		t.Helper()
+		next, ok, e := hermesToolHandoff(context.Background(), tx, m, "b", 120, time.Unix(150, 0), nil)
+		if e != nil || ok != want || ok && next.ID != 3 {
+			t.Fatal(ok, next.ID, e)
+		}
+	}
+	check(true)
+	if _, err = tx.Exec("UPDATE messages SET tool_call_id='different' WHERE id=4"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

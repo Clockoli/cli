@@ -23,6 +23,11 @@ func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
+func TestAutomaticActiveCatalogReplay(t *testing.T) {
+	t.Setenv("CLOCKOLI_ATTRIBUTION_STRATEGY", "G")
+	t.Setenv("CLOCKOLI_ACTIVE_EXCLUDE", "")
+	TestAutomaticSyncGeneralLexicalPrivacyAndReplay(t)
+}
 func TestAutomaticSyncGeneralLexicalPrivacyAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, false, false, false, false, true)
 }
@@ -322,7 +327,12 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	bridge := filepath.Join(configBase, "clockoli", "bridge")
 	nonce := "0123456789abcdef0123456789abcdef"
 	gen := filepath.Join(bridge, nonce)
-	if err := os.MkdirAll(filepath.Join(gen, "times", "2026-08"), 0700); err != nil {
+	monthName := "2026-08"
+	at := recent.Truncate(24 * time.Hour).Add(-12 * time.Hour)
+	if lexicalOnly && automaticAlgorithm() == activePolicy {
+		monthName = at.Format("2006-01")
+	}
+	if err := os.MkdirAll(filepath.Join(gen, "times", monthName), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(gen, ".clockoli"), 0700); err != nil {
@@ -344,6 +354,14 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 		data, err := os.ReadFile(filepath.Join(export, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if lexicalOnly && automaticAlgorithm() == activePolicy && strings.HasPrefix(rel, "times/") {
+
+			rel = "times/" + at.Format("2006-01") + "/tester.jsonl"
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(gen, rel)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			data = []byte(strings.NewReplacer("2026-08-26T08:15:00.000Z", at.Format("2006-01-02T15:04:05.000Z"), "2026-08-26T09:42:00.000Z", at.Add(87*time.Minute).Format("2006-01-02T15:04:05.000Z"), "2026-08-26", at.Format("2006-01-02"), "Europe/Berlin", "UTC").Replace(string(data)))
 		}
 		if err := os.WriteFile(filepath.Join(gen, filepath.FromSlash(rel)), data, 0600); err != nil {
 			t.Fatal(err)
