@@ -77,7 +77,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	var proofs []activitystore.HermesSessionProof
 	for _, v := range sessions {
 		proofs = append(proofs, activitystore.HermesSessionProof{
-			Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS,
+			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS,
 			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
 	}
 	return store.SaveWindowSpans(ctx, id, cursor, spans, requests, proofs...)

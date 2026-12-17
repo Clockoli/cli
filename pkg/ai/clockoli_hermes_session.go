@@ -13,10 +13,11 @@ import (
 // HermesSessionUsage is one indivisible main-stream counter. Evidence
 // identifies ownership dependencies, never a division of the bill.
 type HermesSessionUsage struct {
-	SessionID string
-	ClosedMS  int64
-	Evidence  []string
-	Usage     *HermesOwnedUsage
+	CompressionOnly bool // every owner was reached via a verified native handoff
+	SessionID       string
+	ClosedMS        int64
+	Evidence        []string
+	Usage           *HermesOwnedUsage
 }
 
 func ReadHermesResources(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, []HermesSessionUsage, error) {
@@ -32,7 +33,7 @@ func ReadHermesResources(ctx context.Context, path string, start, end time.Time,
 // first direct request. Spans here still include delegated wait time.
 func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end time.Time, links map[string]map[int64]string, spans []HermesInterval) (*HermesSessionUsage, error) {
 	direct := links[sid]
-	if len(direct) == 0 || len(spans) == 0 {
+	if len(spans) == 0 {
 		return nil, nil
 	}
 	for _, v := range spans {
@@ -95,25 +96,13 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			if summary || kind == "async_delegation_complete" {
 				continue
 			}
-			// A historical prefix is a dependency, not another billable turn.
+			// Every restored row needs a verified original. Only actual
+			// responses and the predecessor establish billing dependencies.
 			if ts < born && parent.Valid && kind == "" {
-				var uid sql.NullString
-				if err := tx.QueryRowContext(ctx, "SELECT message_uid FROM messages WHERE id=?", id).Scan(&uid); err != nil || !uid.Valid || uid.String == "" {
-					return nil, nil
-				}
-				when, e := localHermesPageTime(ts)
-				if e != nil {
+				ev, e := restoredHermesOwner(ctx, tx, links, sid, id)
+				if e != nil || ev == "" {
 					return nil, e
 				}
-				prior, ok, e := hermesOriginal(ctx, tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: sid, Timestamp: when, MessageUID: uid.String}})
-				if e != nil {
-					return nil, e
-				}
-				ev := links[prior.SessionID][prior.ID]
-				if !ok || ev == "" || prior.SessionID == sid {
-					return nil, nil
-				}
-				deps[ev] = true
 				continue
 			}
 			if kind != "" || direct[id] == "" {
@@ -121,6 +110,28 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			}
 			deps[direct[id]] = true
 			users++
+			continue
+		}
+		// A restored assistant summary is a synthetic compression record.
+		// Accept only a proven start marker of resumed work. The final API
+		// count must still match every remaining assistant response exactly.
+		if summary {
+			if !parent.Valid || role != "assistant" || ts < born || ts >= born+1 {
+				return nil, nil
+			}
+			when, e := localHermesPageTime(ts)
+			if e != nil {
+				return nil, e
+			}
+			verified := false
+			for _, span := range spans {
+				if span.Start == when.UnixMilli() && deps[span.Evidence] {
+					verified = true
+				}
+			}
+			if !verified {
+				return nil, nil
+			}
 			continue
 		}
 		if finish != "stop" && finish != "tool_calls" {
@@ -149,7 +160,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	if users == 0 || responses != calls {
+	if responses != calls || users == 0 && (!parent.Valid || len(deps) != 1) {
 		return nil, nil
 	}
 	at, err := localHermesPageTime(closed)
@@ -184,9 +195,38 @@ func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map
 			return "", err
 		}
 		if last.Valid {
-			return links[parent][last.Int64], nil
+			if ev := links[parent][last.Int64]; ev != "" {
+				return ev, nil
+			}
+			return restoredHermesOwner(ctx, tx, links, parent, last.Int64)
 		}
 		parent = prior.String
 	}
 	return "", nil
+}
+
+// An earlier physical session can itself end with a restored preamble.
+// Do not walk past an actual unlinked request in search of a known owner.
+func restoredHermesOwner(ctx context.Context, tx *sql.Tx, links map[string]map[int64]string, sid string, id int64) (string, error) {
+	var uid sql.NullString
+	var ts float64
+	var supported bool
+	if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='message_uid')").Scan(&supported); e != nil || !supported {
+		return "", e
+	}
+	if e := tx.QueryRowContext(ctx, "SELECT message_uid,timestamp FROM messages WHERE id=? AND session_id=? AND role='user'", id, sid).Scan(&uid, &ts); e != nil {
+		return "", e
+	}
+	if !uid.Valid || uid.String == "" {
+		return "", nil
+	}
+	when, e := localHermesPageTime(ts)
+	if e != nil {
+		return "", e
+	}
+	prior, ok, e := hermesOriginal(ctx, tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: sid, Timestamp: when, MessageUID: uid.String}})
+	if !ok || e != nil || prior.SessionID == sid {
+		return "", e
+	}
+	return links[prior.SessionID][prior.ID], nil
 }

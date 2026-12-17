@@ -335,6 +335,16 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	if v := read(parts); v == nil || v.ClosedMS != 9000 || len(v.Evidence) != 2 || v.Usage.Model != "gpt-6-sol" || v.Usage.Counters != [5]int64{6, 10, 3, 9, 4} {
 		t.Fatalf("closed usage %+v", v)
 	}
+	exec("SAVEPOINT restored")
+	exec("INSERT INTO messages VALUES(8,'s',3,'assistant','tool_calls',NULL,1,0)")
+	if read(parts) == nil {
+		t.Fatal("synthetic resume marker changed the main API count")
+	}
+	exec("UPDATE messages SET timestamp=6 WHERE id=8")
+	if read(parts) != nil {
+		t.Fatal("unverified summary counted as handoff")
+	}
+	exec("ROLLBACK TO restored; RELEASE restored")
 	if read(parts[1:]) != nil {
 		t.Fatal("missing inherited execution")
 	}

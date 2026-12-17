@@ -664,7 +664,7 @@ func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
 }
 
 func TestHermesSessionOnlyUsage(t *testing.T) {
-	for _, mode := range []string{"exclusive", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
+	for _, mode := range []string{"exclusive", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			s, _, source, p, _ := reviewCandidateSetFixture(t)
@@ -694,6 +694,14 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			proof := &HermesProof{Model: "gpt-6-sol", Counters: [5]int64{8, 9, 4, 7, 1}}
 			v := HermesSessionProof{Session: sid, ClosedMS: 800, Evidence: []string{d.EvidenceID}, Proof: proof}
 			links := map[string]string{d.EvidenceID: sid}
+			if mode == "compressed" || mode == "lost-span" {
+				other := s.ScopedID("physical", "handoff")
+				exec("INSERT INTO sessions VALUES(?,100,800,'completed')", other)
+				exec("INSERT INTO source_sessions VALUES(?,?,100,800,'completed')", source, other)
+				exec("UPDATE usage_events SET session_id=?,scope_id=?,turn_id=NULL", other, other)
+				v.Session = other
+				v.CompressionOnly = true
+			}
 			if mode == "missing" {
 				ev := s.ScopedID("prior", "missing")
 				v.Evidence = append(v.Evidence, ev)
@@ -715,6 +723,9 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 					t.Fatal(e)
 				}
 			}
+			if mode == "lost-span" {
+				exec("DELETE FROM instruction_spans")
+			}
 			if mode == "changed" {
 				exec("UPDATE usage_events SET input_tokens=input_tokens+1")
 			}
@@ -730,6 +741,12 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			}
 			a := report(0, 1000)
 			b := report(800, 1000)
+			if mode == "compressed" {
+				if b == nil || b.Total.SessionUsage != 1 || b.Total.TokenEvents != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil {
+					t.Fatal("physical usage or window mismatch")
+				}
+				return
+			}
 			if mode != "exclusive" {
 				if b != nil {
 					t.Fatalf("unexpected close charge %+v", b)

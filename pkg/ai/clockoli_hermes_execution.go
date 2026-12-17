@@ -182,15 +182,13 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 		for _, v := range *parents {
 			bySession[v.SessionID] = append(bySession[v.SessionID], v)
 		}
-		for sid := range direct {
-			if !localOwner[sid] {
-				continue
-			}
+		for sid := range bySession {
 			v, err := hermesSessionUsage(ctx, tx, sid, start, end, direct, bySession[sid])
 			if err != nil {
 				return err
 			}
 			if v != nil {
+				v.CompressionOnly = !localOwner[sid]
 				*sessions = append(*sessions, *v)
 			}
 		}
@@ -605,9 +603,6 @@ func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *L
 // A restored user row can precede its physical session by hours. Only use
 // its original lifecycle if a unique compression chain proves the handoff.
 func hermesOriginal(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage) (LocalHermesDateMessage, bool, error) {
-	if m.MessageUID == "" {
-		return m, true, nil
-	}
 	for depth := 0; depth < 128; depth++ {
 		var parent sql.NullString
 		var born float64
@@ -616,6 +611,9 @@ func hermesOriginal(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage) (
 		}
 		if !parent.Valid || parent.String == "" || m.Timestamp.UnixMilli() >= int64(born*1000) {
 			return m, true, nil
+		}
+		if m.MessageUID == "" {
+			return m, false, nil
 		}
 		var count int
 		var id sql.NullInt64
