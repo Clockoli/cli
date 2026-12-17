@@ -113,6 +113,7 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 	direct := map[string]map[int64]string{}
 	localOwner := map[string]bool{}
 	seen := map[string]bool{}
+	charged := map[int64]bool{}
 	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
 		if ev == "" {
@@ -125,6 +126,11 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 		if err != nil || !ok {
 			return err
 		}
+		// SQLite row identity is unique within this source snapshot.
+		if charged[original.ID] {
+			return nil
+		}
+		charged[original.ID] = true
 		seen[ev] = true
 		restored := original.SessionID != m.SessionID
 		if !restored {
