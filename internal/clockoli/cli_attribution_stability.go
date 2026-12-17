@@ -194,7 +194,7 @@ type stableReplay struct {
 }
 
 func (p *attributionRunPublication) newReplay(ctx context.Context, prepared AttributionRunPrepared) *stableReplay {
-	if operation != nil && operation.Direct || !p.automatic || p.input.AlgorithmVersion != generalLexicalAlgorithmVersion || p.model == "synthetic-test" {
+	if operation != nil && operation.Direct || !p.automatic || (p.input.AlgorithmVersion != generalLexicalAlgorithmVersion && p.input.AlgorithmVersion != activePolicy) || p.model == "synthetic-test" {
 		return nil
 	}
 	current, err := readRequestIndex(ctx, prepared.Workspace)

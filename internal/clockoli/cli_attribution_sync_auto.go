@@ -808,7 +808,7 @@ func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attribut
 	// LoadTransport still verifies the exact head before reporting complete.
 	repository := t.Repository
 	repository.HeadSHA = ""
-	parts := []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, generalLexicalAlgorithmVersion, portPromptVersion}
+	parts := []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, activeScope(), portPromptVersion}
 	if pinned := t.Snapshot.PinnedTask(); pinned != nil {
 		parts = append(parts, pinned)
 	}

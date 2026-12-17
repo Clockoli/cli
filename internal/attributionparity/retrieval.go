@@ -275,7 +275,7 @@ type lexHit struct {
 	Score float64
 }
 
-func retrieve(db *sql.DB, in Inputs) (map[string]any, error) {
+func retrieve(db *sql.DB, in Inputs, history ...ContinuationContext) (map[string]any, error) {
 	start := time.Now()
 	cohortStart, startBound, e := cohortBound(in.CohortStartUTC, frozenCohortStart)
 	if e != nil {
@@ -308,6 +308,9 @@ func retrieve(db *sql.DB, in Inputs) (map[string]any, error) {
 	}
 	if e = readJSON(in.Manifest, &manifest); e != nil {
 		return nil, e
+	}
+	if len(history) == 1 && history[0].Active {
+		history[0].catalog = manifest.Tasks
 	}
 	var graph graphData
 	if e = readJSON(in.Graph, &graph); e != nil {
@@ -561,7 +564,7 @@ func Run(in Inputs, out string, history ...ContinuationContext) error {
 		return e
 	}
 	defer db.Close()
-	retr, e := retrieve(db, in)
+	retr, e := retrieve(db, in, history...)
 	if e != nil {
 		return e
 	}

@@ -240,6 +240,9 @@ func prepareAttributionRunPublication(ctx context.Context, c attributionRunFlags
 	algorithm := portAlgorithmVersion
 	if c.prepare.MatchingPolicy != "" {
 		algorithm = c.prepare.MatchingPolicy
+		if algorithm == generalLexicalAlgorithmVersion {
+			algorithm = automaticAlgorithm()
+		}
 	}
 	input := PortDecisionTranslation{Draft: draft, Trace: trace, Tasks: tasks, Evidence: evidence, ScopeID: scope, ScopeRevision: revision, ModelID: model, PromptVersion: portPromptVersion, AlgorithmVersion: algorithm, BatchContextID: batchContext}
 	if len(cases) != 0 {

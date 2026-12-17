@@ -19,12 +19,35 @@ import (
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
+const activePolicy = "active-context-g-v1"
+
+// Optional local veto. Include its digest in preparation and progress,
+// never the private expression itself.
+func activeVeto() string { return os.Getenv("CLOCKOLI_ACTIVE_EXCLUDE") }
+func activeScope() string {
+	if automaticAlgorithm() != activePolicy {
+		return generalLexicalAlgorithmVersion
+	}
+	sum := sha256.Sum256([]byte(activeVeto()))
+	return activePolicy + "-" + hex.EncodeToString(sum[:])
+}
+func automaticAlgorithm() string {
+	if os.Getenv("CLOCKOLI_ATTRIBUTION_STRATEGY") == "G" {
+		return activePolicy
+	}
+	return generalLexicalAlgorithmVersion
+}
+
 // Only a sealed, high confidence single choice that is still linked in the
 // current scope can seed retrieval. A proposal or stale cache file cannot.
 func priorTaskContext(ctx context.Context, s *activitystore.Store, c AttributionRunPreparation, snap clockolitime.AttributionSnapshot, inventory map[string]attributionsource.Entry) attributionparity.ContinuationContext {
 	out := attributionparity.ContinuationContext{Tasks: map[string]string{}, Contextual: map[string]bool{}, Groups: map[string]string{}}
 	if c.MatchingPolicy != attributionparity.GeneralLexicalPolicy {
 		return out
+	}
+	out.Active = automaticAlgorithm() == activePolicy
+	if out.Active {
+		out.Veto = activeVeto()
 	}
 	if c.sealed != nil && operation != nil && c.StorageLogin != "" {
 		out.DirectOnly = operation.Direct

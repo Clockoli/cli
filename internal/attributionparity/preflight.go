@@ -395,6 +395,16 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			genericAdjacent(history[0].GenericPrevious, records, offers, tasks, rankMaps, continuations)
 		}
 		boundGeneralOffers(offers)
+		if len(history) == 1 && history[0].Active {
+			var veto *regexp.Regexp
+			if history[0].Veto != "" {
+				veto, e = regexp.Compile(history[0].Veto)
+				if e != nil {
+					return nil, nil, fmt.Errorf("invalid active exclusion")
+				}
+			}
+			activeOffers(records, offers, tasks, continuations, history[0].catalog, start, cutoff, veto)
+		}
 		if len(history) == 1 && history[0].DirectOnly {
 			for alias, options := range offers {
 				for _, option := range options {
@@ -559,7 +569,11 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 		trace["candidate_budget_per_activity"] = 4
 	}
 	catalog, relationships = batchMetadata(catalog, relationships, cases, offers)
-	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": instruction}, trace, nil
+	prompt := instruction
+	if len(history) == 1 && history[0].Active {
+		prompt += " Active project options are possibilities only. Decide each request independently. Earlier context does not imply task ownership. Abstain if uncertain."
+	}
+	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": prompt}, trace, nil
 }
 
 // Keep deterministic references while bounding uncertain offers before the

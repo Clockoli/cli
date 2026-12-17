@@ -254,6 +254,9 @@ func runPreparationInputs(snapshot clockolitime.AttributionSnapshot, c Attributi
 	// Never use an old preflight to bypass current admission. Stable
 	// per-activity receipts are checked independently by incrementalReuse.
 	if c.MatchingPolicy == generalLexicalAlgorithmVersion {
+		if automaticAlgorithm() == activePolicy {
+			h.Write([]byte(activeScope()))
+		}
 		h.Write([]byte("\x00ordered-instruction-admission-v3"))
 	}
 	for _, field := range []string{c.DB, c.Directory, c.StorageLogin, c.Destination, c.ActorKind, c.ActorID, c.CohortStartUTC, c.CutoffUTC, c.MatchingPolicy} {

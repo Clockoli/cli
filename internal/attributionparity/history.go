@@ -12,6 +12,9 @@ import (
 // Tasks contains prior verified decisions by activity alias, never expected
 // answers. Groups maps selected native sources to unbranched conversations.
 type ContinuationContext struct {
+	Veto            string
+	Active          bool
+	catalog         map[string]taskInfo
 	GenericPrevious map[string]string // contiguous native human inputs from a granted generic source
 	DirectOnly      bool
 	Actions         map[string]string
