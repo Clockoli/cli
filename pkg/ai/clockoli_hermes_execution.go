@@ -111,11 +111,22 @@ func ReadHermesWork(ctx context.Context, path string, start, end time.Time, matc
 func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage) ([]HermesExecution, error) {
 	var out []HermesExecution
 	direct := map[string]map[int64]string{}
+	seen := map[string]bool{}
 	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
 		if ev == "" {
 			return nil
 		}
+		if seen[ev] {
+			return nil
+		}
+		original, ok, err := hermesOriginal(ctx, tx, m)
+		if err != nil || !ok {
+			return err
+		}
+		seen[ev] = true
+		restored := original.SessionID != m.SessionID
+		m = original
 		if sessions != nil {
 			if direct[m.SessionID] == nil {
 				direct[m.SessionID] = map[int64]string{}
@@ -143,7 +154,7 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			for i := range ops {
 				ops[i].Usage = hermesOwnedUsage(ctx, tx, ops[i].Child, nil, end)
 			}
-			if len(spans) == 1 && !spans[0].Partial && len(resumed) == 0 {
+			if !restored && len(spans) == 1 && !spans[0].Partial && len(resumed) == 0 {
 				spans[0].Usage = hermesOwnedUsage(ctx, tx, m.SessionID, &m, end)
 			}
 			for _, span := range append(spans, resumed...) {
@@ -573,4 +584,35 @@ func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *L
 		return nil
 	}
 	return &v
+}
+
+// A restored user row can precede its physical session by hours. Only use
+// its original lifecycle if a unique compression chain proves the handoff.
+func hermesOriginal(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage) (LocalHermesDateMessage, bool, error) {
+	if m.MessageUID == "" {
+		return m, true, nil
+	}
+	for depth := 0; depth < 128; depth++ {
+		var parent sql.NullString
+		var born float64
+		if e := tx.QueryRowContext(ctx, "SELECT started_at,parent_session_id FROM sessions WHERE id=?", m.SessionID).Scan(&born, &parent); e != nil {
+			return m, false, e
+		}
+		if !parent.Valid || parent.String == "" || m.Timestamp.UnixMilli() >= int64(born*1000) {
+			return m, true, nil
+		}
+		var count int
+		var id sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT count(*),min(u.id) FROM messages u JOIN sessions p ON p.id=u.session_id JOIN messages c ON c.id=?1
+ WHERE u.session_id=?2 AND p.end_reason='compression' AND p.created_source='tui' AND p.started_at<?3
+ AND u.role='user' AND u.message_uid=c.message_uid AND u.timestamp=c.timestamp
+ AND u.display_kind IS c.display_kind AND coalesce(u._compressed_summary,0)=0
+ AND (SELECT count(*) FROM sessions WHERE parent_session_id=p.id AND created_source='tui')=1`, m.ID, parent.String, born).Scan(&count, &id)
+		if err != nil || count != 1 {
+			return m, false, err
+		}
+		m.ID = id.Int64
+		m.SessionID = parent.String
+	}
+	return m, false, nil
 }
