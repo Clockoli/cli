@@ -111,6 +111,7 @@ func ReadHermesWork(ctx context.Context, path string, start, end time.Time, matc
 func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage) ([]HermesExecution, error) {
 	var out []HermesExecution
 	direct := map[string]map[int64]string{}
+	localOwner := map[string]bool{}
 	seen := map[string]bool{}
 	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
@@ -126,6 +127,9 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 		}
 		seen[ev] = true
 		restored := original.SessionID != m.SessionID
+		if !restored {
+			localOwner[m.SessionID] = true
+		}
 		m = original
 		if sessions != nil {
 			if direct[m.SessionID] == nil {
@@ -173,6 +177,9 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			bySession[v.SessionID] = append(bySession[v.SessionID], v)
 		}
 		for sid := range direct {
+			if !localOwner[sid] {
+				continue
+			}
 			v, err := hermesSessionUsage(ctx, tx, sid, start, end, direct, bySession[sid])
 			if err != nil {
 				return err

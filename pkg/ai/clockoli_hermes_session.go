@@ -95,6 +95,27 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			if summary || kind == "async_delegation_complete" {
 				continue
 			}
+			// A historical prefix is a dependency, not another billable turn.
+			if ts < born && parent.Valid && kind == "" {
+				var uid sql.NullString
+				if err := tx.QueryRowContext(ctx, "SELECT message_uid FROM messages WHERE id=?", id).Scan(&uid); err != nil || !uid.Valid || uid.String == "" {
+					return nil, nil
+				}
+				when, e := localHermesPageTime(ts)
+				if e != nil {
+					return nil, e
+				}
+				prior, ok, e := hermesOriginal(ctx, tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: sid, Timestamp: when, MessageUID: uid.String}})
+				if e != nil {
+					return nil, e
+				}
+				ev := links[prior.SessionID][prior.ID]
+				if !ok || ev == "" || prior.SessionID == sid {
+					return nil, nil
+				}
+				deps[ev] = true
+				continue
+			}
 			if kind != "" || direct[id] == "" {
 				return nil, nil
 			}
