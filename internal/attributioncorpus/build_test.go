@@ -60,7 +60,7 @@ func TestBuildSyntheticCorpus(t *testing.T) {
 	db.Exec("create table sessions(id text,started_at real)")
 	db.Exec("create table messages(id integer,session_id text,timestamp real,content text,role text,display_kind text,_compressed_summary integer)")
 	db.Close()
-	c := Config{SourceIndex: idx, Inventory: inventory, HermesState: hermes, IdentityKey: identity, AliasKey: key, Output: filepath.Join(dir, "out.sqlite")}
+	c := Config{CutoffUTC: "2026-12-02T00:00:00Z", SourceIndex: idx, Inventory: inventory, HermesState: hermes, IdentityKey: identity, AliasKey: key, Output: filepath.Join(dir, "out.sqlite")}
 	result, e := Build(context.Background(), c)
 	if e != nil {
 		t.Fatal(e)

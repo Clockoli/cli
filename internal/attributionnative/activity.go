@@ -25,12 +25,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func frozenCutoff() time.Time { return time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC) }
-
 func effectiveCutoff(s string) (time.Time, error) {
-	if s == "" {
-		return frozenCutoff(), nil
-	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return time.Time{}, fmt.Errorf("invalid UTC millisecond cutoff %q", s)
@@ -48,7 +43,6 @@ func corpusAlias(key []byte, event string) string {
 	mac.Write([]byte("E\x00" + event))
 	return "E" + hex.EncodeToString(mac.Sum(nil))[:20]
 }
-func iso(value any) string { return isoBefore(value, frozenCutoff()) }
 func isoBefore(value any, cutoff time.Time) string {
 	var t time.Time
 	var err error
@@ -101,9 +95,6 @@ func stringValue(v any) string {
 		return ""
 	}
 	return fmt.Sprint(v)
-}
-func codexBoundaries(path, sourceID string, idKey, aliasKey []byte) (map[string]boundary, string, map[string]int, error) {
-	return codexBoundariesBefore(path, sourceID, idKey, aliasKey, frozenCutoff())
 }
 func codexBoundariesBefore(path, sourceID string, idKey, aliasKey []byte, cutoff time.Time) (map[string]boundary, string, map[string]int, error) {
 	f, err := os.Open(path)

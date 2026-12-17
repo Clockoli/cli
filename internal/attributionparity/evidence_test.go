@@ -38,7 +38,9 @@ func TestExampleFollowUpSwitchAndMultipleObjects(t *testing.T) {
 		{"Review " + target, false, true},
 		{"Fix the remaining problems in delivery monitoring. Use " + target + " as an example.", true, false},
 		{"PR #64 validation demonstrates missing records. Continue delivery monitoring for workflow completion.", true, false},
-		{"PR #64 attribution is accepted. Fix the remaining problems.", true, false},
+		// No special continuity for a report about the attribution system.
+		{"PR #64 attribution is accepted. Fix the remaining problems.", false, false},
+		{"PR #64 review is accepted. Fix the remaining problems.", true, false},
 		{"I submitted the following instruction. Review " + target + ". Verify delivery monitoring for workflow completion. Validation ground truth only.", true, false},
 		{"Review " + target + ". The example elsewhere needs a test.", false, true},
 		{"Switch to PR #64. Implement delivery monitoring for workflow completion.", false, false},
@@ -60,7 +62,7 @@ func TestExampleFollowUpSwitchAndMultipleObjects(t *testing.T) {
 }
 
 func TestLocalPrivacyBeforeProvider(t *testing.T) {
-	task := map[string]any{"title": "Reconcile durable storage cursors", "canonical_url": "https://github.com/team/delta-issues/issues/4"}
+	task := map[string]any{"title": "Reconcile durable storage cursors", "canonical_url": "https://github.com/team/delta/issues/4"}
 	for _, tc := range []struct {
 		repo, text, reason string
 		allow              bool
@@ -95,7 +97,7 @@ func TestVerifiedWorkCanMentionAnotherTarget(t *testing.T) {
 	}
 	makeRow := func(id, stamp, text string) activity {
 		chunks, _ := json.Marshal([]string{text})
-		a := activity{Alias: id, Agent: "codex", Logical: "L", Repository: sql.NullString{String: "work-lagoon", Valid: true}, Status: "completed", UTC: "2026-05-17T" + stamp + ":00Z", Chunks: string(chunks)}
+		a := activity{Alias: id, Agent: "codex", Logical: "L", Repository: sql.NullString{String: "lagoon", Valid: true}, Status: "completed", UTC: "2026-05-17T" + stamp + ":00Z", Chunks: string(chunks)}
 		if strings.Contains(text, otherURL) {
 			a.Refs = `["` + otherURL + `"]`
 		}

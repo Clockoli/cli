@@ -19,7 +19,7 @@ import (
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
-const activePolicy = "active-context-g-v1"
+const activePolicy = "active-context-g-v2"
 
 // Optional local veto. Include its digest in preparation and progress,
 // never the private expression itself.
@@ -52,7 +52,7 @@ func priorTaskContext(ctx context.Context, s *activitystore.Store, c Attribution
 	if c.sealed != nil && operation != nil && c.StorageLogin != "" {
 		out.DirectOnly = operation.Direct
 		out.Actions = map[string]string{}
-		out.ConfirmRun = githubRunLookup(ctx, c.StorageLogin)
+		out.ConfirmRun = githubRunLookup(ctx, c.StorageLogin, c.Destination)
 	}
 	scope := s.ScopedID("clockoli-time-scope", c.Destination, c.StorageLogin, c.ActorKind, c.ActorID)
 	tasks := map[string]string{}

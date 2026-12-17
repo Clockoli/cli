@@ -82,7 +82,7 @@ func TestSyntheticRetrievalAndPreflight(t *testing.T) {
 		t.Fatal(e)
 	}
 	out := filepath.Join(dir, "output")
-	if e = Run(Inputs{ActivityDB: dbpath, Manifest: manifest, Graph: graph}, out); e != nil {
+	if e = Run(Inputs{CohortStartUTC: "2026-11-17T00:00:00Z", CutoffUTC: "2026-12-02T00:00:00Z", ActivityDB: dbpath, Manifest: manifest, Graph: graph}, out); e != nil {
 		t.Fatal(e)
 	}
 	var retrieval struct {
@@ -237,7 +237,7 @@ func TestFrozenOfflineParity(t *testing.T) {
 	if root == "" {
 		t.Skip("private frozen inputs not configured")
 	}
-	inputs := Inputs{ActivityDB: filepath.Join(root, "activity.sqlite"), Manifest: os.Getenv("CLOCKOLI_PARITY_MANIFEST"), Graph: os.Getenv("CLOCKOLI_PARITY_GRAPH")}
+	inputs := Inputs{CohortStartUTC: "2026-11-17T00:00:00Z", CutoffUTC: "2026-12-02T00:00:00Z", ActivityDB: filepath.Join(root, "activity.sqlite"), Manifest: os.Getenv("CLOCKOLI_PARITY_MANIFEST"), Graph: os.Getenv("CLOCKOLI_PARITY_GRAPH")}
 	if inputs.Manifest == "" || inputs.Graph == "" {
 		t.Fatal("manifest and graph must be explicit")
 	}

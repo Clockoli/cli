@@ -90,7 +90,7 @@ func TestBuildSyntheticLineageAndSourceGates(t *testing.T) {
 	corpus.Close()
 	index.Close()
 	state.Close()
-	cfg := Config{Corpus: filepath.Join(dir, "corpus.sqlite"), SourceIndex: filepath.Join(dir, "index.sqlite"), Inventory: invPath, HermesState: filepath.Join(dir, "state.sqlite"), IdentityKey: idPath, AliasKey: aliasPath, Output: filepath.Join(dir, "output.sqlite")}
+	cfg := Config{CutoffUTC: "2026-12-02T00:00:00Z", Corpus: filepath.Join(dir, "corpus.sqlite"), SourceIndex: filepath.Join(dir, "index.sqlite"), Inventory: invPath, HermesState: filepath.Join(dir, "state.sqlite"), IdentityKey: idPath, AliasKey: aliasPath, Output: filepath.Join(dir, "output.sqlite")}
 	got, e := Build(context.Background(), cfg)
 	if e != nil {
 		t.Fatal(e)

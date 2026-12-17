@@ -26,8 +26,8 @@ func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, au
 	activity := flags.String("activity-db", "", "explicit local activity snapshot")
 	manifest := flags.String("manifest", "", "explicit local task selection")
 	graph := flags.String("graph", "", "explicit retrospective relationship graph")
-	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound (empty retains frozen offline cohort)")
-	cutoff := flags.String("cutoff-utc", "", "UTC exclusive cutoff (empty retains frozen offline cohort)")
+	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound (required)")
+	cutoff := flags.String("cutoff-utc", "", "UTC exclusive cutoff (required)")
 	policy := flags.String("matching-policy", "", "versioned matching policy (internal)")
 	output := flags.String("output", "", "new private output directory")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *policy != "" && (!automatic || *policy != attributionparity.GeneralLexicalPolicy) || !filepath.IsAbs(*activity) || !filepath.IsAbs(*manifest) || !filepath.IsAbs(*graph) || !filepath.IsAbs(*output) {

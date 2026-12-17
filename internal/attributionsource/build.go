@@ -46,12 +46,7 @@ type Entry struct {
 }
 type Result struct{ Counts, Redactions map[string]int }
 
-func frozenCutoff() time.Time { return time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC) }
-
 func effectiveCutoff(s string) (time.Time, error) {
-	if s == "" {
-		return frozenCutoff(), nil
-	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return time.Time{}, fmt.Errorf("invalid UTC millisecond cutoff %q", s)
@@ -212,7 +207,6 @@ func pyString(v any) string {
 	}
 	return fmt.Sprint(v)
 }
-func stamp(v any) string { return stampBefore(v, frozenCutoff()) }
 func stampBefore(v any, cutoff time.Time) string {
 	var t time.Time
 	var err error

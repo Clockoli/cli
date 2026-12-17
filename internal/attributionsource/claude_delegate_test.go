@@ -41,7 +41,7 @@ func TestClaudeDelegatedUserLinesExcludedButDirectMultiTextPreserved(t *testing.
 		t.Fatal(err)
 	}
 	output := filepath.Join(dir, "source.sqlite")
-	_, err = Build(context.Background(), Config{SourceMap: inventory, IdentityKey: key, HermesState: state, Output: output, TitlesOutput: filepath.Join(dir, "titles.sqlite")})
+	_, err = Build(context.Background(), Config{CutoffUTC: "2026-12-02T00:00:00Z", SourceMap: inventory, IdentityKey: key, HermesState: state, Output: output, TitlesOutput: filepath.Join(dir, "titles.sqlite")})
 	if err != nil {
 		t.Fatal(err)
 	}

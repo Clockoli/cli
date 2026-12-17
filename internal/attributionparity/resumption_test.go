@@ -7,7 +7,7 @@ import (
 
 func TestResumeVerifiedThreadAcrossBatches(t *testing.T) {
 	const task = "work"
-	tasks := map[string]any{task: map[string]any{"title": "Catalog telemetry", "canonical_url": "https://github.com/org/delta-issues/issues/6"}}
+	tasks := map[string]any{task: map[string]any{"title": "Catalog telemetry", "canonical_url": "https://github.com/org/delta/issues/6"}}
 	makeRow := func(id, stamp, text string) activity {
 		return activity{Agent: "codex", Logical: "native", Status: "completed", Alias: id, UTC: stamp, Chunks: text}
 	}

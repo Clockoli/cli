@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIdentityAndBoundaries(t *testing.T) {
@@ -34,4 +35,8 @@ func TestIdentityAndBoundaries(t *testing.T) {
 	if mapped[corpusAlias(key, eid)].Status != "completed" {
 		t.Fatal("native turn missing")
 	}
+}
+
+func codexBoundaries(path, sourceID string, idKey, aliasKey []byte) (map[string]boundary, string, map[string]int, error) {
+	return codexBoundariesBefore(path, sourceID, idKey, aliasKey, time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
 }

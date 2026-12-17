@@ -40,7 +40,7 @@ func TestBuildSynthetic(t *testing.T) {
 	os.WriteFile(sourceMap, m, 0600)
 	out := filepath.Join(dir, "index.sqlite")
 	title := filepath.Join(dir, "titles.sqlite")
-	res, e := Build(context.Background(), Config{SourceMap: sourceMap, IdentityKey: key, HermesState: state, Output: out, TitlesOutput: title})
+	res, e := Build(context.Background(), Config{CutoffUTC: "2026-12-02T00:00:00Z", SourceMap: sourceMap, IdentityKey: key, HermesState: state, Output: out, TitlesOutput: title})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -82,7 +82,7 @@ func TestBuildSynthetic(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("title segments %d", n)
 	}
-	if _, e = Build(context.Background(), Config{SourceMap: sourceMap, IdentityKey: key, HermesState: state, Output: out, TitlesOutput: title}); e == nil {
+	if _, e = Build(context.Background(), Config{CutoffUTC: "2026-12-02T00:00:00Z", SourceMap: sourceMap, IdentityKey: key, HermesState: state, Output: out, TitlesOutput: title}); e == nil {
 		t.Fatal("overwrote index")
 	}
 }

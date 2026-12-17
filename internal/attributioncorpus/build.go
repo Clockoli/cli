@@ -51,18 +51,10 @@ type inventoryRow struct {
 	NativeSessionID string `json:"native_session_id"`
 }
 
-const frozenCutoff = "2026-12-02T00:00:00Z"
-
 func effectiveCutoff(s string) (time.Time, string, error) {
-	if s == "" {
-		s = frozenCutoff
-	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return time.Time{}, "", errors.New("cutoff must be UTC with millisecond precision")
-	}
-	if s == frozenCutoff {
-		return t, frozenCutoff, nil
 	}
 	return t, t.UTC().Format("2006-01-02T15:04:05.000Z"), nil
 }

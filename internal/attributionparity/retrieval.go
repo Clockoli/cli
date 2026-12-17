@@ -56,13 +56,7 @@ type graphData struct {
 	Edges []graphEdge `json:"edges"`
 }
 
-const frozenCohortStart = "2026-11-17T00:00:00Z"
-const frozenCutoff = "2026-12-02T00:00:00Z"
-
-func cohortBound(s, fallback string) (string, time.Time, error) {
-	if s == "" {
-		s = fallback
-	}
+func cohortBound(s string) (string, time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return "", time.Time{}, fmt.Errorf("invalid UTC millisecond cohort bound %q", s)
@@ -277,11 +271,11 @@ type lexHit struct {
 
 func retrieve(db *sql.DB, in Inputs, history ...ContinuationContext) (map[string]any, error) {
 	start := time.Now()
-	cohortStart, startBound, e := cohortBound(in.CohortStartUTC, frozenCohortStart)
+	cohortStart, startBound, e := cohortBound(in.CohortStartUTC)
 	if e != nil {
 		return nil, e
 	}
-	cutoff, endBound, e := cohortBound(in.CutoffUTC, frozenCutoff)
+	cutoff, endBound, e := cohortBound(in.CutoffUTC)
 	if e != nil {
 		return nil, e
 	}
@@ -289,13 +283,6 @@ func retrieve(db *sql.DB, in Inputs, history ...ContinuationContext) (map[string
 		return nil, fmt.Errorf("cohort start must precede cutoff")
 	}
 	queryStart, queryCutoff := startBound.UTC().Format("2006-01-02T15:04:05.000Z"), endBound.UTC().Format("2006-01-02T15:04:05.000Z")
-	// The frozen default retains its literal SQL arguments and wire output.
-	if cohortStart == frozenCohortStart {
-		queryStart = frozenCohortStart
-	}
-	if cutoff == frozenCutoff {
-		queryCutoff = frozenCutoff
-	}
 	items, e := readActivities(db, true, queryStart, queryCutoff)
 	if e != nil {
 		return nil, e
@@ -415,8 +402,8 @@ func retrieve(db *sql.DB, in Inputs, history ...ContinuationContext) (map[string
 			// Preserve exact and lexical/temporal signals without inventing one.
 			if len(parts) >= 5 {
 				hostRepo := strings.ToLower(parts[4])
-				baseRepo := strings.TrimSuffix(hostRepo, "-issues")
-				repoHint = repo == hostRepo || repo == baseRepo || repo == "manticore-"+baseRepo || strings.HasSuffix(repo, "/"+baseRepo)
+
+				repoHint = repo == hostRepo || repo == strings.ToLower(parts[3])+"/"+hostRepo
 				number := parts[len(parts)-1]
 				if re, err := regexp.Compile(`(?:^|[/_-])` + regexp.QuoteMeta(number) + `(?:$|[/_-])`); err == nil {
 					branchHint = re.MatchString(branch)

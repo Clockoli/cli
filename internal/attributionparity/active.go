@@ -17,7 +17,7 @@ func activeOffers(rows map[string]activity, offers map[string]map[string]any, ta
 		if len(parts) != 7 || parts[0] != "https:" || parts[2] != "github.com" || parts[3] == "" {
 			continue
 		}
-		repo := strings.TrimSuffix(parts[4], "-issues")
+		repo := parts[4]
 		if owner, ok := owners[repo]; ok && owner != parts[3] {
 			owners[repo] = ""
 		} else {
@@ -77,7 +77,7 @@ func activeOffers(rows map[string]activity, offers map[string]map[string]any, ta
 		options := map[string]any{}
 		for k, project := range active {
 			owner := owners[project]
-			if owner == "" || (repo != project && repo != owner+"/"+project && repo != project+"-issues") {
+			if owner == "" || (repo != project && repo != owner+"/"+project) {
 				continue
 			}
 			if workCandidate(r, tasks[k].(map[string]any), map[string]any{"evidence": "adjacent_instruction"}) {
