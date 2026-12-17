@@ -109,7 +109,15 @@ func projectScope(s *activitystore.Store, t clockolitime.TransportSnapshot, scop
 			continue
 		}
 		w := calendarWork{m.Basis, m.Request, m.Agent, nil, m.At, m.End, m.Duration, m.Input, m.Cached, m.CacheWrite, m.Output, m.Reasoning, m.Tokens}
-		if m.Basis == "derived-parent" && m.TokenEvents == 1 && m.TokenTotals == 1 {
+		// Calendar v1 has one wire shape per physical worker or task-only
+        // counter. Retain finer provenance in the local ledger and report.
+        switch m.Basis {
+        case "derived-worker":
+            w.Basis=""
+        case "hermes-session-snapshot":
+            w.Basis="hermes-session"
+        }
+        if m.Basis == "derived-parent" && m.TokenEvents == 1 && m.TokenTotals == 1 {
 			w.Basis = "derived-owned-parent"
 		}
 		if m.TokenTotals != m.TokenEvents {

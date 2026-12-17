@@ -82,6 +82,7 @@ func hermesDuration(home, delegation string, index int, reported string) *int64 
 }
 
 type HermesExecution struct {
+	Derived                     bool
 	Usage                       *HermesOwnedUsage
 	Evidence, Delegation, Child string
 	Index                       int
@@ -218,15 +219,15 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 	var lo, hi float64
 	e := tx.QueryRowContext(ctx, `SELECT p.timestamp,coalesce((SELECT min(timestamp) FROM messages
  WHERE session_id=p.session_id AND timestamp>=p.timestamp AND (timestamp>p.timestamp OR id>p.id)
- AND role='user' AND (?4 OR (display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)))),?1)
+ AND role='user' `+hermesOriginalRows(ctx, tx)+` AND (?4 OR display_kind='steer' OR (display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)))),?1)
  FROM messages p WHERE p.id=?2 AND p.session_id=?3`, float64(end.UnixMilli())/1000, m.ID, m.SessionID, m.DisplayKind.String == "async_delegation_complete").Scan(&lo, &hi)
 	if e != nil {
 		return nil, e
 	}
 	hi = min(hi, float64(end.UnixMilli())/1000)
-	const q = `WITH dispatch AS MATERIALIZED (
+	q := `WITH dispatch AS MATERIALIZED (
  SELECT CASE WHEN octet_length(content)<=65536 AND json_valid(content) THEN content END AS data
- FROM messages WHERE session_id=? AND timestamp>=? AND timestamp<? AND role='tool' AND tool_name='delegate_task' AND tool_call_id IS NOT NULL)
+ FROM messages WHERE session_id=? AND timestamp>=? AND timestamp<? AND role='tool' AND tool_name='delegate_task' AND tool_call_id IS NOT NULL ` + hermesOriginalRows(ctx, tx) + `)
  SELECT json_extract(data,'$.delegation_id'),g.key,g.value,json_extract(data,'$.live_transcripts['||g.key||']')
  FROM dispatch,json_each(data,'$.goals') g
  WHERE json_extract(data,'$.status')='dispatched' AND json_extract(data,'$.mode')='background'
@@ -267,10 +268,14 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 			return nil, e
 		}
 		duration := hermesDuration(filepath.Dir(path), did.String, index, file.String)
+		derived := duration == nil
+		if duration == nil {
+			duration = hermesWorkerLifecycle(ctx, tx, child.String, started.Float64, ended.Float64)
+		}
 		if duration != nil && float64(*duration) > math.Ceil((ended.Float64-started.Float64)*1000)+1000 {
 			duration = nil
 		}
-		out = append(out, HermesExecution{Evidence: ev, Delegation: did.String, Child: child.String, Index: index, CompletedMS: completion.UnixMilli(), DurationMS: duration})
+		out = append(out, HermesExecution{Derived: derived && duration != nil, Evidence: ev, Delegation: did.String, Child: child.String, Index: index, CompletedMS: completion.UnixMilli(), DurationMS: duration})
 	}
 	return out, rows.Err()
 }
@@ -285,10 +290,10 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('messages') WHERE name='finish_reason'").Scan(&supported); err != nil || supported == 0 {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT role,timestamp,coalesce(display_kind,''),coalesce(finish_reason,''),coalesce(tool_name,''),
- CASE WHEN role='user' AND display_kind='async_delegation_complete' THEN substr(content,1,180) ELSE '' END
+	rows, err := tx.QueryContext(ctx, `SELECT id,role,timestamp,coalesce(display_kind,''),coalesce(finish_reason,''),coalesce(tool_name,''),
+ CASE WHEN role='user' AND display_kind IN ('async_delegation_complete','process_complete') THEN substr(content,1,180) ELSE '' END
  FROM messages WHERE session_id=?1 AND timestamp>=(SELECT timestamp FROM messages WHERE id=?2)
- AND id>?2 AND timestamp<?3 ORDER BY timestamp,id`, m.SessionID, m.ID, float64(end.UnixMilli())/1000)
+ AND id>?2 AND timestamp<?3 `+hermesOriginalRows(ctx, tx)+` ORDER BY timestamp,id`, m.SessionID, m.ID, float64(end.UnixMilli())/1000)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +310,8 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 		var role, display, finish, tool string
 		var note sql.NullString
 		var ts float64
-		if err = rows.Scan(&role, &ts, &display, &finish, &tool, &note); err != nil {
+		var id int64
+		if err = rows.Scan(&id, &role, &ts, &display, &finish, &tool, &note); err != nil {
 			return nil, err
 		}
 		t, e := localHermesPageTime(ts)
@@ -314,7 +320,18 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 		}
 		ms := t.UnixMilli()
 		if role == "user" {
+			if display == "" && (hermesRetry(ctx, tx, id) || (start != 0 && hermesRestated(ctx, tx, id))) {
+				continue
+			}
 			closePart(true)
+			if display == "process_complete" {
+				// A receipt from an earlier request is not our work. Stay
+				// paused until a verified receipt or the next real user.
+				if hermesProcessOwned(ctx, tx, m, id, note.String) {
+					start, last = ms, ms
+				}
+				continue
+			}
 			if display != "async_delegation_complete" {
 				break
 			}
@@ -329,7 +346,7 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 			continue
 		}
 		// A hidden interruption without a finish marker is not an operation.
-		if role == "assistant" && display == "hidden" && finish == "" {
+		if role == "assistant" && (display == "hidden" && finish == "" || display == "failed_turn") {
 			closePart(true)
 			continue
 		}
@@ -380,7 +397,7 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
  FROM sessions p JOIN sessions c ON c.parent_session_id=p.id AND c.created_source='tui'
  WHERE p.id=?1 AND p.created_source='tui' AND p.end_reason='compression'
  AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='user'
- AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)
+ AND (display_kind IS NULL OR display_kind='steer') AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)
  AND (timestamp,id)> (SELECT timestamp,id FROM messages WHERE id=?2))`, m.SessionID, m.ID).Scan(&count, &next, &born)
 		if err != nil {
 			return nil, nil, err
@@ -409,6 +426,11 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 					return nil, nil, e
 				}
 				ops = append(ops, work...)
+				if len(parts) > 0 && parts[0].Start == resume.Timestamp.UnixMilli() {
+					if bridge, ok := hermesCompressionInterval(ctx, tx, m, resume); ok {
+						spans = append(spans, bridge)
+					}
+				}
 				spans = append(spans, parts...)
 				m = resume
 				continue
@@ -497,7 +519,7 @@ const hermesInternalResume = `(coalesce(substr(content,1,64),'') LIKE '[Your act
 
 // The last operation of the interrupted request must be a tool result,
 // copied with the same native UID, time and call ID into a fresh summary.
-// Never read tool bodies or charge the gap across the compression boundary.
+// Separate native billing evidence is required to count compression time.
 func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, next string, born float64, end time.Time, pending map[string]int64) (LocalHermesDateMessage, bool, error) {
 	var out LocalHermesDateMessage
 	var id int64
@@ -512,7 +534,7 @@ func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage
  FROM messages marker CROSS JOIN tail
  WHERE marker.session_id=?3 AND marker._compressed_summary=1
  AND marker.timestamp>=?4 AND marker.timestamp<?5
- AND ((marker.role='user' AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4)=1)
+ AND ((marker.role='user' AND ((SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4)=1 OR (marker.timestamp<?4+1 AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4 AND timestamp<?4+1)=1)))
  OR (marker.role='assistant' AND tail.role='tool' AND marker.timestamp<?4+1
  AND (SELECT count(*) FROM messages WHERE session_id=?3 AND _compressed_summary=1 AND timestamp>=?4 AND timestamp<?4+1)=1
  AND EXISTS(SELECT 1 FROM messages WHERE session_id=?3 AND message_uid=tail.message_uid AND id>marker.id)))
@@ -525,7 +547,9 @@ func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage
  WHERE copy.session_id=?3 AND copy.timestamp=tail.timestamp AND copy.role='user' AND copy.display_kind=tail.display_kind
  AND octet_length(orig.content)<=65536 AND copy.content=orig.content)=1))`, m.SessionID, m.ID, next, born, float64(end.UnixMilli())/1000).Scan(&id, &stamp, &role, &ts, &note)
 	if err == sql.ErrNoRows {
-		return out, false, nil
+		// Older carried summaries retain a pre-birth timestamp. Require
+		// the same last tool result AND an independently billed handoff.
+		return hermesCarriedTool(ctx, tx, m, next, born)
 	}
 	if err != nil {
 		return out, false, err
@@ -629,4 +653,131 @@ func hermesOriginal(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage) (
 		m.SessionID = parent.String
 	}
 	return m, false, nil
+}
+
+// A single-use subagent can supply a derived lifecycle interval only
+// when its sole request and terminal response corroborate launch and
+// close within timestamp resolution. Never apply to a TUI session.
+func hermesWorkerLifecycle(ctx context.Context, tx *sql.Tx, sid string, start, end float64) *int64 {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT count(*)>1 AND sum(role='user')=1
+ AND abs(min(timestamp)-?2)<1 AND min(timestamp)=min(CASE WHEN role='user' THEN timestamp END)
+ AND sum(CASE WHEN role='assistant' AND finish_reason='stop' THEN 1 ELSE 0 END)=1
+ AND max(timestamp)=max(CASE WHEN role='assistant' AND finish_reason='stop' THEN timestamp END)
+ AND ?3>=max(timestamp) AND ?3-max(timestamp)<1
+ AND count(*) FILTER(WHERE tool_name IN ('ask_user','clarify') OR display_kind IS NOT NULL
+ OR _compressed_summary=1 OR compacted=1)=0
+ FROM messages WHERE session_id=?1`, sid, start, end).Scan(&ok)
+	if err != nil || !ok {
+		return nil
+	}
+	lo, e := localHermesPageTime(start)
+	hi, e2 := localHermesPageTime(end)
+	if e != nil || e2 != nil || !lo.Before(hi) {
+		return nil
+	}
+	ms := hi.UnixMilli() - lo.UnixMilli()
+	return &ms
+}
+
+// Compaction can replay the same native event inside one physical session.
+// An equal timestamp or equal text alone is not an identity.
+func hermesOriginalRows(ctx context.Context, tx *sql.Tx) string {
+	var uid bool
+	if tx.QueryRowContext(ctx, "SELECT count(*)=2 FROM pragma_table_info('messages') WHERE name in ('message_uid','content')").Scan(&uid) != nil || !uid {
+		return ""
+	}
+	return ` AND NOT EXISTS(SELECT 1 FROM messages prior WHERE prior.session_id=messages.session_id
+ AND prior.timestamp=messages.timestamp AND prior.role=messages.role AND prior.id<messages.id
+ AND prior.display_kind IS messages.display_kind AND prior.message_uid=messages.message_uid AND prior.message_uid<>'' AND prior.content IS messages.content) `
+}
+
+// Verify the terminal dispatch instead of trusting a pasted notification.
+// A process started by another request cannot reopen this interval.
+var hermesProcess = regexp.MustCompile(`^\[IMPORTANT: Background process (proc_[a-zA-Z0-9_-]+) `)
+
+func hermesProcessOwned(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, id int64, note string) bool {
+	hit := hermesProcess.FindStringSubmatch(note)
+	if len(hit) != 2 {
+		return false
+	}
+	var count int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE session_id=? AND id>? AND id<? AND role='tool'
+ AND tool_name='terminal' AND tool_call_id<>'' AND timestamp>=(SELECT timestamp FROM messages WHERE id=?)
+ AND timestamp<=(SELECT timestamp FROM messages WHERE id=?)
+ AND CASE WHEN octet_length(content)<=65536 AND json_valid(content) THEN
+ json_extract(content,'$.session_id')=? AND json_extract(content,'$.notify_on_complete')=1
+ AND json_extract(content,'$.exit_code')=0 END`, m.SessionID, m.ID, id, m.ID, id, hit[1]).Scan(&count)
+	return err == nil && count == 1
+}
+
+func hermesRetry(ctx context.Context, tx *sql.Tx, id int64) bool {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT content='[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]'
+ AND (SELECT role='assistant' AND finish_reason='incomplete' AND coalesce(content,'')=''
+ FROM messages prev WHERE prev.session_id=messages.session_id AND prev.id<messages.id
+ AND prev.timestamp<=messages.timestamp ORDER BY prev.timestamp DESC,prev.id DESC LIMIT 1)
+ FROM messages WHERE id=? AND role='user' AND display_kind IS NULL`, id).Scan(&ok)
+	return err == nil && ok
+}
+
+// A restatement after native compression reuses the original UID. Require
+// the exact original body, lineage and the actual compression marker.
+func hermesRestated(ctx context.Context, tx *sql.Tx, id int64) bool {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages r JOIN sessions s ON s.id=r.session_id
+ JOIN sessions p ON p.id=s.parent_session_id JOIN messages orig ON orig.session_id=p.id
+ WHERE r.id=? AND r.role='user' AND r.display_kind IS NULL AND r.message_uid<>'' AND p.end_reason='compression'
+ AND orig.message_uid=r.message_uid AND orig.role='user' AND orig.display_kind IS NULL
+ AND orig.timestamp<s.started_at AND r.timestamp>=s.started_at AND r.timestamp<s.started_at+1
+ AND r.content='[STILL IN PROGRESS — this is the active request, restated after the compaction boundary because it was not finished yet. Continue it; do not start over.]'||char(10)||orig.content
+ AND EXISTS(SELECT 1 FROM messages m WHERE m.session_id=s.id AND m._compressed_summary=1 AND m.timestamp>=s.started_at AND m.timestamp<=r.timestamp)
+ AND NOT EXISTS(SELECT 1 FROM messages later WHERE later.session_id=p.id AND later.role='user' AND later.timestamp>orig.timestamp AND later.display_kind IS NULL))`, id).Scan(&ok)
+	return err == nil && ok
+}
+
+// Only bridge a live tool handoff with a native compression receipt at
+// the boundary. Never bridge a stop, clarification or a waiting worker.
+// The receipt proves continuity, not additional chargeable model tokens.
+func hermesCompressionInterval(ctx context.Context, tx *sql.Tx, m, resume LocalHermesDateMessage) (HermesInterval, bool) {
+	var part HermesInterval
+	var tail float64
+	at := float64(resume.Timestamp.UnixMilli()) / 1000
+	err := tx.QueryRowContext(ctx, `WITH tail AS (SELECT timestamp,role,tool_name FROM messages WHERE session_id=?1
+ ORDER BY timestamp DESC,id DESC LIMIT 1)
+ SELECT t.timestamp FROM tail t JOIN sessions p ON p.id=?1
+ WHERE t.role='tool' AND t.tool_name NOT IN ('clarify','ask_user') AND t.timestamp<?2
+ AND p.end_reason='compression' AND abs(p.ended_at-?2)<1
+ AND EXISTS(SELECT 1 FROM session_model_usage u WHERE u.session_id=p.id AND u.task='compression' AND u.api_call_count>0
+ AND ((u.first_seen BETWEEN t.timestamp AND ?2+1 AND abs(u.first_seen-?2)<1)
+ OR (u.last_seen BETWEEN t.timestamp AND ?2+1 AND abs(u.last_seen-?2)<1)))`, m.SessionID, at).Scan(&tail)
+	if err != nil {
+		return part, false
+	}
+	lo, e := localHermesPageTime(tail)
+	part = HermesInterval{SessionID: m.SessionID, Start: lo.UnixMilli(), End: resume.Timestamp.UnixMilli(), Partial: true}
+	return part, e == nil && part.Start >= m.Timestamp.UnixMilli() && part.Start < part.End
+}
+
+func hermesCarriedTool(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, next string, born float64) (LocalHermesDateMessage, bool, error) {
+	var resume LocalHermesDateMessage
+	var id int64
+	err := tx.QueryRowContext(ctx, `WITH tail AS (SELECT * FROM messages WHERE session_id=?1 ORDER BY timestamp DESC,id DESC LIMIT 1)
+ SELECT c.id FROM tail t JOIN messages c ON c.session_id=?2 AND c.timestamp=t.timestamp
+ AND c.message_uid=t.message_uid AND t.message_uid<>'' AND t.tool_call_id=c.tool_call_id
+ AND t.tool_call_id<>'' AND t.tool_name=c.tool_name AND t.role='tool' AND c.role='tool'
+ WHERE t.id>?3 AND t.timestamp<?4 AND NOT EXISTS(SELECT 1 FROM messages later WHERE later.session_id=?2 AND later.id>c.id AND later.timestamp<?4)
+ AND EXISTS(SELECT 1 FROM messages s JOIN messages prior ON prior.session_id=?1 AND prior.message_uid=s.message_uid
+ WHERE s.session_id=?2 AND s._compressed_summary=1 AND s.timestamp=prior.timestamp AND s.timestamp<?4 AND s.id<c.id)
+ AND NOT EXISTS(SELECT 1 FROM messages s WHERE s.session_id=?2 AND s._compressed_summary=1 AND s.timestamp>=?4)`, m.SessionID, next, m.ID, born).Scan(&id)
+	if err == sql.ErrNoRows {
+		return resume, false, nil
+	}
+	if err != nil {
+		return resume, false, err
+	}
+	t, e := localHermesPageTime(born)
+	resume.LocalHermesRow = LocalHermesRow{ID: id, SessionID: next, Timestamp: t}
+	_, ok := hermesCompressionInterval(ctx, tx, m, resume)
+	return resume, ok, e
 }

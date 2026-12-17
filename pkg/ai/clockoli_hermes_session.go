@@ -13,6 +13,7 @@ import (
 // HermesSessionUsage is one indivisible main-stream counter. Evidence
 // identifies ownership dependencies, never a division of the bill.
 type HermesSessionUsage struct {
+	SnapshotMS      int64
 	CompressionOnly bool // every owner was reached via a verified native handoff
 	SessionID       string
 	ClosedMS        int64
@@ -50,14 +51,39 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	}
 	var parent sql.NullString
 	var born, closed float64
+	var terminal sql.NullFloat64
 	var calls int64
 	err := tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count FROM sessions WHERE id=? AND created_source='tui'
- AND rewind_count=0 AND started_at>=? AND ended_at>=started_at AND ended_at<? AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &closed, &calls)
+ AND rewind_count=0 AND started_at>=? AND (ended_at IS NULL OR (ended_at>=started_at AND ended_at<?)) AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &terminal, &calls)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	closed = terminal.Float64
+	if !terminal.Valid {
+		// No synthetic close: a provisional counter is anchored at the billing
+		// ledger's own update, after a completed turn, with no later activity.
+		// Only direct local owners are eligible for provisional accounting.
+		if len(direct) == 0 {
+			return nil, nil
+		}
+		var supported bool
+		if err := tx.QueryRowContext(ctx, "SELECT count(*)=2 FROM pragma_table_info('session_model_usage') WHERE name IN ('first_seen','last_seen')").Scan(&supported); err != nil || !supported {
+			return nil, err
+		}
+		err := tx.QueryRowContext(ctx, `WITH last AS (SELECT timestamp,role,finish_reason FROM messages WHERE session_id=?1 ORDER BY timestamp DESC,id DESC LIMIT 1)
+    SELECT max(last_seen) FROM session_model_usage WHERE session_id=?1 AND task=''
+    HAVING count(*)>0 AND count(first_seen)=count(*) AND count(last_seen)=count(*) AND min(first_seen)>=?2 AND max(last_seen)<?3
+    AND min(last_seen-first_seen)>=0 AND (SELECT role='assistant' AND finish_reason='stop' FROM last)
+    AND max(last_seen)>=(SELECT timestamp FROM last) AND max(last_seen)<(SELECT timestamp+1 FROM last)`, sid, born, float64(end.UnixMilli())/1000).Scan(&closed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	deps := map[string]bool{}
 	if parent.Valid {
@@ -71,9 +97,12 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	if usage == nil || usage.Counters[4] > usage.Counters[3] {
 		return nil, nil
 	}
+	// Compacted originals are evidence only if the snapshot preserves
+	// native identities. Count a restored copy of a response once.
+	filter := hermesOriginalRows(ctx, tx)
 	rows, err := tx.QueryContext(ctx, `SELECT id,timestamp,role,coalesce(finish_reason,''),coalesce(display_kind,''),coalesce(compacted,0),coalesce(_compressed_summary,0)
  FROM messages WHERE session_id=? AND ((role IN ('user','assistant') AND timestamp>=?) OR
- (role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0))`, sid, born)
+ (role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0))`+filter, sid, born)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +118,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 		if err = rows.Scan(&id, &ts, &role, &finish, &kind, &compacted, &summary); err != nil {
 			return nil, err
 		}
-		if ts > closed || compacted {
+		if ts > closed || (compacted && filter == "") {
 			return nil, nil
 		}
 		if role == "user" {
@@ -99,9 +128,30 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			// Every restored row needs a verified original. Only actual
 			// responses and the predecessor establish billing dependencies.
 			if ts < born && parent.Valid && kind == "" {
-				ev, e := restoredHermesOwner(ctx, tx, links, sid, id)
-				if e != nil || ev == "" {
+				// A verified pre-birth copy supplies context, not usage.
+				// The active predecessor above still requires a live link.
+				_, ok, e := restoredHermesOriginal(ctx, tx, sid, id)
+				if e != nil || !ok {
 					return nil, e
+				}
+				continue
+			}
+			if kind == "process_complete" || (kind == "" && direct[id] == "" && (hermesRetry(ctx, tx, id) || hermesRestated(ctx, tx, id))) {
+				// Only an interval established by the native lifecycle reader
+				// can absorb a system continuation.
+				covered := false
+				when, e := localHermesPageTime(ts)
+				if e != nil {
+					return nil, e
+				}
+				for _, part := range spans {
+					if part.Start <= when.UnixMilli() && part.End >= when.UnixMilli() && (kind != "process_complete" || part.Start == when.UnixMilli()) {
+						deps[part.Evidence] = true
+						covered = true
+					}
+				}
+				if !covered {
+					return nil, nil
 				}
 				continue
 			}
@@ -116,6 +166,11 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 		// Accept only a proven start marker of resumed work. The final API
 		// count must still match every remaining assistant response exactly.
 		if summary {
+			// An in-place summary can wrap a real response. Its original
+			// (same native UID and timestamp) is checked independently.
+			if compactSummaryCopy(ctx, tx, id) {
+				continue
+			}
 			if !parent.Valid || role != "assistant" || ts < born || ts >= born+1 {
 				return nil, nil
 			}
@@ -134,7 +189,12 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			}
 			continue
 		}
-		if finish != "stop" && finish != "tool_calls" {
+		// Markers are not API responses. Incomplete model responses can
+		// be billed. Require exact call-count and ledger agreement below.
+		if finish == "" && (kind == "hidden" || kind == "failed_turn") {
+			continue
+		}
+		if finish != "stop" && finish != "tool_calls" && finish != "incomplete" {
 			return nil, nil
 		}
 		when, err := localHermesPageTime(ts)
@@ -168,6 +228,10 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 		return nil, err
 	}
 	v := &HermesSessionUsage{SessionID: sid, ClosedMS: at.UnixMilli(), Usage: usage}
+	if !terminal.Valid {
+		v.SnapshotMS = v.ClosedMS
+		v.ClosedMS = 0
+	}
 	for ev := range deps {
 		v.Evidence = append(v.Evidence, ev)
 	}
@@ -208,25 +272,41 @@ func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map
 // An earlier physical session can itself end with a restored preamble.
 // Do not walk past an actual unlinked request in search of a known owner.
 func restoredHermesOwner(ctx context.Context, tx *sql.Tx, links map[string]map[int64]string, sid string, id int64) (string, error) {
+	prior, ok, e := restoredHermesOriginal(ctx, tx, sid, id)
+	if !ok || e != nil {
+		return "", e
+	}
+	return links[prior.SessionID][prior.ID], nil
+}
+
+func restoredHermesOriginal(ctx context.Context, tx *sql.Tx, sid string, id int64) (LocalHermesDateMessage, bool, error) {
 	var uid sql.NullString
 	var ts float64
 	var supported bool
 	if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='message_uid')").Scan(&supported); e != nil || !supported {
-		return "", e
+		return LocalHermesDateMessage{}, false, e
 	}
 	if e := tx.QueryRowContext(ctx, "SELECT message_uid,timestamp FROM messages WHERE id=? AND session_id=? AND role='user'", id, sid).Scan(&uid, &ts); e != nil {
-		return "", e
+		return LocalHermesDateMessage{}, false, e
 	}
 	if !uid.Valid || uid.String == "" {
-		return "", nil
+		return LocalHermesDateMessage{}, false, nil
 	}
 	when, e := localHermesPageTime(ts)
 	if e != nil {
-		return "", e
+		return LocalHermesDateMessage{}, false, e
 	}
 	prior, ok, e := hermesOriginal(ctx, tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: sid, Timestamp: when, MessageUID: uid.String}})
 	if !ok || e != nil || prior.SessionID == sid {
-		return "", e
+		return LocalHermesDateMessage{}, false, e
 	}
-	return links[prior.SessionID][prior.ID], nil
+	return prior, true, nil
+}
+
+func compactSummaryCopy(ctx context.Context, tx *sql.Tx, id int64) bool {
+	var ok bool
+	return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages m JOIN messages orig
+ ON orig.session_id=m.session_id AND orig.timestamp=m.timestamp AND orig.message_uid=m.message_uid
+ WHERE m.id=? AND m.message_uid<>'' AND m.role='assistant' AND orig.role=m.role AND orig.id<m.id
+ AND orig.finish_reason=m.finish_reason AND orig._compressed_summary=0)`, id).Scan(&ok) == nil && ok
 }

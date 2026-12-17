@@ -48,7 +48,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		if independent[store.ScopedID("session", "hermes", id, op.Child)] {
 			continue
 		}
-		work = append(work, activitystore.NativeExecution{Proof: hermesProof(op.Usage), Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
+		work = append(work, activitystore.NativeExecution{Derived:op.Derived,Proof: hermesProof(op.Usage), Evidence: op.Evidence, Operation: store.ScopedID("hermes-worker", id, op.Delegation, strconv.Itoa(op.Index)), Child: store.ScopedID("session", "hermes", id, op.Child), Usage: store.ScopedID("hermes-session-usage", id, op.Child), CompletedMS: op.CompletedMS, DurationMS: op.DurationMS})
 	}
 	if e = store.SaveExecutions(ctx, id, cursor.Generation, requests, work); e != nil {
 		return e
@@ -77,7 +77,7 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	var proofs []activitystore.HermesSessionProof
 	for _, v := range sessions {
 		proofs = append(proofs, activitystore.HermesSessionProof{
-			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS,
+			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS,SnapshotMS:v.SnapshotMS,
 			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
 	}
 	return store.SaveWindowSpans(ctx, id, cursor, spans, requests, proofs...)

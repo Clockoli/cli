@@ -335,6 +335,26 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	if v := read(parts); v == nil || v.ClosedMS != 9000 || len(v.Evidence) != 2 || v.Usage.Model != "gpt-6-sol" || v.Usage.Counters != [5]int64{6, 10, 3, 9, 4} {
 		t.Fatalf("closed usage %+v", v)
 	}
+	exec("SAVEPOINT charged")
+	exec("UPDATE messages SET finish_reason='incomplete' WHERE id=2; INSERT INTO messages VALUES(9,'s',6,'assistant',NULL,'hidden',0,0)")
+	if read(parts) == nil {
+		t.Fatal("incomplete response with a verified counter was dropped")
+	}
+	exec("UPDATE sessions SET api_call_count=3 WHERE id='s';UPDATE session_model_usage SET api_call_count=3 WHERE task=''")
+	if read(parts) != nil {
+		t.Fatal("unobserved API call was silently charged")
+	}
+	exec("ROLLBACK TO charged; RELEASE charged")
+	exec("SAVEPOINT snapshot")
+	exec("ALTER TABLE session_model_usage ADD COLUMN first_seen REAL; ALTER TABLE session_model_usage ADD COLUMN last_seen REAL;UPDATE session_model_usage SET first_seen=4,last_seen=8.05;UPDATE sessions SET ended_at=NULL WHERE id='s'; UPDATE messages SET finish_reason='stop' WHERE id=4")
+	if v := read(parts); v == nil || v.SnapshotMS != 8050 || v.ClosedMS != 0 {
+		t.Fatalf("invalid provisional evidence %+v", v)
+	}
+	exec("INSERT INTO messages VALUES(8,'s',9,'user',NULL,NULL,0,0)")
+	if read(parts) != nil {
+		t.Fatal("a growing session kept a stale snapshot")
+	}
+	exec("ROLLBACK TO snapshot; RELEASE snapshot")
 	exec("SAVEPOINT restored")
 	exec("INSERT INTO messages VALUES(8,'s',3,'assistant','tool_calls',NULL,1,0)")
 	if read(parts) == nil {
@@ -421,4 +441,66 @@ func TestAssistantCompressionBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+}
+
+func TestHermesLifecycleAndInterruptedWork(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	tx, e := db.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	exec := func(q string) {
+		t.Helper()
+		if _, e := tx.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,role,timestamp,finish_reason,display_kind,content,tool_name,tool_call_id,message_uid,compacted DEFAULT 0,_compressed_summary DEFAULT 0);
+ INSERT INTO messages(id,session_id,role,timestamp,finish_reason,display_kind,content,tool_name,tool_call_id,message_uid) VALUES
+ (1,'s','user',100,NULL,NULL,'request',NULL,NULL,'u'),
+ (2,'s','assistant',103,NULL,'failed_turn','',NULL,NULL,'a'),
+ (3,'w','user',104,NULL,NULL,'job',NULL,NULL,'x'),
+ (4,'w','assistant',108,'stop',NULL,'',NULL,NULL,'y')`)
+	ctx := context.Background()
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1, SessionID: "s", Timestamp: time.Unix(100, 0)}}
+	parts := func() []HermesInterval {
+		v, e := hermesParent(ctx, tx, m, time.Unix(200, 0), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return v
+	}
+	if len(parts()) != 0 {
+		t.Fatal("failed input gained execution")
+	}
+	if n := hermesWorkerLifecycle(ctx, tx, "w", 104, 108.25); n == nil || *n != 4250 {
+		t.Fatal("worker lifecycle")
+	}
+	if hermesWorkerLifecycle(ctx, tx, "w", 104, 125) != nil {
+		t.Fatal("idle lifetime charged")
+	}
+	exec("UPDATE messages SET tool_name='ask_user' WHERE id=4")
+	if hermesWorkerLifecycle(ctx, tx, "w", 104, 108.25) != nil {
+		t.Fatal("human wait charged")
+	}
+	exec(`UPDATE messages SET role='tool',tool_name='terminal',tool_call_id='call',display_kind=NULL,content='{"session_id":"proc_demo","exit_code":0,"notify_on_complete":true}' WHERE id=2;
+ INSERT INTO messages(id,session_id,role,timestamp,finish_reason,display_kind,content,message_uid) VALUES
+ (5,'s','assistant',105,'stop',NULL,'','b'),(6,'s','user',130,NULL,'process_complete','[IMPORTANT: Background process proc_demo completed normally','n'),
+ (7,'s','assistant',132,'stop',NULL,'','z'),(8,'s','user',100,NULL,NULL,'request','u')`)
+	if v := parts(); len(v) != 2 || v[0].End != 105000 || v[1].Start != 130000 || v[1].End != 132000 {
+		t.Fatal(v)
+	}
+	exec("UPDATE messages SET content='[IMPORTANT: Background process proc_other completed normally' WHERE id=6")
+	if len(parts()) != 1 {
+		t.Fatal("foreign completion reopened execution")
+	}
+	exec("UPDATE messages SET message_uid='other' WHERE id=8")
+	if len(parts()) != 0 {
+		t.Fatal("distinct request suppressed")
+	}
 }

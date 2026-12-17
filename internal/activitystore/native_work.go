@@ -74,6 +74,7 @@ func bindHermesUsage(ctx context.Context, tx *sql.Tx, id, session string, p *Her
 }
 
 type NativeExecution struct {
+	Derived                           bool
 	Proof                             *HermesProof
 	Evidence, Operation, Child, Usage string
 	CompletedMS                       int64
@@ -156,12 +157,14 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 		if _, e = bindHermesUsage(ctx, tx, id, op.Child, op.Proof); e != nil {
 			return e
 		}
-		r, e := tx.ExecContext(ctx, `INSERT INTO native_executions(source_id,source_generation,evidence_id,operation_id,child_session_id,usage_id,completed_ms,duration_ms)
- SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user')
+		r, e := tx.ExecContext(ctx, `INSERT INTO native_executions(source_id,source_generation,evidence_id,operation_id,child_session_id,usage_id,completed_ms,duration_ms,derived)
+ SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user')
  ON CONFLICT(source_id,operation_id) DO UPDATE SET source_generation=excluded.source_generation,
- completed_ms=excluded.completed_ms,duration_ms=coalesce(excluded.duration_ms,native_executions.duration_ms)
+ completed_ms=excluded.completed_ms,duration_ms=CASE WHEN native_executions.derived=0 AND (excluded.derived=1 OR excluded.duration_ms IS NULL)
+ THEN coalesce(native_executions.duration_ms,excluded.duration_ms) ELSE excluded.duration_ms END,
+ derived=CASE WHEN native_executions.derived=0 AND native_executions.duration_ms IS NOT NULL THEN 0 ELSE excluded.derived END
  WHERE evidence_id=excluded.evidence_id AND child_session_id=excluded.child_session_id AND usage_id=excluded.usage_id`,
-			id, generation, op.Evidence, op.Operation, op.Child, op.Usage, op.CompletedMS, op.DurationMS, op.Evidence, id)
+			id, generation, op.Evidence, op.Operation, op.Child, op.Usage, op.CompletedMS, op.DurationMS, op.Derived, op.Evidence, id)
 		if e != nil {
 			return e
 		}
@@ -422,7 +425,7 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  WHERE o.role IN ('assistant','tool') AND o.timestamp_ms>=e.at_ms
  GROUP BY e.ev HAVING count(o.completed_ms)=1 AND max(o.completed_ms)>=max(o.timestamp_ms)),
  work AS (
- SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, '' AS basis,0 AS first_offset,0 AS last_offset
+ SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, CASE WHEN x.derived=1 THEN 'derived-worker' ELSE '' END AS basis,0 AS first_offset,0 AS last_offset
  FROM linked a JOIN native_executions x ON x.evidence_id=a.evidence_id AND x.source_id=a.source_id AND x.source_generation=a.source_generation
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2

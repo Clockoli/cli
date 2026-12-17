@@ -29,6 +29,18 @@ func TestNativeWorkRequiresLiveTaskAndIgnoresMatcherUsage(t *testing.T) {
 		}
 		return r.AIWork
 	}
+	// A fallback may never replace an already measured runner interval.
+	fallback := x
+	derived := int64(700)
+	fallback.DurationMS = &derived
+	fallback.Derived = true
+	if e := s.SaveExecutions(ctx, source, 1, map[string]string{d.EvidenceID: b.Sessions[0].ID}, []NativeExecution{fallback}); e != nil {
+		t.Fatal(e)
+	}
+	var kept int64
+	if e := s.db.QueryRow("SELECT duration_ms FROM native_executions WHERE derived=0").Scan(&kept); e != nil || kept != measured {
+		t.Fatal("lost measured worker", e)
+	}
 	if report() != nil {
 		t.Fatal("unlinked evidence is not work")
 	}
@@ -664,7 +676,7 @@ func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
 }
 
 func TestHermesSessionOnlyUsage(t *testing.T) {
-	for _, mode := range []string{"exclusive", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
+	for _, mode := range []string{"exclusive", "snapshot", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			s, _, source, p, _ := reviewCandidateSetFixture(t)
@@ -693,6 +705,10 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			}
 			proof := &HermesProof{Model: "gpt-6-sol", Counters: [5]int64{8, 9, 4, 7, 1}}
 			v := HermesSessionProof{Session: sid, ClosedMS: 800, Evidence: []string{d.EvidenceID}, Proof: proof}
+			if mode == "snapshot" {
+				v.ClosedMS = 0
+				v.SnapshotMS = 800
+			}
 			links := map[string]string{d.EvidenceID: sid}
 			if mode == "compressed" || mode == "lost-span" {
 				other := s.ScopedID("physical", "handoff")
@@ -744,6 +760,16 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			if mode == "compressed" {
 				if b == nil || b.Total.SessionUsage != 1 || b.Total.TokenEvents != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil {
 					t.Fatal("physical usage or window mismatch")
+				}
+				return
+			}
+			if mode == "snapshot" {
+				if b == nil || b.Total.TokenEvents != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil || b.Samples[0].Basis != "hermes-session-snapshot" {
+					t.Fatal("provisional ownership")
+				}
+				exec("UPDATE usage_events SET output_tokens=output_tokens+1")
+				if report(800, 1000) != nil {
+					t.Fatal("mutated counter retained snapshot")
 				}
 				return
 			}

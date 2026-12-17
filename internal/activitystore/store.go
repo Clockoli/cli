@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 25
+const schemaVersion = 26
 
 type Options struct {
 	ConfigDir string
@@ -1227,6 +1227,28 @@ func (s *Store) migrate(ctx context.Context) error {
  OR OLD.scope_kind IS NOT NEW.scope_kind OR OLD.semantics IS NOT NEW.semantics)
  BEGIN DELETE FROM hermes_session_proofs WHERE usage_id=OLD.id; END;
  PRAGMA user_version=25`); e != nil {
+			return e
+		}
+	}
+	if v < 26 {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_executions') WHERE name='derived')").Scan(&present); e != nil {
+			return e
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE native_executions ADD COLUMN derived INTEGER NOT NULL DEFAULT 0 CHECK(derived IN (0,1))`); e != nil {
+				return e
+			}
+		}
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hermes_session_proofs') WHERE name='snapshot_ms')").Scan(&present); e != nil {
+			return e
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE hermes_session_proofs ADD COLUMN snapshot_ms INTEGER CHECK(snapshot_ms IS NULL OR (snapshot_ms>0 AND closed_ms=0))`); e != nil {
+				return e
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=26"); e != nil {
 			return e
 		}
 	}
