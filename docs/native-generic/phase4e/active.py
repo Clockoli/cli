@@ -6,7 +6,7 @@ import re
 import sqlite3
 from bisect import bisect_right
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 
@@ -162,7 +162,8 @@ def start_day(ts, zone):
 class Replay:
     def __init__(self, catalog, window):
         self.records = catalog
-        self.zone = ZoneInfo(window["timezone"])
+        name = window["timezone"]
+        self.zone = timezone.utc if name == "UTC" else ZoneInfo(name)
         self.lo, self.hi = window["lo"], window["hi"]
         self.active = {k for k, records in catalog.items() if any(
             a < self.hi and b > self.lo for _, a, b, _ in records)}
@@ -230,7 +231,7 @@ class Replay:
 
 def availability(catalog, root):
     revisions = {k: dict(Title=v[0][-1], Starts=[
-        datetime.fromtimestamp(entry[0], ZoneInfo("UTC")).isoformat() for entry in v])
+        datetime.fromtimestamp(entry[0], timezone.utc).isoformat() for entry in v])
         for k, v in catalog.items()}
     with (root/"availability.json").open("x") as f:
         json.dump(revisions, f)
