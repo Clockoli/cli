@@ -338,11 +338,10 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			counts["inherited_skipped"]++
 			return nil
 		}
-		clean, redactions := Redact(text)
-		if redactions["redaction_engine_error"] != 0 {
-			return errors.New("corpus redaction engine failed; partial output removed")
+		clean, redactions, short, partial, err := canonicalParts(text)
+		if err != nil {
+			return err
 		}
-		parts, partial := Chunks(clean, len(clean), 650)
 		alias := DigestAlias(aliasKey, "E", eid)
 		if c.Actions != nil && s.Agent == "codex" && len(c.Actions) < 128 {
 			if u := actionLink(text); u != "" {
@@ -354,12 +353,6 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			logical = s.ID
 		}
 		lineage := DigestAlias(aliasKey, "S", s.Agent+"\x00"+logical)
-		short := []string{}
-		for _, part := range parts {
-			if part != "" {
-				short = append(short, part)
-			}
-		}
 		if _, e := insert.ExecContext(ctx, alias, row.Source, lineage, row.UTC, s.Agent, SafeMeta(s.Repository, 90), SafeMeta(s.Branch, 90), utf8.RuneCountInString(text), utf8.RuneCountInString(row.Request), utf8.RuneCountInString(clean), jsonString(short), jsonString(typedRefs(clean)), jsonString(redactions), boolInt(partial), "[]"); e != nil {
 			return e
 		}
@@ -780,4 +773,28 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// ProjectInstruction shares the canonical corpus redaction and chunk boundaries.
+func ProjectInstruction(body string) (string, error) {
+	text := attributionsource.Instruction(body)
+	if matches(synthetic, text) {
+		return "", nil
+	}
+	_, _, parts, _, err := canonicalParts(text)
+	return strings.Join(parts, " "), err
+}
+func canonicalParts(text string) (string, map[string]int, []string, bool, error) {
+	clean, r := Redact(text)
+	if r["redaction_engine_error"] != 0 {
+		return "", nil, nil, false, errors.New("corpus redaction engine failed; partial output removed")
+	}
+	chunks, partial := Chunks(clean, len(clean), 650)
+	parts := []string{}
+	for _, p := range chunks {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return clean, r, parts, partial, nil
 }

@@ -1,0 +1,237 @@
+// Package strategyd builds retrospective conversation requests. It has no
+// access to files, agent credentials, labels, or the inference transport.
+package strategyd
+
+import (
+	"bytes"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+)
+
+//go:embed prompt
+var prompt string
+
+//go:embed schema.json
+var Schema string
+
+func Prefix() string { return prompt + "DATA:\n" }
+
+type Record struct {
+	Key, Title, Description string
+	Start, End, Known       int64
+	Metadata                map[string]string
+}
+type Task struct {
+	Title       string     `json:"title"`
+	Intervals   [][2]int64 `json:"intervals"`
+	Description string     `json:"description,omitempty"`
+}
+type Event struct {
+	Agent, Root, Session, Evidence string
+	Text                           string `json:"-"`
+	At, Ordinal                    int64
+	Supplemental                   bool
+	Titles                         []string `json:"-"`
+}
+type Turn struct {
+	ID   string
+	At   int64
+	Text string
+}
+
+func (t Turn) MarshalJSON() ([]byte, error) { return encode([]any{t.ID, t.At, t.Text}), nil }
+
+type Session struct {
+	ID       string   `json:"id"`
+	Titles   []string `json:"titles"`
+	Context  []Turn   `json:"contextOnly"`
+	Evaluate []Turn   `json:"evaluate"`
+}
+type Packet struct {
+	Tasks    json.RawMessage `json:"tasks"`
+	Sessions []Session       `json:"sessions"`
+}
+type Plan struct {
+	Keys    []string
+	Events  map[string]Event
+	Packets []Packet
+}
+
+func encode(v any) []byte {
+	var b bytes.Buffer
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	if err := e.Encode(v); err != nil {
+		panic(err)
+	} // closed wire types
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
+}
+
+func (p Packet) Request() []byte { return append([]byte(Prefix()), encode(p)...) }
+func catalog(records []Record, start, end int64) ([]string, []byte, error) {
+	latest := map[string]Record{}
+	intervals := map[string]map[[2]int64]bool{}
+	var keys []string
+	for _, r := range records {
+		if r.Key == "" || r.End <= r.Start {
+			return nil, nil, errors.New("invalid time entry")
+		}
+		if prev, ok := latest[r.Key]; !ok || r.Known > prev.Known || r.Known == prev.Known && (r.End > prev.End || r.End == prev.End && r.Start > prev.Start) {
+			latest[r.Key] = r
+		}
+		if r.Start >= end || r.End <= start {
+			continue
+		}
+		if intervals[r.Key] == nil {
+			keys = append(keys, r.Key)
+			intervals[r.Key] = map[[2]int64]bool{}
+		}
+		intervals[r.Key][[2]int64{max(start, r.Start), min(end, r.End)}] = true
+
+	}
+	sort.Strings(keys)
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, k := range keys {
+		r := latest[k]
+		t := Task{Title: r.Title, Description: r.Description}
+		for x := range intervals[k] {
+			t.Intervals = append(t.Intervals, x)
+		}
+		sort.Slice(t.Intervals, func(i, j int) bool {
+			a, b := t.Intervals[i], t.Intervals[j]
+			return a[0] < b[0] || a[0] == b[0] && a[1] < b[1]
+		})
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		fmt.Fprintf(&buf, "\"T%d\":", i+1)
+		buf.Write(encode(t))
+	}
+	buf.WriteByte('}')
+	return keys, buf.Bytes(), nil
+}
+
+func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
+	keys, body, err := catalog(records, start, end)
+	p := Plan{Keys: keys, Events: map[string]Event{}}
+	if err != nil || len(keys) == 0 {
+		return p, err
+	}
+	events = append([]Event(nil), events...)
+	// Late eligibility additions retain existing identifiers. Conversation
+	// order is independently chronological, including these additions.
+	sort.SliceStable(events, func(i, j int) bool {
+		a, b := events[i], events[j]
+		if a.Supplemental != b.Supplemental {
+			return b.Supplemental
+		}
+		if a.Supplemental && a.Ordinal != b.Ordinal {
+			return a.Ordinal < b.Ordinal
+		}
+		if a.At != b.At {
+			return a.At < b.At
+		}
+		if a.Agent != b.Agent {
+			return a.Agent < b.Agent
+		}
+		if a.Session != b.Session {
+			return a.Session < b.Session
+		}
+		if a.Ordinal != b.Ordinal {
+			return a.Ordinal < b.Ordinal
+		}
+		return a.Evidence < b.Evidence
+	})
+	type group struct{ agent, root string }
+	by := map[group]*Session{}
+	var order []group
+	seen := map[string]bool{}
+	for _, e := range events {
+		if e.At < start || e.At >= end {
+			continue
+		}
+		if e.Evidence == "" || e.Root == "" || seen[e.Evidence] {
+			return p, errors.New("invalid or duplicate native identity")
+		}
+		seen[e.Evidence] = true
+		k := group{e.Agent, e.Root}
+		s := by[k]
+		if s == nil {
+			order = append(order, k)
+			s = &Session{ID: fmt.Sprint("S", len(order)), Titles: append([]string{}, e.Titles...), Context: []Turn{}}
+			by[k] = s
+		}
+		id := fmt.Sprint("Q", len(p.Events)+1)
+		p.Events[id] = e
+		s.Evaluate = append(s.Evaluate, Turn{id, e.At, e.Text})
+	}
+	for _, e := range events {
+		if s := by[group{e.Agent, e.Root}]; s != nil && e.At < start {
+			s.Context = append(s.Context, Turn{"", e.At, e.Text})
+		}
+	}
+	var sessions []Session
+	h := 0
+	for _, k := range order {
+		s := by[k]
+		sort.SliceStable(s.Context, func(i, j int) bool { return s.Context[i].At < s.Context[j].At })
+		for i := range s.Context {
+			h++
+			s.Context[i].ID = fmt.Sprint("H", h)
+		}
+		sort.SliceStable(s.Evaluate, func(i, j int) bool {
+			a, b := s.Evaluate[i], s.Evaluate[j]
+			return a.At < b.At || a.At == b.At && a.ID < b.ID
+		})
+		sessions = append(sessions, *s)
+	}
+	p.Packets, err = pack(body, sessions, (258400-8573-6000)*100/35-len(Prefix()))
+	return p, err
+}
+
+func pack(tasks []byte, sessions []Session, limit int) ([]Packet, error) {
+	var result []Packet
+	current := Packet{Tasks: tasks}
+	fits := func(s Session) bool { return len(encode(Packet{tasks, []Session{s}})) <= limit }
+	add := func(s Session) {
+		if n := len(current.Sessions); n > 0 && (current.Sessions[n-1].ID == s.ID || len(encode(Packet{tasks, append(current.Sessions, s)})) > limit) {
+			result = append(result, current)
+			current = Packet{Tasks: tasks}
+		}
+		current.Sessions = append(current.Sessions, s)
+	}
+	for _, s := range sessions {
+		if fits(s) {
+			add(s)
+			continue
+		}
+		history := append([]Turn{}, s.Context...)
+		for len(s.Evaluate) > 0 {
+			part := s
+			part.Context = history
+			part.Evaluate = s.Evaluate[:1]
+			for len(part.Context) > 0 && !fits(part) {
+				part.Context = part.Context[1:]
+			}
+			if !fits(part) {
+				return nil, errors.New("single instruction exceeds model budget")
+			}
+			n := 1 + sort.Search(len(s.Evaluate)-1, func(i int) bool { trial := part; trial.Evaluate = s.Evaluate[:i+2]; return !fits(trial) })
+			part.Evaluate = s.Evaluate[:n]
+			add(part)
+			for _, t := range part.Evaluate {
+				t.ID = "H" + t.ID
+				history = append(history, t)
+			}
+			s.Evaluate = s.Evaluate[n:]
+		}
+	}
+	if len(current.Sessions) > 0 {
+		result = append(result, current)
+	}
+	return result, nil
+}

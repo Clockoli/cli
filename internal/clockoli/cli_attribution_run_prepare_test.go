@@ -97,6 +97,8 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := AttributionRunPreparation{DB: filepath.Join(storeDir, "activity.sqlite"), Directory: export, StorageLogin: "tester", Destination: "local:fixture", ActorKind: "human", ActorID: "github:123", AttestUnfiltered: true, SourceMap: sourceMap, IdentityKey: put("identity.key", "synthetic-identity-key"), AliasKey: put("alias.key", "synthetic-alias-key"), HermesState: state, Graph: put("graph.json", `{"nodes":[],"edges":[]}`), Output: filepath.Join(private, "prepared")}
+	config.CohortStartUTC = "2026-11-19T00:00:00Z"
+	config.CutoffUTC = "2026-11-21T00:00:00Z"
 	withoutHermes := config
 	withoutHermes.HermesState = ""
 	if _, err := PrepareAttributionRun(context.Background(), withoutHermes); err == nil || !strings.Contains(err.Error(), "selected Hermes state mismatch") {

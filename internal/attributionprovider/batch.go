@@ -316,7 +316,14 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 		return BatchResult{}, ErrConsentRequired
 	}
 	cases, err := ValidateBatchWire(r.Prompt)
-	if err != nil || !modelSlug.MatchString(p.Model) || strings.Contains(p.Model, "..") || sensitiveText.MatchString(p.Model) || r.Timeout < 0 || r.Timeout > 2*time.Minute || ctx == nil {
+	if err != nil {
+		return BatchResult{}, ErrInvalidRequest
+	}
+	return p.invoke(ctx, r, batchSchema(len(cases)), false, func(events []byte) (BatchResult, error) { return decodeBatchEvents(events, cases) })
+}
+
+func (p Provider) invoke(ctx context.Context, r BatchRequest, schemaBytes []byte, disableTools bool, decode func([]byte) (BatchResult, error)) (BatchResult, error) {
+	if !modelSlug.MatchString(p.Model) || strings.Contains(p.Model, "..") || sensitiveText.MatchString(p.Model) || r.Timeout < 0 || r.Timeout > 2*time.Minute || ctx == nil {
 		return BatchResult{}, ErrInvalidRequest
 	}
 	if err := ctx.Err(); err != nil {
@@ -363,12 +370,15 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 		return BatchResult{}, ErrUnavailable
 	}
 	schema := filepath.Join(work, "reply-schema.json")
-	if os.WriteFile(schema, batchSchema(len(cases)), 0600) != nil {
+	if os.WriteFile(schema, schemaBytes, 0600) != nil {
 		return BatchResult{}, ErrUnavailable
 	}
 	command, err := sandboxedCommand(runctx, exe, work, p.Model, schema)
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
+	}
+	if disableTools {
+		command.Args = restrictedArgs(command.Args)
 	}
 	command.Dir = work
 	command.Env, err = commandEnv(work)
@@ -393,10 +403,13 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 	if err != nil {
 		return BatchResult{}, ErrFailed
 	}
-	result, err := decodeBatchEvents(out.b.Bytes(), cases)
+	result, err := decode(out.b.Bytes())
 	if err != nil {
 		return BatchResult{}, err
 	}
 	result.Latency = time.Since(start)
 	return result, nil
 }
+
+// UniqueJSON also checks nested keys and trailing data.
+func UniqueJSON(b []byte) bool { return len(b) <= maxBatchBytes && checkJSON(b, false) == nil }

@@ -103,19 +103,9 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 	// One undated shell history entry cannot corroborate two Kimi
 	// occurrences, even in separate sessions. A UI resume response
 	// is event-bound. Suppress exact UI replays across forks as well.
-	copyKey := func(r activitycollect.GenericRequest) string {
-		stamp := r.Start.String()
-		if r.Agent == "kimi" {
-			stamp = ""
-		}
-		return s.ScopedID("generic-copy", r.Agent, r.Repository, r.Body, stamp)
-	}
-	copies := map[string]int{}
+	unique := genericUniqueWitnesses(s, items)
 	for _, r := range items {
-		copies[copyKey(r)]++
-	}
-	for _, r := range items {
-		if !repos[r.Repository] || r.Start.Before(start) || !r.Start.Before(now) || r.End.After(now) || !parity.SafeLocalInput(r.Body) || copies[copyKey(r)] != 1 {
+		if !repos[r.Repository] || r.Start.Before(start) || !r.Start.Before(now) || r.End.After(now) || !parity.SafeLocalInput(r.Body) || !unique(r) {
 			continue
 		}
 		o, ok, e := s.ReconciliationObservationByID(ctx, r.ID)
@@ -295,4 +285,19 @@ func (g *genericReview) reviewScope(ctx context.Context, s *store.Store, snapsho
 	g.CalendarRequests = len(requests)
 	g.projection = time.Since(begin)
 	return nil
+}
+
+func genericUniqueWitnesses(s *store.Store, items []activitycollect.GenericRequest) func(activitycollect.GenericRequest) bool {
+	copyKey := func(r activitycollect.GenericRequest) string {
+		stamp := r.Start.String()
+		if r.Agent == "kimi" {
+			stamp = ""
+		}
+		return s.ScopedID("generic-copy", r.Agent, r.Repository, r.Body, stamp)
+	}
+	copies := map[string]int{}
+	for _, r := range items {
+		copies[copyKey(r)]++
+	}
+	return func(r activitycollect.GenericRequest) bool { return copies[copyKey(r)] == 1 }
 }

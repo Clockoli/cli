@@ -50,3 +50,20 @@ func (i codexInvocation) exclusion(text string, requests []request) string {
 	}
 	return ""
 }
+
+// InvocationMask applies the same late-metadata exclusions as the FTS builder.
+func InvocationMask(metadata []map[string]any, texts []string) []bool {
+	var inv codexInvocation
+	for _, m := range metadata {
+		inv.observe(m)
+	}
+	req := make([]request, len(texts))
+	for i, text := range texts {
+		req[i].text = text
+	}
+	mask := make([]bool, len(req))
+	for i, text := range texts {
+		mask[i] = inv.exclusion(text, req) != ""
+	}
+	return mask
+}
