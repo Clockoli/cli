@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+
+	"github.com/Clockoli/cli/internal/attributioncorpus"
 )
 
 //go:embed prompt
@@ -35,6 +37,7 @@ type Event struct {
 	Text                           string `json:"-"`
 	At, Ordinal                    int64
 	Supplemental                   bool
+	Unsafe                         bool     `json:"-"`
 	Titles                         []string `json:"-"`
 }
 type Turn struct {
@@ -56,9 +59,65 @@ type Packet struct {
 	Sessions []Session       `json:"sessions"`
 }
 type Plan struct {
-	Keys    []string
-	Events  map[string]Event
-	Packets []Packet
+	Keys     []string
+	Events   map[string]Event
+	Packets  []Packet
+	Withheld []string
+}
+
+// IsolateUnsafe keeps native identities of individually untransmittable
+// turns while preparing independent safe instructions in their original
+// logical conversations. It never converts a failed safety check into consent.
+func (p Plan) IsolateUnsafe() (Plan, error) {
+	allSafe := true
+	for _, packet := range p.Packets {
+		if !packet.SafeForTransmission() {
+			allSafe = false
+			break
+		}
+	}
+	for _, event := range p.Events {
+		if event.Unsafe {
+			allSafe = false
+			break
+		}
+	}
+	if allSafe {
+		return p, nil
+	}
+	var sessions []Session
+	for _, packet := range p.Packets {
+		for _, session := range packet.Sessions {
+			clean := session
+			clean.Context = make([]Turn, 0, len(session.Context))
+			clean.Evaluate = make([]Turn, 0, len(session.Evaluate))
+			for _, turn := range session.Context {
+				if safeText(turn.Text) {
+					clean.Context = append(clean.Context, turn)
+				}
+			}
+			for _, turn := range session.Evaluate {
+				if !p.Events[turn.ID].Unsafe && safeText(turn.Text) {
+					clean.Evaluate = append(clean.Evaluate, turn)
+				} else {
+					p.Withheld = append(p.Withheld, turn.ID)
+				}
+			}
+			if len(clean.Evaluate) > 0 {
+				sessions = append(sessions, clean)
+			}
+		}
+	}
+	if len(sessions) == 0 {
+		p.Packets = nil
+		return p, nil
+	}
+	packets, err := pack(p.Packets[0].Tasks, sessions, (258400-8573-6000)*100/35-len(Prefix()))
+	if err != nil {
+		return p, err
+	}
+	p.Packets = packets
+	return p, nil
 }
 
 func encode(v any) []byte {
@@ -98,7 +157,15 @@ func catalog(records []Record, start, end int64) ([]string, []byte, error) {
 	buf.WriteByte('{')
 	for i, k := range keys {
 		r := latest[k]
-		t := Task{Title: r.Title, Description: r.Description}
+		title, err := attributioncorpus.RedactSensitiveOnly(r.Title)
+		if err != nil {
+			return nil, nil, err
+		}
+		description, err := attributioncorpus.RedactSensitiveOnly(r.Description)
+		if err != nil {
+			return nil, nil, err
+		}
+		t := Task{Title: title, Description: description}
 		for x := range intervals[k] {
 			t.Intervals = append(t.Intervals, x)
 		}
@@ -138,7 +205,7 @@ func PrepareChronological(events []Event, records []Record, start, end, asOf int
 
 func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	keys, body, err := catalog(records, start, end)
-	p := Plan{Keys: keys, Events: map[string]Event{}}
+	p := Plan{Keys: keys, Events: map[string]Event{}, Withheld: []string{}}
 	if err != nil || len(keys) == 0 {
 		return p, err
 	}
@@ -183,7 +250,15 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 		s := by[k]
 		if s == nil {
 			order = append(order, k)
-			s = &Session{ID: fmt.Sprint("S", len(order)), Titles: append([]string{}, e.Titles...), Context: []Turn{}}
+			titles := make([]string, 0, len(e.Titles))
+			for _, title := range e.Titles {
+				clean, err := attributioncorpus.RedactSensitiveOnly(title)
+				if err != nil {
+					return p, err
+				}
+				titles = append(titles, clean)
+			}
+			s = &Session{ID: fmt.Sprint("S", len(order)), Titles: titles, Context: []Turn{}}
 			by[k] = s
 		}
 		id := fmt.Sprint("Q", len(p.Events)+1)
@@ -191,7 +266,7 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 		s.Evaluate = append(s.Evaluate, Turn{id, e.At, e.Text})
 	}
 	for _, e := range events {
-		if s := by[group{e.Agent, e.Root}]; s != nil && e.At < start {
+		if s := by[group{e.Agent, e.Root}]; s != nil && e.At < start && !e.Unsafe {
 			s.Context = append(s.Context, Turn{"", e.At, e.Text})
 		}
 	}

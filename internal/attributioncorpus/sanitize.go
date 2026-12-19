@@ -24,7 +24,7 @@ type replacement struct{ kind, pattern string }
 var sensitive = []replacement{
 	{"private_key", `-----BEGIN [^-\n]*(?:PRIVATE|OPENSSH) KEY-----[\s\S]*?-----END [^-\n]*KEY-----`},
 	{"provider_token", `(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_-]{15,}|github_pat_[A-Za-z0-9_-]{15,}|AKIA[0-9A-Z]{16})\b`},
-	{"credential_assignment", `(?i)\b(?:password|secret|api[_ -]?key|access[_ -]?token|auth[_ -]?token|bearer|authorization|credential)\s*(?:[:=]|\s)\s*["']?[^\s"';,]{6,}`},
+	{"credential_assignment", `(?i)\b(?:password|secret|api[_ -]?key|access[_ -]?token|auth[_ -]?token|bearer|authorization|credential)\s*(?:[:=]|\s)\s*["']?(?!\[[a-z_]+ omitted\])[^\s"';,]{6,}`},
 	{"credential_assignment", attributionprivacy.RussianPassword},
 	{"email", `(?<!\w)[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}`},
 	{"private_path", `(?<!\w)(?:~/(?:[^\s,;:]+)|/(?:Users|home|private|var|opt|root)/[^\s,;:]+)`},
@@ -166,6 +166,29 @@ func Redact(text string) (string, map[string]int) {
 		return omitted, counters
 	}
 	return text, counters
+}
+
+// RedactSensitiveOnly keeps user-supplied code, logs, JSON and terminal output
+// intact for conversation classification. It applies the same sensitive-value
+// patterns as the canonical corpus without its content-omission rules.
+func RedactSensitiveOnly(text string) (string, error) {
+	step := func(re *regexp2.Regexp, replacement string) error {
+		var err error
+		text, err = re.Replace(text, replacement, 0, -1)
+		return err
+	}
+	if err := step(credentialURL, "[credential URL omitted]"); err != nil {
+		return "", err
+	}
+	for i, item := range sensitive {
+		if err := step(sensitiveRegex[i], "["+item.kind+" omitted]"); err != nil {
+			return "", err
+		}
+	}
+	if err := step(control, " "); err != nil {
+		return "", err
+	}
+	return text, nil
 }
 
 // Chunks mirrors paragraph/sentence splitting, word wrapping and head/tail truncation.

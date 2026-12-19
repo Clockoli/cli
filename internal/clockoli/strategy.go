@@ -20,7 +20,7 @@ import (
 
 type strategyFlags struct {
 	input, out, zone, from, to, replay, model, exe, approve string
-	full, downstream, ack                                   bool
+	full, bounded, downstream, ack                          bool
 }
 
 func runStrategyD(args []string, out, diag io.Writer) int {
@@ -33,7 +33,8 @@ func runStrategyD(args []string, out, diag io.Writer) int {
 	f.StringVar(&c.from, "from", "", "first calendar date")
 	f.StringVar(&c.to, "to", "", "exclusive end date")
 	f.StringVar(&c.replay, "replay", "", "offline receipt directory")
-	f.BoolVar(&c.full, "full-session-context", false, "earlier corrected full-session protocol (offline only)")
+	f.BoolVar(&c.full, "full-session-context", false, "full available conversation context (default)")
+	f.BoolVar(&c.bounded, "bounded-context", false, "legacy three-day context for offline comparison")
 	f.BoolVar(&c.downstream, "downstream-only", false, "reuse verified ownership for matching turn IDs and times despite changed text")
 	f.StringVar(&c.model, "codex-model", "", "explicit live model")
 	f.StringVar(&c.exe, "codex-executable", "", "explicit live executable")
@@ -111,11 +112,17 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if err != nil || !end.After(start) {
 		return errors.New("invalid end")
 	}
-	// Live classification requires the same available conversation ancestry as
-	// the validated retrospective request. The three-day lower bound remains
-	// for ordinary offline preparation and resource collection.
+	// The reporting period limits evaluated turns, not their conversation
+	// ancestry. The bounded mode exists only to compare older frozen requests.
 	live := c.approve != "" || c.exe != "" || c.model != "" || c.ack
-	r := retrospective{full: c.full || live, lo: start.AddDate(0, 0, -3).UTC(), start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
+	if c.bounded && (c.full || live) {
+		return errors.New("bounded context is offline only")
+	}
+	contextLo := time.Unix(0, 0).UTC()
+	if c.bounded {
+		contextLo = start.AddDate(0, 0, -3).UTC()
+	}
+	r := retrospective{full: !c.bounded, lo: start.AddDate(0, 0, -3).UTC(), contextLo: contextLo, start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
 	seal, err := snapshotDigest(c.input)
 	if err != nil {
 		return err
@@ -181,6 +188,10 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	plan, err = plan.IsolateUnsafe()
+	if err != nil {
+		return err
+	}
 	if err = r.verify(ctx, seal); err != nil {
 		return err
 	}
@@ -188,6 +199,9 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 		return err
 	}
 	if err = saveD(c.out, "events.json", plan.Events); err != nil {
+		return err
+	}
+	if err = saveD(c.out, "withheld.json", plan.Withheld); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "sources=%d tasks=%d evaluated=%d packets=%d\n", len(r.sources), len(plan.Keys), len(plan.Events), len(plan.Packets))

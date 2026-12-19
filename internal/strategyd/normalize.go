@@ -102,3 +102,15 @@ func Wrapper(raw string) bool {
 	}
 	return false
 }
+
+// HostEnvelope recognizes complete reserved host messages observed in native
+// user-role streams. It does not inspect the content of a human instruction
+// for logs, code, JSON or relevance to a task.
+func HostEnvelope(agent, text string) bool {
+	text = strings.TrimSpace(text)
+	if agent == "codex" {
+		return Wrapper(text) || strings.HasPrefix(text, "# AGENTS.md instructions for ") ||
+			strings.HasPrefix(text, "<recommended_plugins>") && strings.HasSuffix(text, "</recommended_plugins>")
+	}
+	return agent == "hermes" && strings.HasPrefix(text, "[System: Your previous response contained only")
+}

@@ -125,18 +125,35 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 	}
 	var sets []activitystore.ReconciliationCandidateSet
 	ownership := map[string]string{}
+	for _, q := range plan.Withheld {
+		ownership[q] = "technical_failure"
+	}
 	rev, ok, err := r.store.TimeScopeRevision(ctx, r.scope)
 	if err != nil || !ok {
-		return activitystore.ErrConflict
+		return fmt.Errorf("semantic time scope: %w", activitystore.ErrConflict)
 	}
 	versions := map[string]int64{}
 	for _, k := range plan.Keys {
 		task := r.tasks[k]
 		v, found, e := r.store.AttributionTaskRevision(ctx, task)
 		if e != nil || !found {
-			return activitystore.ErrConflict
+			return fmt.Errorf("semantic task revision: %w", activitystore.ErrConflict)
 		}
 		versions[task] = v
+	}
+	for _, q := range plan.Withheld {
+		ev := plan.Events[q].Evidence
+		ob, found, e := r.store.ReconciliationObservationByID(ctx, ev)
+		if e != nil || !found {
+			return fmt.Errorf("withheld semantic observation: %w", activitystore.ErrConflict)
+		}
+		sets = append(sets, activitystore.ReconciliationCandidateSet{
+			ScopeID: r.scope, EvidenceID: ev, AlgorithmVersion: algorithm,
+			ModelID: "local", PromptVersion: "session-d", SemanticState: "technical_failure",
+			CandidateSetID: r.store.ScopedID("session-d-withheld-set", r.scope, ev),
+			ContextID:      r.store.ScopedID("session-d-withheld-context", r.scope, ev),
+			SourceID:       ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: rev,
+		})
 	}
 	for i, p := range plan.Packets {
 		var rc semanticReceipt
@@ -188,7 +205,7 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 			OutputTokens:  rc.Usage.Output,
 		}
 		if err = r.store.SaveAttributionInvocation(ctx, call); err != nil {
-			return err
+			return fmt.Errorf("save semantic invocation: %w", err)
 		}
 		for _, session := range p.Sessions {
 			for _, turn := range session.Evaluate {
@@ -201,7 +218,12 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 				ev := plan.Events[q].Evidence
 				ob, found, e := r.store.ReconciliationObservationByID(ctx, ev)
 				if e != nil || !found {
-					return activitystore.ErrConflict
+					return fmt.Errorf("semantic observation: %w", activitystore.ErrConflict)
+				}
+				selected := strings.Split(owner, "+")
+				semanticState := "assigned"
+				if owner == "unrelated" || owner == "unresolved" {
+					semanticState = owner
 				}
 				key := r.store.ScopedID("session-d-set", r.scope, call.ContextID, ev)
 				set := activitystore.ReconciliationCandidateSet{
@@ -215,8 +237,8 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 					SourceID:         ob.SourceID,
 					SourceCursor:     ob.SourceCursor,
 					ScopeRevision:    rev,
+					SemanticState:    semanticState,
 				}
-				selected := strings.Split(owner, "+")
 				for j, k := range plan.Keys {
 					task := r.tasks[k]
 					decision := activitystore.ReconciliationDecision{
@@ -236,6 +258,7 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 						SourceCursor:     ob.SourceCursor,
 						Category:         "semantic",
 						Outcome:          "abstained",
+						SemanticState:    semanticState,
 						InvocationID:     call.ID,
 					}
 					if slices.Contains(selected, fmt.Sprint("T", j+1)) {
@@ -256,7 +279,7 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 	}
 	// No ownership is installed until every packet and source has passed validation.
 	if err = r.store.PublishReconciliationCandidateSets(ctx, sets); err != nil {
-		return err
+		return fmt.Errorf("publish semantic decisions: %w", err)
 	}
 	for _, s := range r.sources {
 		switch s.Harness {
@@ -267,16 +290,16 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 			if e != nil {
 				return e
 			}
-			err = activitycollect.CollectLinkedHermesWithHistory(ctx, r.store, s.Path, r.lo, r.end, h)
+			err = activitycollect.CollectLinkedHermesWithHistory(ctx, r.store, s.Path, r.contextStart(), r.end, h)
 			closeHistory()
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("collect linked %s: %w", s.Harness, err)
 		}
 	}
 	cal, err := projectScope(r.store, tr, r.scope, from, end.Add(-time.Millisecond))
 	if err != nil {
-		return err
+		return fmt.Errorf("project semantic resources: %w", err)
 	}
 	if err = r.verify(ctx, seal); err != nil {
 		return err
