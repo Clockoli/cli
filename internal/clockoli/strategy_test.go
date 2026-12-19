@@ -59,7 +59,7 @@ func TestStrategyDPrivateRetrospective(t *testing.T) {
 		t.Fatal("missing sources")
 	}
 	journal := filepath.Join(in, "claude", "projects", "test", "session.jsonl")
-	put(journal, []byte(`{"type":"user","sessionId":"abc","timestamp":"2026-08-26T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Investigate"},{"type":"text","text":"drift"}]}}`+"\n"))
+	put(journal, []byte(`{"type":"user","sessionId":"abc","timestamp":"2026-08-20T12:00:00Z","message":{"role":"user","content":"Plan the drift investigation"}}`+"\n"+`{"type":"user","sessionId":"abc","timestamp":"2026-08-26T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Investigate"},{"type":"text","text":"drift"}]}}`+"\n"))
 	seal, e := snapshotDigest(in)
 	if e != nil {
 		t.Fatal(e)
@@ -69,7 +69,7 @@ func TestStrategyDPrivateRetrospective(t *testing.T) {
 	}
 	receipt := filepath.Join(root, "prepare", "0")
 	request, e := os.ReadFile(filepath.Join(receipt, "request"))
-	if e != nil || !bytes.Contains(request, []byte("drift")) || bytes.Contains(request, []byte("PRIVATE-CANARY")) {
+	if e != nil || !bytes.Contains(request, []byte("drift")) || !bytes.Contains(request, []byte("Plan the drift investigation")) || bytes.Contains(request, []byte("PRIVATE-CANARY")) {
 		t.Fatal("invalid corpus", e)
 	}
 	raw := []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[]}]}`)
@@ -135,21 +135,30 @@ func TestStrategyDGenericAndOpenCode(t *testing.T) {
 	gcheck(t, err)
 	_, err = db.Exec(`CREATE TABLE session(id TEXT); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT,time_created INTEGER);
  INSERT INTO session VALUES('sample');INSERT INTO message VALUES('one','sample',?1,'{"role":"user"}');
- INSERT INTO part VALUES('part','one','sample','{"type":"text","text":"Design a lake survey"}',?1)`, gtime().Add(-time.Hour).UnixMilli())
+ INSERT INTO part VALUES('part','one','sample','{"type":"text","text":"Design a lake survey"}',?1);
+ INSERT INTO message VALUES('earlier','sample',?2,'{"role":"user"}');
+ INSERT INTO part VALUES('earlier-part','earlier','sample','{"type":"text","text":"Plan the lake survey"}',?2)`, gtime().Add(-time.Hour).UnixMilli(), gtime().AddDate(0, 0, -7).UnixMilli())
 	gcheck(t, err)
 	gcheck(t, db.Close())
 	ctx := t.Context()
 	s, err := activitystore.Open(ctx, attributionOptions(filepath.Join(root, "ledger", "activity.sqlite")))
 	gcheck(t, err)
 	defer s.Close()
-	r := retrospective{store: s, in: home, lo: gtime().AddDate(0, 0, -3), start: gtime().AddDate(0, 0, -1), end: gtime()}
+	r := retrospective{store: s, in: home, lo: gtime().AddDate(0, 0, -3), contextLo: time.Unix(0, 0).UTC(), start: gtime().AddDate(0, 0, -1), end: gtime()}
 	gcheck(t, r.discover(ctx, p))
 	counts := map[string]int{}
 	for _, ev := range r.events {
 		counts[ev.Agent]++
 	}
-	if counts["opencode"] != 1 || counts["kimi"] == 0 || counts["kilocode"] == 0 {
+	if counts["opencode"] != 2 || counts["kimi"] == 0 || counts["kilocode"] == 0 {
 		t.Fatal(counts)
+	}
+	var older bool
+	for _, ev := range r.events {
+		older = older || ev.Agent == "opencode" && ev.At < r.start.UnixMilli() && ev.Text == "Plan the lake survey"
+	}
+	if !older {
+		t.Fatal("OpenCode conversation ancestry was limited by the reporting window")
 	}
 	gcheck(t, r.generic.verify(ctx))
 	p.ActorID = "other"
