@@ -59,10 +59,12 @@ type Packet struct {
 	Sessions []Session       `json:"sessions"`
 }
 type Plan struct {
-	Keys     []string
-	Events   map[string]Event
-	Packets  []Packet
-	Withheld []string
+	Keys            []string
+	Events          map[string]Event
+	ContextEvents   map[string]Event
+	Packets         []Packet
+	Withheld        []string
+	WithheldContext []string
 }
 
 // IsolateUnsafe keeps native identities of individually untransmittable
@@ -82,6 +84,12 @@ func (p Plan) IsolateUnsafe() (Plan, error) {
 			break
 		}
 	}
+	for _, event := range p.ContextEvents {
+		if event.Unsafe {
+			allSafe = false
+			break
+		}
+	}
 	if allSafe {
 		return p, nil
 	}
@@ -92,8 +100,10 @@ func (p Plan) IsolateUnsafe() (Plan, error) {
 			clean.Context = make([]Turn, 0, len(session.Context))
 			clean.Evaluate = make([]Turn, 0, len(session.Evaluate))
 			for _, turn := range session.Context {
-				if safeText(turn.Text) {
+				if !p.ContextEvents[turn.ID].Unsafe && safeText(turn.Text) {
 					clean.Context = append(clean.Context, turn)
+				} else {
+					p.WithheldContext = append(p.WithheldContext, turn.ID)
 				}
 			}
 			for _, turn := range session.Evaluate {
@@ -205,7 +215,7 @@ func PrepareChronological(events []Event, records []Record, start, end, asOf int
 
 func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	keys, body, err := catalog(records, start, end)
-	p := Plan{Keys: keys, Events: map[string]Event{}, Withheld: []string{}}
+	p := Plan{Keys: keys, Events: map[string]Event{}, ContextEvents: map[string]Event{}, Withheld: []string{}, WithheldContext: []string{}}
 	if err != nil || len(keys) == 0 {
 		return p, err
 	}
@@ -265,9 +275,11 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 		p.Events[id] = e
 		s.Evaluate = append(s.Evaluate, Turn{id, e.At, e.Text})
 	}
+	contextBy := map[group][]Event{}
 	for _, e := range events {
-		if s := by[group{e.Agent, e.Root}]; s != nil && e.At < start && !e.Unsafe {
+		if s := by[group{e.Agent, e.Root}]; s != nil && e.At < start {
 			s.Context = append(s.Context, Turn{"", e.At, e.Text})
+			contextBy[group{e.Agent, e.Root}] = append(contextBy[group{e.Agent, e.Root}], e)
 		}
 	}
 	var sessions []Session
@@ -275,9 +287,12 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	for _, k := range order {
 		s := by[k]
 		sort.SliceStable(s.Context, func(i, j int) bool { return s.Context[i].At < s.Context[j].At })
+		context := contextBy[k]
+		sort.SliceStable(context, func(i, j int) bool { return context[i].At < context[j].At })
 		for i := range s.Context {
 			h++
 			s.Context[i].ID = fmt.Sprint("H", h)
+			p.ContextEvents[s.Context[i].ID] = context[i]
 		}
 		sort.SliceStable(s.Evaluate, func(i, j int) bool {
 			a, b := s.Evaluate[i], s.Evaluate[j]

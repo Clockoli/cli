@@ -204,6 +204,13 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if err = saveD(c.out, "withheld.json", plan.Withheld); err != nil {
 		return err
 	}
+	withheldContext := make(map[string]d.Event, len(plan.WithheldContext))
+	for _, id := range plan.WithheldContext {
+		withheldContext[id] = plan.ContextEvents[id]
+	}
+	if err = saveD(c.out, "withheld-context.json", withheldContext); err != nil {
+		return err
+	}
 	fmt.Fprintf(w, "sources=%d tasks=%d evaluated=%d packets=%d\n", len(r.sources), len(plan.Keys), len(plan.Events), len(plan.Packets))
 	for i, b := range plan.Packets {
 		dir := filepath.Join(c.out, fmt.Sprint(i))

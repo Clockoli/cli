@@ -93,3 +93,20 @@ func TestLocalSanitizationFailureIsolatedByNativeTurn(t *testing.T) {
 		t.Fatal("independent turns blocked")
 	}
 }
+
+func TestUnsafeContextRetainsNativeIdentityWithoutBlockingCurrentTurn(t *testing.T) {
+	p, err := Prepare([]Event{
+		{Agent: "claude", Root: "one", Session: "one", Evidence: "past-native", Text: "[local sanitization failed]", Unsafe: true, At: 5},
+		{Agent: "claude", Root: "one", Session: "one", Evidence: "current-native", Text: "Complete the work", At: 20},
+	}, []Record{{Key: "task", Title: "Work", Start: 10, End: 100, Known: 10}}, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = p.IsolateUnsafe()
+	if err != nil || len(p.WithheldContext) != 1 || p.ContextEvents[p.WithheldContext[0]].Evidence != "past-native" {
+		t.Fatal("context provenance lost", err)
+	}
+	if len(p.Packets) != 1 || len(p.Packets[0].Sessions) != 1 || len(p.Packets[0].Sessions[0].Context) != 0 || len(p.Packets[0].Sessions[0].Evaluate) != 1 || !p.Packets[0].SafeForTransmission() {
+		t.Fatal("valid current turn blocked")
+	}
+}
