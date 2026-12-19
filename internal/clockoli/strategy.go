@@ -111,7 +111,11 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if err != nil || !end.After(start) {
 		return errors.New("invalid end")
 	}
-	r := retrospective{full: c.full, lo: start.AddDate(0, 0, -3).UTC(), start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
+	// Live classification requires the same available conversation ancestry as
+	// the validated retrospective request. The three-day lower bound remains
+	// for ordinary offline preparation and resource collection.
+	live := c.approve != "" || c.exe != "" || c.model != "" || c.ack
+	r := retrospective{full: c.full || live, lo: start.AddDate(0, 0, -3).UTC(), start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
 	seal, err := snapshotDigest(c.input)
 	if err != nil {
 		return err

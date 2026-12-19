@@ -105,7 +105,7 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 	if live {
 		mode = "live"
 		approved := strings.Split(c.approve, ",")
-		if c.replay != "" || c.full || !c.ack || c.model == "" || !filepath.IsAbs(c.exe) || len(approved) != len(plan.Packets) {
+		if c.replay != "" || !c.ack || c.model == "" || !filepath.IsAbs(c.exe) || len(approved) != len(plan.Packets) {
 			return ap.ErrConsentRequired
 		}
 		for i, p := range plan.Packets {
