@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 27
+const schemaVersion = 29
 
 type Options struct {
 	ConfigDir string
@@ -1260,6 +1260,34 @@ func (s *Store) migrate(ctx context.Context) error {
  FOREIGN KEY(source_id,operation_id) REFERENCES instruction_spans(source_id,operation_id) ON DELETE CASCADE);
  PRAGMA user_version=27`); e != nil {
 			return e
+		}
+	}
+	if v < 28 {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_decisions') WHERE name='semantic_state')").Scan(&present); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_decisions ADD COLUMN semantic_state TEXT NOT NULL DEFAULT 'legacy_unknown' CHECK(semantic_state IN ('legacy_unknown','assigned','unrelated','unresolved','awaiting_task','technical_failure'))`); e != nil {
+				return errors.New("activitystore: semantic state migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=28"); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+	}
+	if v < 29 {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name='semantic_state')").Scan(&present); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN semantic_state TEXT NOT NULL DEFAULT 'legacy_unknown' CHECK(semantic_state IN ('legacy_unknown','assigned','unrelated','unresolved','awaiting_task','technical_failure'))`); e != nil {
+				return errors.New("activitystore: semantic state migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=29"); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
 		}
 	}
 	var verifier string

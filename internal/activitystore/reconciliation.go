@@ -24,6 +24,7 @@ type ReconciliationDecision struct {
 	SourceCursor                                                   CursorState `json:"-"`
 	Category                                                       string      `json:"category"`
 	Outcome                                                        string      `json:"outcome"`
+	SemanticState                                                  string      `json:"semantic_state,omitempty"`
 	InvocationID                                                   string      `json:"-"` // Existing invocation ledger row; never duplicated per link.
 	InvocationContextID                                            string      `json:"-"` // Transient exact ledger context, not persisted in the decision.
 	OverrideContextID, OverrideChoiceID                            string      `json:"-"` // Transient manual-choice CAS; empty choice requires absence.
@@ -39,6 +40,7 @@ type ReconciliationCandidateSet struct {
 	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`
+	SemanticState                                                 string                   `json:"-"`
 	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
 
@@ -186,11 +188,20 @@ func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
 	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 1 || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
 		return errors.New("activitystore: invalid candidate set")
 	}
+	if p.SemanticState != "" && !oneOf(p.SemanticState, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
+		return errors.New("activitystore: invalid semantic state")
+	}
+	if len(p.Decisions) == 0 && oneOf(p.SemanticState, "assigned", "unrelated", "unresolved") || len(p.Decisions) > 0 && oneOf(p.SemanticState, "awaiting_task", "technical_failure") {
+		return errors.New("activitystore: semantic state conflicts with decisions")
+	}
 	seenID := make(map[string]bool, len(p.Decisions))
 	seenCandidate := make(map[string]bool, len(p.Decisions))
 	for _, d := range p.Decisions {
 		if !validReconciliation(d) || d.ScopeID != p.ScopeID || d.EvidenceID != p.EvidenceID || d.AlgorithmVersion != p.AlgorithmVersion || d.ModelID != p.ModelID || d.PromptVersion != p.PromptVersion || d.CandidateSetID != p.CandidateSetID || d.ContextID != p.ContextID || d.SourceID != p.SourceID || d.SourceCursor != p.SourceCursor || d.ScopeRevision != p.ScopeRevision || seenID[d.ID] || seenCandidate[d.CandidateID] {
 			return errors.New("activitystore: invalid candidate set decisions")
+		}
+		if p.SemanticState != "" && d.SemanticState != p.SemanticState {
+			return errors.New("activitystore: inconsistent semantic state")
 		}
 		seenID[d.ID] = true
 		seenCandidate[d.CandidateID] = true
@@ -215,6 +226,12 @@ func validReconciliation(d ReconciliationDecision) bool {
 		return false
 	}
 	if d.Outcome != "linked" && d.Outcome != "abstained" || d.Outcome == "abstained" && len(d.Links) != 0 || d.Outcome == "linked" && len(d.Links) == 0 {
+		return false
+	}
+	if d.SemanticState != "" && !oneOf(d.SemanticState, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
+		return false
+	}
+	if d.SemanticState == "assigned" && d.Outcome != "linked" && len(d.Links) != 0 || (d.SemanticState == "unrelated" || d.SemanticState == "unresolved") && d.Outcome != "abstained" {
 		return false
 	}
 	if d.InvocationID != "" && !digest(d.InvocationID) {
@@ -320,20 +337,24 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 			return ErrConflict
 		}
 		var version int64
-		var oldSet, oldContext string
+		var oldSet, oldContext, oldState string
 		var count int
 		var owner sql.NullString
 		var retired bool
-		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count,source_id,retired FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count, &owner, &retired)
+		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count,source_id,retired,semantic_state FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count, &owner, &retired, &oldState)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return errors.New("activitystore: candidate set read failed")
 		}
 		if owner.Valid && owner.String != publication.SourceID || retired && version != publication.ExpectedVersion {
 			return ErrConflict
 		}
-		sameSetVersion = !retired && version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions)
+		state := publication.SemanticState
+		if state == "" {
+			state = "legacy_unknown"
+		}
+		sameSetVersion = !retired && version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions) && oldState == state
 		if version != publication.ExpectedVersion {
-			if version != publication.ExpectedVersion+1 || oldSet != publication.CandidateSetID || oldContext != publication.ContextID || count != len(decisions) {
+			if version != publication.ExpectedVersion+1 || oldSet != publication.CandidateSetID || oldContext != publication.ContextID || count != len(decisions) || oldState != state {
 				return ErrConflict
 			}
 		} else if version == 0 {
@@ -483,7 +504,11 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 		if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion); err != nil {
 			return errors.New("activitystore: candidate set removal failed")
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count,source_id) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count,source_id=excluded.source_id,retired=0`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions), publication.SourceID); err != nil {
+		state := publication.SemanticState
+		if state == "" {
+			state = "legacy_unknown"
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count,source_id,semantic_state) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count,source_id=excluded.source_id,semantic_state=excluded.semantic_state,retired=0`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions), publication.SourceID, state); err != nil {
 			return errors.New("activitystore: candidate set version write failed")
 		}
 	}
@@ -510,7 +535,11 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 		if d.InvocationID != "" {
 			invocation = d.InvocationID
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_decisions(id,evidence_id,context_id,task_id,candidate_id,candidate_set_id,model_id,prompt_version,algorithm_version,task_revision,scope_id,scope_revision,source_id,source_generation,source_offset,source_fingerprint,source_status,source_size,source_identity,category,outcome,invocation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, d.ID, d.EvidenceID, d.ContextID, d.TaskID, d.CandidateID, d.CandidateSetID, d.ModelID, d.PromptVersion, d.AlgorithmVersion, d.TaskRevision, d.ScopeID, d.ScopeRevision, d.SourceID, d.SourceCursor.Generation, d.SourceCursor.Offset, d.SourceCursor.Fingerprint, d.SourceCursor.Status, d.SourceCursor.SourceSize, d.SourceCursor.SourceIdentity, d.Category, d.Outcome, invocation); err != nil {
+		state := d.SemanticState
+		if state == "" {
+			state = "legacy_unknown"
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_decisions(id,evidence_id,context_id,task_id,candidate_id,candidate_set_id,model_id,prompt_version,algorithm_version,task_revision,scope_id,scope_revision,source_id,source_generation,source_offset,source_fingerprint,source_status,source_size,source_identity,category,outcome,invocation_id,semantic_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, d.ID, d.EvidenceID, d.ContextID, d.TaskID, d.CandidateID, d.CandidateSetID, d.ModelID, d.PromptVersion, d.AlgorithmVersion, d.TaskRevision, d.ScopeID, d.ScopeRevision, d.SourceID, d.SourceCursor.Generation, d.SourceCursor.Offset, d.SourceCursor.Fingerprint, d.SourceCursor.Status, d.SourceCursor.SourceSize, d.SourceCursor.SourceIdentity, d.Category, d.Outcome, invocation, state); err != nil {
 			return ErrConflict
 		}
 		for _, v := range d.Links {
@@ -532,12 +561,62 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 	return nil
 }
 
-const reconciliationColumns = `d.id,d.evidence_id,d.context_id,d.task_id,d.candidate_id,d.candidate_set_id,d.model_id,d.prompt_version,d.algorithm_version,d.task_revision,d.scope_id,d.scope_revision,d.source_id,d.source_generation,d.source_offset,d.source_fingerprint,d.source_status,d.source_size,d.source_identity,d.category,d.outcome,d.invocation_id`
+const reconciliationColumns = `d.id,d.evidence_id,d.context_id,d.task_id,d.candidate_id,d.candidate_set_id,d.model_id,d.prompt_version,d.algorithm_version,d.task_revision,d.scope_id,d.scope_revision,d.source_id,d.source_generation,d.source_offset,d.source_fingerprint,d.source_status,d.source_size,d.source_identity,d.category,d.outcome,d.invocation_id,d.semantic_state`
+
+// ReconciliationSemanticState reads a durable instruction verdict without
+// inferring a semantic reason from older abstained candidate rows. An empty
+// result means that this context has not been evaluated.
+func (s *Store) ReconciliationSemanticState(ctx context.Context, scopeID, evidenceID, contextID string) (string, error) {
+	if !digest(scopeID) || !digest(evidenceID) || !digest(contextID) {
+		return "", errors.New("activitystore: invalid semantic state key")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT p.semantic_state FROM reconciliation_publications p JOIN observations o ON o.id=p.evidence_id AND o.source_id=p.source_id JOIN sources so ON so.source_id=p.source_id AND so.status='complete' JOIN time_scopes sc ON sc.id=p.scope_id AND sc.last_completeness='complete' WHERE p.scope_id=? AND p.evidence_id=? AND p.context_id=? AND p.retired=0`, scopeID, evidenceID, contextID)
+	if err != nil {
+		return "", err
+	}
+	state := ""
+	for rows.Next() {
+		var current string
+		if err := rows.Scan(&current); err != nil {
+			rows.Close()
+			return "", err
+		}
+		if state != "" && state != current {
+			rows.Close()
+			return "", ErrConflict
+		}
+		state = current
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || state != "" {
+		return state, err
+	}
+	// Pre-versioned historical decisions cannot recover unrelated versus
+	// unresolved. Their explicit legacy_unknown marker still distinguishes a
+	// prior decision from an instruction that has never been evaluated.
+	rows, err = s.db.QueryContext(ctx, `SELECT DISTINCT d.semantic_state FROM reconciliation_decisions d JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete' JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision WHERE d.scope_id=? AND d.evidence_id=? AND d.context_id=? AND NOT EXISTS (SELECT 1 FROM reconciliation_publications p WHERE p.scope_id=d.scope_id AND p.evidence_id=d.evidence_id AND p.algorithm_version=d.algorithm_version AND p.model_id=d.model_id AND p.prompt_version=d.prompt_version)`, scopeID, evidenceID, contextID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var current string
+		if err := rows.Scan(&current); err != nil {
+			return "", err
+		}
+		if state != "" && state != current {
+			return "", ErrConflict
+		}
+		state = current
+	}
+	return state, rows.Err()
+}
 
 func readReconciliationRow(rows *sql.Rows) (ReconciliationDecision, error) {
 	var d ReconciliationDecision
 	var invocation sql.NullString
-	err := rows.Scan(&d.ID, &d.EvidenceID, &d.ContextID, &d.TaskID, &d.CandidateID, &d.CandidateSetID, &d.ModelID, &d.PromptVersion, &d.AlgorithmVersion, &d.TaskRevision, &d.ScopeID, &d.ScopeRevision, &d.SourceID, &d.SourceCursor.Generation, &d.SourceCursor.Offset, &d.SourceCursor.Fingerprint, &d.SourceCursor.Status, &d.SourceCursor.SourceSize, &d.SourceCursor.SourceIdentity, &d.Category, &d.Outcome, &invocation)
+	err := rows.Scan(&d.ID, &d.EvidenceID, &d.ContextID, &d.TaskID, &d.CandidateID, &d.CandidateSetID, &d.ModelID, &d.PromptVersion, &d.AlgorithmVersion, &d.TaskRevision, &d.ScopeID, &d.ScopeRevision, &d.SourceID, &d.SourceCursor.Generation, &d.SourceCursor.Offset, &d.SourceCursor.Fingerprint, &d.SourceCursor.Status, &d.SourceCursor.SourceSize, &d.SourceCursor.SourceIdentity, &d.Category, &d.Outcome, &invocation, &d.SemanticState)
 	d.InvocationID = invocation.String
 	return d, err
 }
@@ -583,6 +662,9 @@ func reconciliationReplay(ctx context.Context, tx *sql.Tx, want ReconciliationDe
 	want.Links = nil
 	want.InvocationContextID = ""
 	want.OverrideContextID, want.OverrideChoiceID = "", ""
+	if want.SemanticState == "" {
+		want.SemanticState = "legacy_unknown"
+	}
 	if !reflect.DeepEqual(got, want) {
 		return false, ErrConflict
 	}

@@ -92,7 +92,7 @@ func TestPublicationOwnershipMigration(t *testing.T) {
 		`DROP INDEX idx_reconciliation_publication_source`,
 		`ALTER TABLE reconciliation_publications DROP COLUMN source_id`,
 		`ALTER TABLE reconciliation_publications DROP COLUMN retired`,
-		`INSERT INTO reconciliation_publications SELECT scope_id,'orphan',algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count FROM reconciliation_publications`,
+		`INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count) SELECT scope_id,'orphan',algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count FROM reconciliation_publications`,
 		`PRAGMA user_version=16`,
 	} {
 		if _, err := s.db.Exec(q); err != nil {

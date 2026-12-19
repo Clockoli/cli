@@ -43,6 +43,9 @@ func TestReconciliationCacheSurvivesNoopSourceUpdateButNotTextChange(t *testing.
 	if err := s.PublishReconciliationBatch(ctx, queue[0].ScopeID, []ReconciliationDecision{d}, 0); err != nil {
 		t.Fatal(err)
 	}
+	if state, err := s.ReconciliationSemanticState(ctx, d.ScopeID, d.EvidenceID, d.ContextID); err != nil || state != "legacy_unknown" {
+		t.Fatalf("historical abstention acquired a fabricated reason: %q %v", state, err)
+	}
 	if err := s.PublishReconciliationCandidateSet(ctx, candidateSetForTest(d, 0, d)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("unversioned legacy set silently adopted: %v", err)
 	}
