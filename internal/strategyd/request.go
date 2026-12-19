@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 )
 
 //go:embed prompt
@@ -115,6 +116,26 @@ func catalog(records []Record, start, end int64) ([]string, []byte, error) {
 	return keys, buf.Bytes(), nil
 }
 
+// PrepareChronological excludes metadata versions and time entries that were
+// unavailable at the processing point. Retrospective Prepare deliberately
+// retains its frozen completed-period semantics.
+func PrepareChronological(events []Event, records []Record, start, end, asOf int64) (Plan, error) {
+	if asOf < start {
+		return Plan{}, errors.New("processing point before period")
+	}
+	visible := make([]Record, 0, len(records))
+	for _, r := range records {
+		if r.Known > asOf || r.Start >= asOf {
+			continue
+		}
+		if r.End > asOf {
+			r.End = asOf
+		}
+		visible = append(visible, r)
+	}
+	return Prepare(events, visible, start, min(end, asOf))
+}
+
 func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	keys, body, err := catalog(records, start, end)
 	p := Plan{Keys: keys, Events: map[string]Event{}}
@@ -185,7 +206,9 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 		}
 		sort.SliceStable(s.Evaluate, func(i, j int) bool {
 			a, b := s.Evaluate[i], s.Evaluate[j]
-			return a.At < b.At || a.At == b.At && a.ID < b.ID
+			ai, _ := strconv.Atoi(a.ID[1:])
+			bi, _ := strconv.Atoi(b.ID[1:])
+			return a.At < b.At || a.At == b.At && ai < bi
 		})
 		sessions = append(sessions, *s)
 	}
