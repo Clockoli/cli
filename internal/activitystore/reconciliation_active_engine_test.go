@@ -47,6 +47,9 @@ func TestSemanticEngineActivationTransfersResourcesWithoutDeletingHistory(t *tes
 	if err := s.PublishReconciliationCandidateSet(ctx, old); err != nil {
 		t.Fatal(err)
 	}
+	if snapshot, ok, err := s.ReadReconciliationCaseSnapshot(ctx, scope, old.EvidenceID, old.AlgorithmVersion, old.ModelID, old.PromptVersion); err != nil || !ok || snapshot.Version != 1 || snapshot.ContextID != old.ContextID || snapshot.State != "assigned" || snapshot.Retired {
+		t.Fatalf("native case cache: %+v, %t, %v", snapshot, ok, err)
+	}
 	linked := func(want string) {
 		t.Helper()
 		rows, e := s.db.QueryContext(ctx, `SELECT task_id FROM (`+currentWorkLinks+`) WHERE scope_id=?`, scope)

@@ -73,6 +73,32 @@ type ReconciliationPublication struct {
 	Version    int64  `json:"-"`
 }
 
+// ReconciliationCaseSnapshot is a durable per-instruction cache key. It does
+// not expose text, task choices or a packet-local Q/S identity.
+type ReconciliationCaseSnapshot struct {
+	Version   int64  `json:"-"`
+	ContextID string `json:"-"`
+	State     string `json:"-"`
+	Retired   bool   `json:"-"`
+}
+
+func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evidenceID, algorithm, model, prompt string) (ReconciliationCaseSnapshot, bool, error) {
+	var v ReconciliationCaseSnapshot
+	if !digest(scopeID) || !digest(evidenceID) || !validLabel(algorithm) || !validLabel(model) || !validLabel(prompt) {
+		return v, false, errors.New("activitystore: invalid reconciliation case key")
+	}
+	var retired int
+	err := s.db.QueryRowContext(ctx, `SELECT version,context_id,semantic_state,retired FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, scopeID, evidenceID, algorithm, model, prompt).Scan(&v.Version, &v.ContextID, &v.State, &retired)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v, false, nil
+	}
+	if err != nil || !digest(v.ContextID) || !oneOf(v.State, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
+		return ReconciliationCaseSnapshot{}, false, errors.New("activitystore: reconciliation case read failed")
+	}
+	v.Retired = retired != 0
+	return v, true, nil
+}
+
 // ListCurrentReconciliationPublications returns all versioned publications for
 // live evidence owned by the exact complete source and complete time scope.
 // It reads in a single snapshot, pages by evidence ID, and fails (without a

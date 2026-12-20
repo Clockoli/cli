@@ -154,6 +154,7 @@ type ReconciliationDecision struct {
 	SourceCursor                                                   CursorState `json:"-"`
 	Category                                                       string      `json:"category"`
 	Outcome                                                        string      `json:"outcome"`
+	SemanticState                                                  string      `json:"semantic_state,omitempty"`
 	InvocationID                                                   string      `json:"-"`
 	InvocationContextID                                            string      `json:"-"`
 	OverrideContextID, OverrideChoiceID                            string      `json:"-"`
@@ -180,6 +181,12 @@ type ReconciliationCandidateSet struct {
 	Activate                                                      bool                     `json:"-"`
 	ActiveFromAlgorithm, ActiveFromModel, ActiveFromPrompt        string                   `json:"-"`
 	Decisions                                                     []ReconciliationDecision `json:"-"`
+}
+type ReconciliationCaseSnapshot struct {
+	Version   int64  `json:"-"`
+	ContextID string `json:"-"`
+	State     string `json:"-"`
+	Retired   bool   `json:"-"`
 }
 type ReconciliationCursor struct {
 	ScopeID       string `json:"-"`
@@ -214,6 +221,9 @@ func (*Store) PublishReconciliationCandidateSets(context.Context, []Reconciliati
 }
 func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
 	return 0, errUnsupported
+}
+func (*Store) ReadReconciliationCaseSnapshot(context.Context, string, string, string, string, string) (ReconciliationCaseSnapshot, bool, error) {
+	return ReconciliationCaseSnapshot{}, false, errUnsupported
 }
 
 type ReconciliationPublication struct {
