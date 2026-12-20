@@ -438,7 +438,9 @@ func TestWindowCarriesOnlyVerifiedUnchangedMessages(t *testing.T) {
 				t.Fatal(err)
 			}
 			d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+			d.SemanticState = "assigned"
 			p.Decisions = []ReconciliationDecision{d}
+			p.SemanticState, p.Activate = "assigned", true
 			if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
 				t.Fatal(e)
 			}
@@ -481,6 +483,13 @@ func TestWindowCarriesOnlyVerifiedUnchangedMessages(t *testing.T) {
 			}
 			if want := tc == "unchanged" || tc == "otherWindow"; (len(m) == 1) != want {
 				t.Fatalf("links %d want linked=%t", len(m), want)
+			}
+			var active int
+			if e := s.db.QueryRowContext(ctx, `SELECT count(*) FROM reconciliation_active_engines WHERE scope_id=? AND evidence_id=?`, p.ScopeID, p.EvidenceID).Scan(&active); e != nil {
+				t.Fatal(e)
+			}
+			if want := tc == "unchanged" || tc == "otherWindow"; (active == 1) != want {
+				t.Fatalf("active engine %d want preserved=%t", active, want)
 			}
 		})
 	}

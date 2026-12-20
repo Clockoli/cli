@@ -29,6 +29,12 @@ func retainWindowDecisions(ctx context.Context, tx *sql.Tx, id string, lo, hi in
 	if err != nil {
 		return err
 	}
+	_, err = tx.ExecContext(ctx, `CREATE TEMP TABLE unchanged_active AS SELECT DISTINCT a.* FROM reconciliation_active_engines a
+ JOIN unchanged_cases d ON d.scope_id=a.scope_id AND d.evidence_id=a.evidence_id
+ AND d.algorithm_version=a.algorithm_version AND d.model_id=a.model_id AND d.prompt_version=a.prompt_version`)
+	if err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `CREATE TEMP TABLE unchanged_links AS SELECT l.* FROM unchanged_cases d JOIN reconciliation_links l ON l.decision_id=d.id`)
 	return err
 }
@@ -41,7 +47,8 @@ func restoreWindowDecisions(ctx context.Context, tx *sql.Tx, id string, lo, hi i
 		return err
 	}
 	for _, q := range []string{`INSERT INTO reconciliation_decisions SELECT * FROM unchanged_cases`, `INSERT INTO reconciliation_links SELECT * FROM unchanged_links`,
-		`DROP TABLE unchanged_links`, `DROP TABLE unchanged_cases`} {
+		`INSERT OR IGNORE INTO reconciliation_active_engines SELECT * FROM unchanged_active`,
+		`DROP TABLE unchanged_active`, `DROP TABLE unchanged_links`, `DROP TABLE unchanged_cases`} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
 			return err
 		}
