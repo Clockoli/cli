@@ -14,8 +14,9 @@ import (
 )
 
 type inertStrategyRunner struct {
-	calls int
-	fail  error
+	calls    int
+	fail     error
+	response []byte
 }
 
 func (r *inertStrategyRunner) RunStructured(context.Context, ap.BatchRequest, []byte) (ap.StructuredResult, error) {
@@ -24,6 +25,9 @@ func (r *inertStrategyRunner) RunStructured(context.Context, ap.BatchRequest, []
 		return ap.StructuredResult{}, r.fail
 	}
 	response := []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[]}]}`)
+	if r.response != nil {
+		response = r.response
+	}
 	// Build the stream from the exact response; whitespace is significant.
 	quoted, _ := json.Marshal(string(response))
 	events := []byte(`{"type":"thread.started"}` + "\n" + `{"type":"turn.started"}` + "\n" + `{"type":"item.completed","item":{"type":"agent_message","text":` + string(quoted) + `}}` + "\n" + `{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}`)
@@ -74,5 +78,19 @@ func TestStrategyAttemptRecoveryAvoidsRepeatedInference(t *testing.T) {
 	}
 	if _, found, err := strategyRecoverCase(other, evidence, contextID, "synthetic-model"); !found || err == nil {
 		t.Fatalf("uncertain call was retried or forgotten: %t %v", found, err)
+	}
+	invalid, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := &inertStrategyRunner{response: []byte(`{"sessions":[{"id":"unknown","primary":"T1","exceptions":[]}]}`)}
+	if _, err := strategyRunPacket(context.Background(), bad, "synthetic-model", invalid, plan.Packets[0], plan.Events, selection); err == nil || bad.calls != 1 {
+		t.Fatalf("invalid response was accepted: %d %v", bad.calls, err)
+	}
+	base := filepath.Join(invalid, "strategy-d-attempts", sumD(plan.Packets[0].Request()))
+	for _, name := range []string{"failed-response", "failed-events.jsonl", "failed-usage.json", "failure.json"} {
+		if info, err := os.Stat(filepath.Join(base, name)); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("missing invalid-response provenance %s: %v", name, err)
+		}
 	}
 }

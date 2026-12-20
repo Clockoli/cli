@@ -47,6 +47,15 @@ func strategyWriteOnce(path string, raw []byte) error {
 	}
 	if err != nil {
 		_ = os.Remove(path)
+		return err
+	}
+	parent, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	err = privatefs.SyncDirectory(parent)
+	if closeErr := parent.Close(); err == nil {
+		err = closeErr
 	}
 	return err
 }
@@ -187,6 +196,17 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 	}
 	owners, err := packet.Validate(response)
 	if err != nil {
+		// The provider may have completed and billed this invocation even
+		// though the answer cannot be applied. Preserve its native receipt;
+		// never silently retry an invalid or partial semantic answer.
+		for _, name := range []string{"response", "events.jsonl"} {
+			if body := files[name]; len(body) != 0 {
+				_ = strategyWriteOnce(filepath.Join(dir, "failed-"+name), body)
+			}
+		}
+		usage, _ := json.Marshal(rc.Usage)
+		_ = strategyWriteOnce(filepath.Join(dir, "failed-usage.json"), usage)
+		_ = strategyWriteOnce(filepath.Join(dir, "failure.json"), []byte("\"response_invalid\"\n"))
 		return nil, err
 	}
 	rc.Checksums["cases.json"] = sumD(caseRaw)
