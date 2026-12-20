@@ -29,7 +29,7 @@ func TestExtractUsesFrozenProjectionWithoutOutputDatabase(t *testing.T) {
 	}
 	inventory := map[string]Entry{"C1": {Agent: "codex", SourcePath: path, NativeSessionID: "native"}}
 	got, err := Extract(context.Background(), ExtractConfig{Sources: inventory, IdentityKey: key, CohortStartUTC: "2026-12-01T00:00:00.000Z", CutoffUTC: "2026-12-02T00:00:00.000Z"})
-	if err != nil || len(got.Sources) != 1 || len(got.Segments) != 2 || got.Segments[1].Request != "Continue" {
+	if err != nil || len(got.Sources) != 1 || len(got.Segments) != 2 || got.Segments[1].Request != "Continue" || got.Segments[1].NativeText != "Continue" || got.Segments[1].Offset <= got.Segments[0].Offset {
 		t.Fatalf("extraction: %+v, %v", got.Result, err)
 	}
 	mapPath := filepath.Join(dir, "sources.json")

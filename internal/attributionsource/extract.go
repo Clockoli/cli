@@ -30,6 +30,8 @@ type ExtractedSegment struct {
 	Inherited                                                bool
 }
 
+func (ExtractedSegment) MarshalJSON() ([]byte, error) { return nil, errors.New("local evidence") }
+
 type Extraction struct {
 	Result   Result
 	Sources  []ExtractedSource
