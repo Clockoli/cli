@@ -54,3 +54,14 @@ func TestUnrepresentableInstructionIsExplicitlyWithheld(t *testing.T) {
 		t.Fatalf("isolation failed: withheld=%v kept=%v", plan.Withheld, kept)
 	}
 }
+
+func TestWithheldIdentityIsNotDuplicatedWithoutPackets(t *testing.T) {
+	p := Plan{
+		Events:   map[string]Event{"Q1": {Evidence: "one", Text: "PRIVATE-CONTENT", Unsafe: true}},
+		Withheld: []string{"Q1"},
+	}
+	got, err := p.IsolateUnsafe()
+	if err != nil || len(got.Withheld) != 1 {
+		t.Fatalf("duplicate withheld identity: %v %v", got.Withheld, err)
+	}
+}

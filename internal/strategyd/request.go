@@ -174,17 +174,25 @@ func reduceOversized(tasks []byte, sessions []Session, limit int, p *Plan) []Ses
 // logical conversations. It never converts a failed safety check into consent.
 func (p Plan) IsolateUnsafe() (Plan, error) {
 	if len(p.Packets) == 0 {
+		withheld := make(map[string]bool, len(p.Withheld))
+		for _, id := range p.Withheld {
+			withheld[id] = true
+		}
 		for i := 1; i <= len(p.Events); i++ {
 			id := fmt.Sprint("Q", i)
 			e := p.Events[id]
-			if e.Unsafe || !safeText(e.Text) {
+			if !withheld[id] && (e.Unsafe || !safeText(e.Text)) {
 				p.Withheld = append(p.Withheld, id)
 			}
+		}
+		withheldContext := make(map[string]bool, len(p.WithheldContext))
+		for _, id := range p.WithheldContext {
+			withheldContext[id] = true
 		}
 		for i := 1; i <= len(p.ContextEvents); i++ {
 			id := fmt.Sprint("H", i)
 			e := p.ContextEvents[id]
-			if e.Unsafe || !safeText(e.Text) {
+			if !withheldContext[id] && (e.Unsafe || !safeText(e.Text)) {
 				p.WithheldContext = append(p.WithheldContext, id)
 			}
 		}
