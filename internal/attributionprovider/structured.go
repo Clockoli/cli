@@ -42,7 +42,9 @@ func (p Provider) RunStructured(ctx context.Context, r BatchRequest, schema []by
 		result = parsed
 		return result.Usage, nil
 	})
-	result.Usage = usage
+	if err == nil {
+		result.Usage = usage
+	}
 	return result, err
 }
 

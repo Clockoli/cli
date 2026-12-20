@@ -45,3 +45,18 @@ func TestStructuredInvalidOutputKeepsBoundedLocalEvidence(t *testing.T) {
 		t.Fatalf("invalid output was not isolated: %v %+v", err, r.Usage)
 	}
 }
+
+func TestStructuredNonzeroExitCannotBecomeSuccess(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("Unix shell fixture")
+	}
+	exe := filepath.Join(t.TempDir(), "inert-provider")
+	script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\"}' '{\"type\":\"turn.started\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{}\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}'\nexit 3\n"
+	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := (Provider{Executable: exe, Model: "synthetic-model"}).RunStructured(t.Context(), BatchRequest{Consent: true, Prompt: []byte("DATA:\n{}")}, []byte(`{"type":"object"}`))
+	if !errors.Is(err, ErrFailed) || len(r.Events) == 0 || r.Usage.InputTokens != 3 {
+		t.Fatalf("nonzero exit accepted or receipt lost: %v %+v", err, r.Usage)
+	}
+}

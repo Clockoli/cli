@@ -95,7 +95,12 @@ func liveD(ctx context.Context, runner ap.StructuredRunner, p d.Packet, model st
 	result, err := runner.RunStructured(ctx, ap.BatchRequest{Prompt: req, Consent: true, Timeout: 2 * time.Minute}, []byte(d.Schema))
 	if err != nil {
 		if len(result.Events) != 0 {
-			return rc, nil, map[string][]byte{"failed-events.jsonl": result.Events}, err
+			files := map[string][]byte{"failed-events.jsonl": result.Events}
+			if len(result.Response) != 0 {
+				usage, _ := json.Marshal(map[string]any{"input_tokens": result.Usage.InputTokens, "cached_input_tokens": result.Usage.CachedInputTokens, "output_tokens": result.Usage.OutputTokens})
+				files["failed-usage.json"] = usage
+			}
+			return rc, nil, files, err
 		}
 		return rc, nil, nil, err
 	}

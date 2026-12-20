@@ -391,6 +391,14 @@ func (p Provider) invoke(ctx context.Context, r BatchRequest, schemaBytes []byte
 	command.Stdout = out
 	start := time.Now()
 	err = runSandbox(command)
+	// A process may emit a complete or partial receipt before a nonzero exit,
+	// timeout, or interruption. Let structured callers retain bounded local
+	// evidence, but never turn such an invocation into a successful decision.
+	if err != nil || ctx.Err() != nil || runctx.Err() != nil {
+		if !out.overflow && out.b.Len() != 0 {
+			_, _ = decode(out.b.Bytes())
+		}
+	}
 	if ctx.Err() != nil {
 		return BatchResult{}, ctx.Err()
 	}
