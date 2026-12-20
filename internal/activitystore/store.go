@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 29
+const schemaVersion = 30
 
 type Options struct {
 	ConfigDir string
@@ -1288,6 +1288,18 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=29"); e != nil {
 			return errors.New("activitystore: semantic state migration failed")
+		}
+	}
+	if v < 30 {
+		// A new semantic engine can take ownership of one instruction without
+		// deleting historical decisions or temporarily counting both engines.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS reconciliation_active_engines(
+ scope_id TEXT NOT NULL REFERENCES time_scopes(id) ON DELETE CASCADE,
+ evidence_id TEXT NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
+ algorithm_version TEXT NOT NULL,model_id TEXT NOT NULL,prompt_version TEXT NOT NULL,
+ PRIMARY KEY(scope_id,evidence_id));
+ PRAGMA user_version=30`); e != nil {
+			return errors.New("activitystore: semantic engine migration failed")
 		}
 	}
 	var verifier string

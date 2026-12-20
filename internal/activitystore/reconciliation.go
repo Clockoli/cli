@@ -41,6 +41,8 @@ type ReconciliationCandidateSet struct {
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`
 	SemanticState                                                 string                   `json:"-"`
+	Activate                                                      bool                     `json:"-"`
+	ActiveFromAlgorithm, ActiveFromModel, ActiveFromPrompt        string                   `json:"-"`
 	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
 
@@ -177,6 +179,25 @@ func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []R
 		if err := s.publishReconciliationBatchTx(ctx, tx, p.ScopeID, p.Decisions, 0, true, p); err != nil {
 			return err
 		}
+		if p.Activate {
+			var oldAlgorithm, oldModel, oldPrompt string
+			err := tx.QueryRowContext(ctx, `SELECT algorithm_version,model_id,prompt_version FROM reconciliation_active_engines WHERE scope_id=? AND evidence_id=?`, p.ScopeID, p.EvidenceID).Scan(&oldAlgorithm, &oldModel, &oldPrompt)
+			if errors.Is(err, sql.ErrNoRows) {
+				if p.ActiveFromAlgorithm != "" {
+					return ErrConflict
+				}
+				_, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_active_engines(scope_id,evidence_id,algorithm_version,model_id,prompt_version) VALUES(?,?,?,?,?)`, p.ScopeID, p.EvidenceID, p.AlgorithmVersion, p.ModelID, p.PromptVersion)
+			} else if err == nil && oldAlgorithm == p.AlgorithmVersion && oldModel == p.ModelID && oldPrompt == p.PromptVersion {
+				continue // exact activation retry
+			} else if err == nil && oldAlgorithm == p.ActiveFromAlgorithm && oldModel == p.ActiveFromModel && oldPrompt == p.ActiveFromPrompt {
+				_, err = tx.ExecContext(ctx, `UPDATE reconciliation_active_engines SET algorithm_version=?,model_id=?,prompt_version=? WHERE scope_id=? AND evidence_id=?`, p.AlgorithmVersion, p.ModelID, p.PromptVersion, p.ScopeID, p.EvidenceID)
+			} else {
+				return ErrConflict
+			}
+			if err != nil {
+				return errors.New("activitystore: semantic engine activation failed")
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return errors.New("activitystore: reconciliation commit failed")
@@ -190,6 +211,9 @@ func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
 	}
 	if p.SemanticState != "" && !oneOf(p.SemanticState, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
 		return errors.New("activitystore: invalid semantic state")
+	}
+	if p.Activate && p.SemanticState == "" || p.ActiveFromAlgorithm != "" && (!validLabel(p.ActiveFromAlgorithm) || !validLabel(p.ActiveFromModel) || !validLabel(p.ActiveFromPrompt)) || p.ActiveFromAlgorithm == "" && (p.ActiveFromModel != "" || p.ActiveFromPrompt != "") || !p.Activate && p.ActiveFromAlgorithm != "" {
+		return errors.New("activitystore: invalid semantic engine activation")
 	}
 	if len(p.Decisions) == 0 && oneOf(p.SemanticState, "assigned", "unrelated", "unresolved") || len(p.Decisions) > 0 && oneOf(p.SemanticState, "awaiting_task", "technical_failure") {
 		return errors.New("activitystore: semantic state conflicts with decisions")
@@ -701,7 +725,7 @@ func (s *Store) ListReconciliationDecisions(ctx context.Context, scopeID string,
 		return nil, false, errors.New("activitystore: reconciliation begin failed")
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT `+reconciliationColumns+` FROM reconciliation_decisions d JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete' JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id WHERE d.scope_id=? AND so.status='complete' AND EXISTS (SELECT 1 FROM `+authorizedTaskIDs+` te WHERE te.scope_id=d.scope_id AND te.task_id=d.task_id) AND NOT EXISTS (SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id AND NOT EXISTS (SELECT 1 FROM attribution_tasks lt JOIN `+authorizedTaskIDs+` te ON te.task_id=lt.id AND te.scope_id=d.scope_id WHERE lt.id=l.task_id AND lt.revision=l.task_revision)) ORDER BY d.rowid LIMIT ?`, scopeID, n+1)
+	rows, err := tx.QueryContext(ctx, `SELECT `+reconciliationColumns+` FROM reconciliation_decisions d JOIN attribution_tasks t ON t.id=d.task_id AND t.revision=d.task_revision JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete' JOIN sources so ON so.source_id=d.source_id AND so.generation=d.source_generation AND so.offset=d.source_offset AND so.fingerprint=d.source_fingerprint AND so.status=d.source_status AND so.source_size=d.source_size AND so.source_identity=d.source_identity JOIN observations o ON o.id=d.evidence_id AND o.source_id=d.source_id WHERE d.scope_id=? AND so.status='complete' AND NOT EXISTS (SELECT 1 FROM reconciliation_active_engines a WHERE a.scope_id=d.scope_id AND a.evidence_id=d.evidence_id AND (a.algorithm_version<>d.algorithm_version OR a.model_id<>d.model_id OR a.prompt_version<>d.prompt_version)) AND EXISTS (SELECT 1 FROM `+authorizedTaskIDs+` te WHERE te.scope_id=d.scope_id AND te.task_id=d.task_id) AND NOT EXISTS (SELECT 1 FROM reconciliation_links l WHERE l.decision_id=d.id AND NOT EXISTS (SELECT 1 FROM attribution_tasks lt JOIN `+authorizedTaskIDs+` te ON te.task_id=lt.id AND te.scope_id=d.scope_id WHERE lt.id=l.task_id AND lt.revision=l.task_revision)) ORDER BY d.rowid LIMIT ?`, scopeID, n+1)
 	if err != nil {
 		return nil, false, errors.New("activitystore: reconciliation read failed")
 	}

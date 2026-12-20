@@ -176,6 +176,9 @@ type ReconciliationCandidateSet struct {
 	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`
+	SemanticState                                                 string                   `json:"-"`
+	Activate                                                      bool                     `json:"-"`
+	ActiveFromAlgorithm, ActiveFromModel, ActiveFromPrompt        string                   `json:"-"`
 	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
 type ReconciliationCursor struct {

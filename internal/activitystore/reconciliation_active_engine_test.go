@@ -1,0 +1,123 @@
+//go:build (!freebsd && !openbsd && !netbsd && !dragonfly) || (freebsd && (amd64 || arm64)) || (openbsd && (amd64 || arm64))
+
+package activitystore
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Clockoli/cli/internal/clockolitime"
+)
+
+func TestSemanticEngineActivationTransfersResourcesWithoutDeletingHistory(t *testing.T) {
+	s, opts, source := fixture(t)
+	ctx := context.Background()
+	b := batch(source)
+	b.Observations[0].Role = "user"
+	if err := s.Apply(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	a := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1MD", "https://github.com/org/repo/issues/1", 100, 200)
+	c := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1ME", "https://github.com/org/repo/issues/2", 100, 200)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, a, c)); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.ListTimeInvalidations(ctx, 10)
+	if err != nil || len(q) == 0 {
+		t.Fatal(err)
+	}
+	scope := q[0].ScopeID
+	cursor, _, err := s.Cursor(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeSet := func(record clockolitime.Record, algorithm string) ReconciliationCandidateSet {
+		task := s.ScopedID("clockoli-time-task", scope, record.TaskKind, record.TaskID)
+		if _, e := s.UpsertAttributionTask(ctx, AttributionTask{ID: task, Text: "synthetic task"}, 0); e != nil {
+			t.Fatal(e)
+		}
+		contextID := s.ScopedID("context", algorithm)
+		setID := s.ScopedID("set", algorithm)
+		d := ReconciliationDecision{ID: s.ScopedID("decision", algorithm), EvidenceID: b.Observations[0].ID, ContextID: contextID, TaskID: task, CandidateID: s.ScopedID("candidate", algorithm), CandidateSetID: setID, ModelID: "test", PromptVersion: "session-d", AlgorithmVersion: algorithm, TaskRevision: 1, ScopeID: scope, ScopeRevision: 1, SourceID: source, SourceCursor: cursor, Category: "semantic", Outcome: "linked", SemanticState: "assigned", Links: []string{task}}
+		return ReconciliationCandidateSet{ScopeID: scope, EvidenceID: d.EvidenceID, AlgorithmVersion: algorithm, ModelID: d.ModelID, PromptVersion: d.PromptVersion, CandidateSetID: setID, ContextID: contextID, SourceID: source, SourceCursor: cursor, ScopeRevision: 1, SemanticState: "assigned", Decisions: []ReconciliationDecision{d}}
+	}
+	old := makeSet(a, "old-mvp")
+	next := makeSet(c, "strategy-d")
+	if err := s.PublishReconciliationCandidateSet(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	linked := func(want string) {
+		t.Helper()
+		rows, e := s.db.QueryContext(ctx, `SELECT task_id FROM (`+currentWorkLinks+`) WHERE scope_id=?`, scope)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer rows.Close()
+		var got []string
+		for rows.Next() {
+			var id string
+			if e = rows.Scan(&id); e != nil {
+				t.Fatal(e)
+			}
+			got = append(got, id)
+		}
+		if e = rows.Err(); e != nil || len(got) != 1 || got[0] != want {
+			t.Fatalf("active resources: %+v, %v", got, e)
+		}
+	}
+	linked(old.Decisions[0].TaskID)
+	next.Activate = true
+	if err := s.PublishReconciliationCandidateSet(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	linked(next.Decisions[0].TaskID)
+	old.Activate = true
+	if err := s.PublishReconciliationCandidateSet(ctx, old); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale replay reversed engine: %v", err)
+	}
+	linked(next.Decisions[0].TaskID)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	linked(next.Decisions[0].TaskID)
+	old.ActiveFromAlgorithm, old.ActiveFromModel, old.ActiveFromPrompt = next.AlgorithmVersion, next.ModelID, next.PromptVersion
+	if err := s.PublishReconciliationCandidateSet(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	linked(old.Decisions[0].TaskID)
+}
+
+func TestSemanticEngineMigrationPreservesExistingDecisions(t *testing.T) {
+	s, opts, source := fixture(t)
+	ctx := context.Background()
+	if err := s.Apply(ctx, batch(source)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE reconciliation_active_engines; PRAGMA user_version=29`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var version, observations int
+	if err := reopened.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM observations`).Scan(&observations); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion || observations != 1 {
+		t.Fatalf("upgrade changed existing activity: version %d, observations %d", version, observations)
+	}
+}

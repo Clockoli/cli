@@ -22,6 +22,8 @@ const linkOwnership = `
  JOIN reconciliation_publications p ON p.scope_id=d.scope_id AND p.source_id=d.source_id AND p.evidence_id=d.evidence_id
  AND p.algorithm_version=d.algorithm_version AND p.model_id=d.model_id AND p.prompt_version=d.prompt_version
  AND p.context_id=d.context_id AND p.candidate_set_id=d.candidate_set_id AND p.retired=0
+ AND NOT EXISTS(SELECT 1 FROM reconciliation_active_engines a WHERE a.scope_id=d.scope_id AND a.evidence_id=d.evidence_id
+   AND (a.algorithm_version<>d.algorithm_version OR a.model_id<>d.model_id OR a.prompt_version<>d.prompt_version))
  JOIN sources s ON s.source_id=d.source_id AND s.status='complete' AND s.generation=d.source_generation
  AND s.source_identity=d.source_identity`
 const exactLinkSource = ` AND s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size`
