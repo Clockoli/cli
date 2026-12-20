@@ -196,6 +196,7 @@ func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
 	}
 	seenID := make(map[string]bool, len(p.Decisions))
 	seenCandidate := make(map[string]bool, len(p.Decisions))
+	linked := 0
 	for _, d := range p.Decisions {
 		if !validReconciliation(d) || d.ScopeID != p.ScopeID || d.EvidenceID != p.EvidenceID || d.AlgorithmVersion != p.AlgorithmVersion || d.ModelID != p.ModelID || d.PromptVersion != p.PromptVersion || d.CandidateSetID != p.CandidateSetID || d.ContextID != p.ContextID || d.SourceID != p.SourceID || d.SourceCursor != p.SourceCursor || d.ScopeRevision != p.ScopeRevision || seenID[d.ID] || seenCandidate[d.CandidateID] {
 			return errors.New("activitystore: invalid candidate set decisions")
@@ -203,8 +204,14 @@ func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
 		if p.SemanticState != "" && d.SemanticState != p.SemanticState {
 			return errors.New("activitystore: inconsistent semantic state")
 		}
+		if d.Outcome == "linked" {
+			linked++
+		}
 		seenID[d.ID] = true
 		seenCandidate[d.CandidateID] = true
+	}
+	if p.SemanticState == "assigned" && linked == 0 || oneOf(p.SemanticState, "unrelated", "unresolved", "awaiting_task", "technical_failure") && linked != 0 {
+		return errors.New("activitystore: semantic state conflicts with links")
 	}
 	return nil
 }
@@ -231,7 +238,7 @@ func validReconciliation(d ReconciliationDecision) bool {
 	if d.SemanticState != "" && !oneOf(d.SemanticState, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
 		return false
 	}
-	if d.SemanticState == "assigned" && d.Outcome != "linked" && len(d.Links) != 0 || (d.SemanticState == "unrelated" || d.SemanticState == "unresolved") && d.Outcome != "abstained" {
+	if oneOf(d.SemanticState, "unrelated", "unresolved", "awaiting_task", "technical_failure") && d.Outcome != "abstained" {
 		return false
 	}
 	if d.InvocationID != "" && !digest(d.InvocationID) {
