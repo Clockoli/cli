@@ -122,7 +122,9 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if c.full {
 		contextLo = time.Unix(0, 0).UTC()
 	}
-	r := retrospective{full: c.full, lo: start.AddDate(0, 0, -3).UTC(), contextLo: contextLo, start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
+	// These two projection switches reproduce the historical retrospective
+	// wires. Context depth, report bounds and data availability remain separate.
+	r := retrospective{cleanEvaluatedIDs: !c.full, rawHermesPreperiod: c.full, lo: start.AddDate(0, 0, -3).UTC(), contextLo: contextLo, start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
 	seal, err := snapshotDigest(c.input)
 	if err != nil {
 		return err

@@ -26,7 +26,8 @@ import (
 )
 
 type retrospective struct {
-	full                      bool
+	cleanEvaluatedIDs         bool
+	rawHermesPreperiod        bool
 	store                     *activitystore.Store
 	lo, contextLo, start, end time.Time
 	sources                   []ai.LocalActivitySource
@@ -80,7 +81,7 @@ func (r *retrospective) add(ctx context.Context, e d.Event, steer bool) error {
 			return nil
 		}
 		e.Text = d.Normalize(e.Text, e.Agent, raw)
-		if !r.full {
+		if r.cleanEvaluatedIDs {
 			e.Text = d.Clean(e.Text)
 		}
 	}
@@ -225,7 +226,7 @@ func (r *retrospective) sqlite(ctx context.Context, src ai.LocalActivitySource, 
 		if t.UID != "" {
 			t.Evidence = r.store.ScopedID("observation", id, "uid:"+t.UID, "user", fmt.Sprint(t.At))
 		}
-		if r.full && t.At < r.start.UnixMilli() {
+		if r.rawHermesPreperiod && t.At < r.start.UnixMilli() {
 			t.Text = d.Clean(t.Text)
 			r.events = append(r.events, t.Event)
 			continue

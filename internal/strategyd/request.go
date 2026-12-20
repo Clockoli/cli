@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -225,10 +226,16 @@ func (p Plan) IsolateUnsafe() (Plan, error) {
 			clean.Context = make([]Turn, 0, len(session.Context))
 			clean.Evaluate = make([]Turn, 0, len(session.Evaluate))
 			for _, turn := range session.Context {
-				if !p.ContextEvents[turn.ID].Unsafe && safeText(turn.Text) {
+				event, found := p.ContextEvents[turn.ID]
+				if strings.HasPrefix(turn.ID, "HQ") {
+					event, found = p.Events[strings.TrimPrefix(turn.ID, "H")]
+				}
+				if found && !event.Unsafe && safeText(turn.Text) {
 					clean.Context = append(clean.Context, turn)
 				} else {
-					p.WithheldContext = append(p.WithheldContext, turn.ID)
+					if !strings.HasPrefix(turn.ID, "HQ") {
+						p.WithheldContext = append(p.WithheldContext, turn.ID)
+					}
 				}
 			}
 			for _, turn := range session.Evaluate {
@@ -424,6 +431,26 @@ func pack(tasks []byte, sessions []Session, limit int) ([]Packet, error) {
 	var result []Packet
 	current := Packet{Tasks: tasks}
 	fits := func(s Session) bool { return len(encode(Packet{tasks, []Session{s}})) <= limit }
+	// Split sessions carry at most two adjacent earlier user turns and spend
+	// at most a quarter of the packet on repeated context. A complete session
+	// still takes the original path above, preserving its exact wire bytes.
+	context := func(history []Turn) []Turn {
+		budget := min(limit/4, 32<<10)
+		var selected []Turn
+		used := 0
+		for i := len(history) - 1; i >= 0 && len(selected) < 2; i-- {
+			cost := len(encode(history[i])) + 1
+			if used+cost > budget {
+				break
+			}
+			selected = append(selected, history[i])
+			used += cost
+		}
+		for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+			selected[i], selected[j] = selected[j], selected[i]
+		}
+		return selected
+	}
 	add := func(s Session) {
 		if n := len(current.Sessions); n > 0 && (current.Sessions[n-1].ID == s.ID || len(encode(Packet{tasks, append(current.Sessions, s)})) > limit) {
 			result = append(result, current)
@@ -436,10 +463,13 @@ func pack(tasks []byte, sessions []Session, limit int) ([]Packet, error) {
 			add(s)
 			continue
 		}
-		history := append([]Turn{}, s.Context...)
+		history := append([]Turn(nil), s.Context...)
+		if len(history) > 2 {
+			history = history[len(history)-2:]
+		}
 		for len(s.Evaluate) > 0 {
 			part := s
-			part.Context = history
+			part.Context = context(history)
 			part.Evaluate = s.Evaluate[:1]
 			for len(part.Context) > 0 && !fits(part) {
 				part.Context = part.Context[1:]
@@ -447,12 +477,34 @@ func pack(tasks []byte, sessions []Session, limit int) ([]Packet, error) {
 			if !fits(part) {
 				return nil, errors.New("single instruction exceeds model budget")
 			}
-			n := 1 + sort.Search(len(s.Evaluate)-1, func(i int) bool { trial := part; trial.Evaluate = s.Evaluate[:i+2]; return !fits(trial) })
+			// Exponential probing avoids encoding the entire remaining history
+			// for every small packet; binary refinement finds the maximal fit.
+			n, failed := 1, 0
+			for n < len(s.Evaluate) {
+				probe := min(len(s.Evaluate), n*2)
+				trial := part
+				trial.Evaluate = s.Evaluate[:probe]
+				if !fits(trial) {
+					failed = probe
+					break
+				}
+				n = probe
+			}
+			if failed > n+1 {
+				n += sort.Search(failed-n-1, func(i int) bool {
+					trial := part
+					trial.Evaluate = s.Evaluate[:n+i+1]
+					return !fits(trial)
+				})
+			}
 			part.Evaluate = s.Evaluate[:n]
 			add(part)
 			for _, t := range part.Evaluate {
 				t.ID = "H" + t.ID
 				history = append(history, t)
+			}
+			if len(history) > 2 {
+				history = history[len(history)-2:]
 			}
 			s.Evaluate = s.Evaluate[n:]
 		}
