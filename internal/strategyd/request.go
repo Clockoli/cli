@@ -49,6 +49,13 @@ type Turn struct {
 }
 
 func (t Turn) MarshalJSON() ([]byte, error) { return encode([]any{t.ID, t.At, t.Text}), nil }
+func (t *Turn) UnmarshalJSON(raw []byte) error {
+	var fields []json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 3 || json.Unmarshal(fields[0], &t.ID) != nil || json.Unmarshal(fields[1], &t.At) != nil || json.Unmarshal(fields[2], &t.Text) != nil || t.ID == "" {
+		return errors.New("invalid semantic turn")
+	}
+	return nil
+}
 
 type Session struct {
 	ID       string   `json:"id"`

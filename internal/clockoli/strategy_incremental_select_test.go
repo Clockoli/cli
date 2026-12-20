@@ -118,7 +118,8 @@ func TestStrategyCaseSelectionStableAcrossBatchesAndReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := activitystore.AttributionInvocation{ID: store.ScopedID("inert-invocation", "one"), ContextID: store.ScopedID("inert-request", "one"), ModelID: "test-model", PromptVersion: "session-d", InputTokens: 20, OutputTokens: 4}
-	if n, err := strategyPublishIncremental(ctx, store, scopeID, "test-model", plan, afterReview, map[string]string{"task-1": taskID}, []strategyIncrementalResult{{Invocation: call, Owners: owners}}); err != nil || n != 1 {
+	results := map[string]strategyIncrementalResult{evidence: {Invocation: call, Owner: owners["Q1"]}}
+	if n, err := strategyPublishIncremental(ctx, store, scopeID, "test-model", plan, afterReview, map[string]string{"task-1": taskID}, results); err != nil || n != 1 {
 		t.Fatalf("incremental publication: %d %v", n, err)
 	}
 	caseState, found, err := store.ReadReconciliationCaseSnapshot(ctx, scopeID, evidence, "strategy-d", "test-model", "session-d")
@@ -129,7 +130,7 @@ func TestStrategyCaseSelectionStableAcrossBatchesAndReview(t *testing.T) {
 	if err != nil || !found || active.Algorithm != "strategy-d" {
 		t.Fatalf("active semantic engine: %+v %t %v", active, found, err)
 	}
-	if n, err := strategyPublishIncremental(ctx, store, scopeID, "test-model", plan, afterReview, map[string]string{"task-1": taskID}, []strategyIncrementalResult{{Invocation: call, Owners: owners}}); err != nil || n != 1 {
+	if n, err := strategyPublishIncremental(ctx, store, scopeID, "test-model", plan, afterReview, map[string]string{"task-1": taskID}, results); err != nil || n != 1 {
 		t.Fatalf("idempotent replay: %d %v", n, err)
 	}
 }

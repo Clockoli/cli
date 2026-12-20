@@ -11,18 +11,18 @@ import (
 	d "github.com/Clockoli/cli/internal/strategyd"
 )
 
-// strategyIncrementalResult is a validated packet response. A caller may
-// construct it only after Packet.Validate and a durable native usage receipt.
+// strategyIncrementalResult is one validated native case and its original
+// invocation. The packet may later be regrouped without losing this result.
 type strategyIncrementalResult struct {
 	Invocation activitystore.AttributionInvocation
-	Owners     map[string]string
+	Owner      string
 }
 
 // strategyPublishIncremental replaces individual native cases atomically. It
 // keeps packet provenance in ContextID and a separate stable case dependency
 // in CaseContextID. The active-engine CAS prevents counting both MVP and D.
-func strategyPublishIncremental(ctx context.Context, store *activitystore.Store, scope, model string, plan d.Plan, selection strategyCaseSelection, taskIDs map[string]string, results []strategyIncrementalResult) (int, error) {
-	if len(results) != len(plan.Packets) || len(plan.Events) != len(selection.Selected) {
+func strategyPublishIncremental(ctx context.Context, store *activitystore.Store, scope, model string, plan d.Plan, selection strategyCaseSelection, taskIDs map[string]string, results map[string]strategyIncrementalResult) (int, error) {
+	if len(plan.Events) != len(selection.Selected) {
 		return 0, errors.New("incomplete incremental semantic plan")
 	}
 	revision, valid, err := store.TimeScopeRevision(ctx, scope)
@@ -43,20 +43,23 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 	}
 	owners := map[string]string{}
 	calls := map[string]activitystore.AttributionInvocation{}
-	for i, packet := range plan.Packets {
-		result := results[i]
-		if result.Invocation.ID == "" || result.Invocation.ModelID != model || result.Invocation.PromptVersion != "session-d" {
-			return 0, errors.New("invalid incremental invocation")
-		}
+	used := map[string]bool{}
+	for _, packet := range plan.Packets {
 		for _, s := range packet.Sessions {
 			for _, turn := range s.Evaluate {
-				if owners[turn.ID] != "" || result.Owners[turn.ID] == "" {
+				evidence := plan.Events[turn.ID].Evidence
+				result, ok := results[evidence]
+				if !ok || used[evidence] || owners[turn.ID] != "" || result.Owner == "" || result.Invocation.ID == "" || result.Invocation.ModelID != model || result.Invocation.PromptVersion != "session-d" {
 					return 0, errors.New("invalid incremental ownership")
 				}
-				owners[turn.ID] = result.Owners[turn.ID]
+				used[evidence] = true
+				owners[turn.ID] = result.Owner
 				calls[turn.ID] = result.Invocation
 			}
 		}
+	}
+	if len(used) != len(results) {
+		return 0, errors.New("unselected native case result")
 	}
 	withheld := map[string]bool{}
 	for _, q := range plan.Withheld {
@@ -79,7 +82,12 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 	}
 	// Usage is immutable and idempotent. Saving it first permits recovery if a
 	// later publication CAS fails after a provider response has been received.
+	seenCall := map[string]bool{}
 	for _, result := range results {
+		if seenCall[result.Invocation.ID] {
+			continue
+		}
+		seenCall[result.Invocation.ID] = true
 		if err := store.SaveAttributionInvocation(ctx, result.Invocation); err != nil {
 			return 0, err
 		}
