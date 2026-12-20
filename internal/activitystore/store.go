@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 31
+const schemaVersion = 32
 
 type Options struct {
 	ConfigDir string
@@ -1307,6 +1307,13 @@ func (s *Store) migrate(ctx context.Context) error {
 		// from deferred catalog/context reviews without storing source content.
 		if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN instruction_digest TEXT NOT NULL DEFAULT ''; PRAGMA user_version=31`); e != nil {
 			return errors.New("activitystore: instruction digest migration failed")
+		}
+	}
+	if v < 32 {
+		// Packet provenance remains in context_id. This instruction-local
+		// dependency key survives a different grouping of Q/S packet IDs.
+		if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN case_context_id TEXT NOT NULL DEFAULT ''; PRAGMA user_version=32`); e != nil {
+			return errors.New("activitystore: semantic case migration failed")
 		}
 	}
 	var verifier string

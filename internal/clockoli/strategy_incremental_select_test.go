@@ -65,13 +65,23 @@ func TestStrategyCaseSelectionStableAcrossBatchesAndReview(t *testing.T) {
 	if initial.New != 1 || !initial.Selected[evidence] {
 		t.Fatalf("new instruction: %+v", initial)
 	}
-	set := activitystore.ReconciliationCandidateSet{ScopeID: scopeID, EvidenceID: evidence, AlgorithmVersion: "strategy-d", ModelID: "test-model", PromptVersion: "session-d", CandidateSetID: store.ScopedID("test-set", evidence), ContextID: initial.ContextIDs[evidence], InstructionDigest: initial.InstructionDigests[evidence], SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: 1, SemanticState: "awaiting_task"}
+	set := activitystore.ReconciliationCandidateSet{ScopeID: scopeID, EvidenceID: evidence, AlgorithmVersion: "strategy-d", ModelID: "test-model", PromptVersion: "session-d", CandidateSetID: store.ScopedID("test-set", evidence), ContextID: store.ScopedID("packet-context", "first"), CaseContextID: initial.ContextIDs[evidence], InstructionDigest: initial.InstructionDigests[evidence], SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: 1, SemanticState: "awaiting_task"}
 	if err := store.PublishReconciliationCandidateSet(ctx, set); err != nil {
 		t.Fatal(err)
 	}
 	unchanged := selectAt([]d.Event{e1}, []d.Record{r}, 0, 3000, 72*60*60*1000)
 	if unchanged.Reused != 1 || len(unchanged.Selected) != 0 {
 		t.Fatalf("unchanged reselected: %+v", unchanged)
+	}
+	// The invocation packet may be regrouped without changing the native case.
+	set.ExpectedVersion = 1
+	set.ContextID = store.ScopedID("packet-context", "repacked")
+	if err := store.PublishReconciliationCandidateSet(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	repacked := selectAt([]d.Event{e1}, []d.Record{r}, 0, 3000, 72*60*60*1000)
+	if repacked.Reused != 1 || len(repacked.Selected) != 0 {
+		t.Fatalf("packet-local numbering invalidated native case: %+v", repacked)
 	}
 	appended := selectAt([]d.Event{e1, e2}, []d.Record{r}, 0, 3000, 72*60*60*1000)
 	if appended.New != 1 || appended.Reused != 1 || !appended.Selected[e2.Evidence] || appended.Selected[evidence] {

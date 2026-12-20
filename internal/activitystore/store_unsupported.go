@@ -174,7 +174,7 @@ type ReconciliationTimeEntry struct {
 type ReconciliationCandidateSet struct {
 	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
 	ExpectedVersion                                               int64                    `json:"-"`
-	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
+	CandidateSetID, ContextID, CaseContextID, SourceID            string                   `json:"-"`
 	InstructionDigest                                             string                   `json:"-"`
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`

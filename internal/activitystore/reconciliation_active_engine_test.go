@@ -40,14 +40,14 @@ func TestSemanticEngineActivationTransfersResourcesWithoutDeletingHistory(t *tes
 		contextID := s.ScopedID("context", algorithm)
 		setID := s.ScopedID("set", algorithm)
 		d := ReconciliationDecision{ID: s.ScopedID("decision", algorithm), EvidenceID: b.Observations[0].ID, ContextID: contextID, TaskID: task, CandidateID: s.ScopedID("candidate", algorithm), CandidateSetID: setID, ModelID: "test", PromptVersion: "session-d", AlgorithmVersion: algorithm, TaskRevision: 1, ScopeID: scope, ScopeRevision: 1, SourceID: source, SourceCursor: cursor, Category: "semantic", Outcome: "linked", SemanticState: "assigned", Links: []string{task}}
-		return ReconciliationCandidateSet{ScopeID: scope, EvidenceID: d.EvidenceID, AlgorithmVersion: algorithm, ModelID: d.ModelID, PromptVersion: d.PromptVersion, CandidateSetID: setID, ContextID: contextID, InstructionDigest: s.ScopedID("instruction", algorithm), SourceID: source, SourceCursor: cursor, ScopeRevision: 1, SemanticState: "assigned", Decisions: []ReconciliationDecision{d}}
+		return ReconciliationCandidateSet{ScopeID: scope, EvidenceID: d.EvidenceID, AlgorithmVersion: algorithm, ModelID: d.ModelID, PromptVersion: d.PromptVersion, CandidateSetID: setID, ContextID: contextID, CaseContextID: s.ScopedID("case", algorithm), InstructionDigest: s.ScopedID("instruction", algorithm), SourceID: source, SourceCursor: cursor, ScopeRevision: 1, SemanticState: "assigned", Decisions: []ReconciliationDecision{d}}
 	}
 	old := makeSet(a, "old-mvp")
 	next := makeSet(c, "strategy-d")
 	if err := s.PublishReconciliationCandidateSet(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	if snapshot, ok, err := s.ReadReconciliationCaseSnapshot(ctx, scope, old.EvidenceID, old.AlgorithmVersion, old.ModelID, old.PromptVersion); err != nil || !ok || snapshot.Version != 1 || snapshot.ContextID != old.ContextID || snapshot.InstructionDigest != old.InstructionDigest || snapshot.State != "assigned" || snapshot.Retired {
+	if snapshot, ok, err := s.ReadReconciliationCaseSnapshot(ctx, scope, old.EvidenceID, old.AlgorithmVersion, old.ModelID, old.PromptVersion); err != nil || !ok || snapshot.Version != 1 || snapshot.ContextID != old.CaseContextID || snapshot.InstructionDigest != old.InstructionDigest || snapshot.State != "assigned" || snapshot.Retired {
 		t.Fatalf("native case cache: %+v, %t, %v", snapshot, ok, err)
 	}
 	linked := func(want string) {
@@ -102,7 +102,7 @@ func TestSemanticEngineMigrationPreservesExistingDecisions(t *testing.T) {
 	if err := s.Apply(ctx, batch(source)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DROP TABLE reconciliation_active_engines; ALTER TABLE reconciliation_publications DROP COLUMN instruction_digest; PRAGMA user_version=29`); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE reconciliation_active_engines; ALTER TABLE reconciliation_publications DROP COLUMN case_context_id; ALTER TABLE reconciliation_publications DROP COLUMN instruction_digest; PRAGMA user_version=29`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
