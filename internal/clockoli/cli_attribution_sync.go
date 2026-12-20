@@ -227,6 +227,16 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			fmt.Fprintln(diag, "Invalid background state")
 			return 1
 		}
+		engine := "mvp"
+		if d.strategyD {
+			engine = "strategy-d"
+		}
+		if (d.Engine != "" && d.Engine != engine) || (d.Engine == "" && d.strategyD) {
+			d.Matching = 0
+			d.Retry = true
+			d.Groups = nil
+		}
+		d.Engine = engine
 		now := time.Now()
 		matchNow = d.due(now)
 		previousCollection = d.Collection
@@ -307,8 +317,9 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	if json.Unmarshal(collected.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" && report.State != "partial" {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
+	var priorSources []collectionHarness
 	if d != nil {
-		priorSources := d.Sources
+		priorSources = d.Sources
 		d.Sources = report.Harnesses
 		d.Collection = time.Now().UnixMilli()
 		operation.Collected = d.Collection
@@ -344,6 +355,9 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			d.Retry = matchNow
 		}
 		if !matchNow {
+			if d.strategyD {
+				strategyPublishAfterCollection(d, report, priorSources)
+			}
 			d.Phase = "collected"
 			_, err = out.Write(collected.Bytes())
 			if err != nil {
@@ -394,6 +408,16 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 			return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_retryable"), 1)
 		}
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_unavailable"), 1)
+	}
+	if d != nil && d.strategyD {
+		model, runner, e := strategyBackgroundRunner()
+		if e != nil {
+			d.Reason = "semantic_model_unavailable"
+			return 1
+		}
+		semanticCtx, stop := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer stop()
+		return strategyBackgroundMatch(semanticCtx, d, transport, d.root, report, selected, deferred, generic, window, model, runner, out, diag)
 	}
 	scopeFlags, scopeErr := automaticSyncScope(transport)
 	if scopeErr != nil {

@@ -12,15 +12,12 @@ import (
 	"github.com/Clockoli/cli/internal/activitystore"
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/clockolitime"
-	d "github.com/Clockoli/cli/internal/strategyd"
 )
-
-type strategyAdmission func([]d.Event, []d.Record) ([]d.Event, error)
 
 // strategyAutomaticPass consumes the ordinary collector and bridge snapshot.
 // It creates no alternate activity database and never scans a source absent
 // from complete collector cursors. The scheduler retains the outer sync lock.
-func strategyAutomaticPass(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, asOf time.Time, depth int, reviewDelay time.Duration, runner ap.StructuredRunner, admit strategyAdmission) (strategyIncrementalSummary, int, error) {
+func strategyAutomaticPass(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner) (strategyIncrementalSummary, int, error) {
 	var summary strategyIncrementalSummary
 	if transport.Snapshot.Completeness != clockolitime.Complete || len(transport.Actors) != 1 || transport.Repository.ID <= 0 || transport.Repository.Branch == "" || transport.Repository.StorageLogin == "" {
 		return summary, 0, errors.New("unverified Strategy D time scope")
@@ -33,9 +30,6 @@ func strategyAutomaticPass(ctx context.Context, transport clockolitime.Transport
 		if r.ActorKind != actor.Kind || r.ActorID != actor.ID || r.StartUTC.IsZero() || r.EndUTC.Before(r.StartUTC) {
 			return summary, 0, errors.New("invalid Strategy D time record")
 		}
-	}
-	if runner != nil && admit == nil {
-		return summary, 0, errors.New("automatic semantic privacy admission unavailable")
 	}
 	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if err != nil {
@@ -66,16 +60,6 @@ func strategyAutomaticPass(ctx context.Context, transport clockolitime.Transport
 	}
 	start := asOf.UTC().Add(-7 * 24 * time.Hour)
 	events, deferred, err := strategyAutomaticNative(ctx, store, root, collected, selected, start, asOf.UTC())
-	if err != nil {
-		return summary, deferred, err
-	}
-	if admit != nil {
-		events, err = admit(events, records)
-		if err != nil {
-			return summary, deferred, err
-		}
-	}
-	model, err := automaticCodexModel()
 	if err != nil {
 		return summary, deferred, err
 	}

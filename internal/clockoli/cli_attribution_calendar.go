@@ -50,12 +50,22 @@ type taskCalendar struct {
 func calendarProjection(s *activitystore.Store, t clockolitime.TransportSnapshot, now time.Time) (taskCalendar, error) {
 	var out taskCalendar
 	from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, -6)
-	flags, e := automaticSyncScopeForWindow(t, activityWindow{from.UTC(), now.UTC()})
-	if e != nil {
-		return out, e
+	// Calendar publication accepts every verified Clockoli task kind. The MVP
+	// sync preflight requires URLs for its own matcher, but a manual/Jira/Trello
+	// task can be a valid Strategy D owner without one.
+	if t.Snapshot.Completeness != clockolitime.Complete || len(t.Actors) != 1 || t.Repository.ID <= 0 || t.Repository.Branch == "" || t.Repository.StorageLogin == "" {
+		return out, errors.New("incomplete time scope")
 	}
-	p := flags.prepare
-	scope := s.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
+	actor := t.Actors[0]
+	if actor.Kind == "" || actor.ID == "" || actor.Name != t.Repository.StorageLogin {
+		return out, errors.New("ambiguous actor")
+	}
+	for _, record := range t.Snapshot.Records {
+		if record.ActorKind != actor.Kind || record.ActorID != actor.ID || record.StartUTC.IsZero() || record.EndUTC.Before(record.StartUTC) {
+			return out, errors.New("incomplete actor projection")
+		}
+	}
+	scope := s.ScopedID("clockoli-time-scope", fmt.Sprintf("github:%d:%s", t.Repository.ID, t.Repository.Branch), t.Repository.StorageLogin, actor.Kind, actor.ID)
 	return projectScope(s, t, scope, from, now)
 }
 func projectScope(s *activitystore.Store, t clockolitime.TransportSnapshot, scope string, from, now time.Time) (taskCalendar, error) {
@@ -110,14 +120,14 @@ func projectScope(s *activitystore.Store, t clockolitime.TransportSnapshot, scop
 		}
 		w := calendarWork{m.Basis, m.Request, m.Agent, nil, m.At, m.End, m.Duration, m.Input, m.Cached, m.CacheWrite, m.Output, m.Reasoning, m.Tokens}
 		// Calendar v1 has one wire shape per physical worker or task-only
-        // counter. Retain finer provenance in the local ledger and report.
-        switch m.Basis {
-        case "derived-worker":
-            w.Basis=""
-        case "hermes-session-snapshot":
-            w.Basis="hermes-session"
-        }
-        if m.Basis == "derived-parent" && m.TokenEvents == 1 && m.TokenTotals == 1 {
+		// counter. Retain finer provenance in the local ledger and report.
+		switch m.Basis {
+		case "derived-worker":
+			w.Basis = ""
+		case "hermes-session-snapshot":
+			w.Basis = "hermes-session"
+		}
+		if m.Basis == "derived-parent" && m.TokenEvents == 1 && m.TokenTotals == 1 {
 			w.Basis = "derived-owned-parent"
 		}
 		if m.TokenTotals != m.TokenEvents {
