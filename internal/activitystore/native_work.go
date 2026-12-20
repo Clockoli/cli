@@ -35,7 +35,8 @@ const linkCatalog = `
  JOIN observations o ON o.id=d.evidence_id AND o.source_id=s.source_id
  JOIN attribution_tasks t ON t.id=l.task_id AND t.revision=l.task_revision
  JOIN attribution_tasks original ON original.id=d.task_id AND original.revision=d.task_revision
- JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete'
+ JOIN time_scopes sc ON sc.id=d.scope_id AND sc.last_completeness='complete'
+ AND (sc.revision=d.scope_revision OR (d.algorithm_version='strategy-d' AND sc.revision>d.scope_revision))
  WHERE d.outcome='linked' AND o.role='user'
  AND EXISTS(SELECT 1 FROM ` + authorizedTaskIDs + ` te WHERE te.scope_id=d.scope_id AND te.task_id=l.task_id)
  AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=o.id AND

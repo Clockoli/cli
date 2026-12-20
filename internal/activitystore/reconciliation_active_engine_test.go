@@ -105,6 +105,57 @@ func TestSemanticEngineActivationTransfersResourcesWithoutDeletingHistory(t *tes
 	linked(old.Decisions[0].TaskID)
 }
 
+func TestStrategyDResourcesSurviveUnrelatedTimeRevisionButNotTaskRemoval(t *testing.T) {
+	s, _, source := fixture(t)
+	ctx := context.Background()
+	b := batch(source)
+	b.Observations[0].Role = "user"
+	if err := s.Apply(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	first := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1MD", "https://github.com/org/repo/issues/1", 100, 200)
+	other := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1ME", "https://github.com/org/repo/issues/2", 500, 600)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, first)); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.ListTimeInvalidations(ctx, 10)
+	if err != nil || len(q) == 0 {
+		t.Fatal(err)
+	}
+	scope := q[0].ScopeID
+	task := s.ScopedID("clockoli-time-task", scope, first.TaskKind, first.TaskID)
+	if _, err := s.UpsertAttributionTask(ctx, AttributionTask{ID: task, Text: "first task"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	cursor, _, err := s.Cursor(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setID := s.ScopedID("set", "strategy-d-time-change")
+	contextID := s.ScopedID("context", "strategy-d-time-change")
+	d := ReconciliationDecision{ID: s.ScopedID("decision", "strategy-d-time-change"), EvidenceID: b.Observations[0].ID, ContextID: contextID, TaskID: task, CandidateID: s.ScopedID("choice", "strategy-d-time-change"), CandidateSetID: setID, ModelID: "test", PromptVersion: "session-d", AlgorithmVersion: "strategy-d", TaskRevision: 1, ScopeID: scope, ScopeRevision: 1, SourceID: source, SourceCursor: cursor, Category: "semantic", Outcome: "linked", SemanticState: "assigned", Links: []string{task}}
+	set := ReconciliationCandidateSet{ScopeID: scope, EvidenceID: d.EvidenceID, AlgorithmVersion: d.AlgorithmVersion, ModelID: d.ModelID, PromptVersion: d.PromptVersion, CandidateSetID: setID, ContextID: contextID, SourceID: source, SourceCursor: cursor, ScopeRevision: 1, SemanticState: "assigned", Decisions: []ReconciliationDecision{d}, Activate: true}
+	if err := s.PublishReconciliationCandidateSet(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		samples, err := s.WorkSamples(ctx, scope, 0, 1000)
+		if err != nil || len(samples) != want {
+			t.Fatalf("live work samples=%d want=%d err=%v", len(samples), want, err)
+		}
+	}
+	check(1)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, first, other)); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, other)); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
 func TestSemanticEngineMigrationPreservesExistingDecisions(t *testing.T) {
 	s, opts, source := fixture(t)
 	ctx := context.Background()
