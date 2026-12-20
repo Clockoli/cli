@@ -42,7 +42,7 @@ func TestStrategyIncrementalProjectionJoinsCollectedClaude(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	events, err := strategyIncrementalEvents(ctx, store, extracted, inventory, time.Date(2026, 8, 27, 0, 0, 0, 0, time.UTC))
+	events, err := strategyIncrementalEvents(ctx, store, extracted, inventory, time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC), time.Date(2026, 8, 27, 0, 0, 0, 0, time.UTC))
 	if err != nil || len(events) != 1 || events[0].Root != "abc" || !strings.Contains(events[0].Text, "run tests") {
 		t.Fatalf("collected native join: %+v, %v", events, err)
 	}

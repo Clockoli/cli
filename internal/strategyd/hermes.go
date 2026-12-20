@@ -162,8 +162,39 @@ func notice(m *message, chain []*thread) bool {
 	return false
 }
 
-func readThreads(ctx context.Context, db *sql.DB, hi float64) ([]*thread, error) {
-	rows, err := db.QueryContext(ctx, `select id,coalesce(parent_session_id,''),source,coalesce(created_source,''),coalesce(title,''),coalesce(end_reason,''),started_at,ended_at,coalesce(rewind_count,0) from sessions where started_at<? order by started_at`, hi)
+func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selected []string) ([]*thread, error) {
+	const sessionColumns = `id,coalesce(parent_session_id,''),source,coalesce(created_source,''),coalesce(title,''),coalesce(end_reason,''),started_at,ended_at,coalesce(rewind_count,0)`
+	query := `select ` + sessionColumns + ` from sessions where started_at<? order by started_at`
+	args := []any{hi}
+	if len(selected) != 0 {
+		// Following native parent links requires only indexed session lookups.
+		// The full retrospective call retains its original query and ordering.
+		closure := map[string]bool{}
+		for _, id := range selected {
+			if id == "" {
+				return nil, errors.New("empty selected Hermes session")
+			}
+			for id != "" && !closure[id] {
+				closure[id] = true
+				var parent sql.NullString
+				if err := db.QueryRowContext(ctx, `select parent_session_id from sessions where id=? and started_at<?`, id, hi).Scan(&parent); err != nil {
+					return nil, fmt.Errorf("selected Hermes lineage unavailable: %w", err)
+				}
+				id = parent.String
+			}
+		}
+		ids := make([]string, 0, len(closure))
+		for id := range closure {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		query = `select ` + sessionColumns + ` from sessions where started_at<? and id in (` + placeholders + `) order by started_at`
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +214,23 @@ func readThreads(ctx context.Context, db *sql.DB, hi float64) ([]*thread, error)
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	msgs, err := db.QueryContext(ctx, `select id,session_id,role,coalesce(message_uid,''),timestamp,coalesce(content,''),coalesce(tool_call_id,''),coalesce(tool_calls,''),display_kind is null and coalesce(_compressed_summary,0)=0 from messages where timestamp<? order by id`, hi)
+	messageQuery := `select id,session_id,role,coalesce(message_uid,''),timestamp,coalesce(content,''),coalesce(tool_call_id,''),coalesce(tool_calls,''),display_kind is null and coalesce(_compressed_summary,0)=0 from messages where timestamp<? order by id`
+	messageArgs := []any{hi}
+	if len(selected) != 0 {
+		ids := make([]string, 0, len(by))
+		for id := range by {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		if len(ids) == 0 {
+			return list, nil
+		}
+		messageQuery = `select id,session_id,role,coalesce(message_uid,''),timestamp,coalesce(content,''),coalesce(tool_call_id,''),coalesce(tool_calls,''),display_kind is null and coalesce(_compressed_summary,0)=0 from messages where timestamp<? and session_id in (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `) order by id`
+		for _, id := range ids {
+			messageArgs = append(messageArgs, id)
+		}
+	}
+	msgs, err := db.QueryContext(ctx, messageQuery, messageArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +269,20 @@ type HermesTurn struct {
 }
 
 func Hermes(ctx context.Context, db *sql.DB, history io.Reader, lo, start, hi float64) ([]HermesTurn, error) {
-	threads, err := readThreads(ctx, db, hi)
+	return hermes(ctx, db, history, lo, start, hi, nil)
+}
+
+// HermesSelected runs the frozen reconstruction on selected native sessions
+// and their native ancestors. It never scans unrelated session transcripts.
+func HermesSelected(ctx context.Context, db hermesinput.Reader, history io.Reader, lo, start, hi float64, selected []string) ([]HermesTurn, error) {
+	if len(selected) == 0 || len(selected) > 512 {
+		return nil, errors.New("invalid selected Hermes sessions")
+	}
+	return hermes(ctx, db, history, lo, start, hi, selected)
+}
+
+func hermes(ctx context.Context, db hermesinput.Reader, history io.Reader, lo, start, hi float64, selected []string) ([]HermesTurn, error) {
+	threads, err := readThreads(ctx, db, hi, selected)
 	if err != nil {
 		return nil, err
 	}

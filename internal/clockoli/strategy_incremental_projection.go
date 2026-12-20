@@ -2,8 +2,11 @@ package clockoli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +20,10 @@ import (
 // already verified by the ordinary collector. It does not create an alternate
 // source identity or accept unmatched user text for inference. Hermes requires
 // its separate compression and steering reconstruction before admission.
-func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, extracted attributionsource.Extraction, inventory map[string]attributionsource.Entry, asOf time.Time) ([]d.Event, error) {
+func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, extracted attributionsource.Extraction, inventory map[string]attributionsource.Entry, windowStart, asOf time.Time) ([]d.Event, error) {
+	if !windowStart.Before(asOf) {
+		return nil, errors.New("invalid incremental projection window")
+	}
 	bySource := make(map[string]attributionsource.ExtractedSource, len(extracted.Sources))
 	for _, source := range extracted.Sources {
 		if _, ok := bySource[source.ID]; ok {
@@ -25,7 +31,8 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 		}
 		bySource[source.ID] = source
 	}
-	r := retrospective{store: store, start: time.Unix(0, 0), end: asOf, cleanEvaluatedIDs: true}
+	contextStart := windowStart.Add(-72 * time.Hour)
+	r := retrospective{store: store, contextLo: contextStart, start: windowStart, end: asOf, cleanEvaluatedIDs: true}
 	for _, seg := range extracted.Segments {
 		entry, ok := inventory[seg.SourceID]
 		source, exists := bySource[seg.SourceID]
@@ -36,7 +43,7 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 			continue
 		}
 		if seg.Agent == "hermes" {
-			return nil, errors.New("Hermes compression and steering projection required")
+			return nil, errors.New("Hermes projection must use selected native sessions")
 		}
 		stamp, err := time.Parse("2006-01-02T15:04:05.000Z", seg.Timestamp)
 		if err != nil || !stamp.Before(asOf) {
@@ -78,6 +85,63 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 		}
 		if err := r.add(ctx, e, false); err != nil {
 			return nil, fmt.Errorf("native observation join: %w", err)
+		}
+	}
+	// The frozen Hermes reconstruction needs assistant/tool anchors to prove
+	// compression copies. Read only selected sessions and their native ancestors
+	// in one SQLite read transaction; no unrelated message body is projected.
+	hermes := map[string][]string{}
+	for _, entry := range inventory {
+		if entry.Agent != "hermes" {
+			continue
+		}
+		if entry.SourcePath == "" || entry.NativeSessionID == "" {
+			return nil, errors.New("invalid selected Hermes source")
+		}
+		hermes[entry.SourcePath] = append(hermes[entry.SourcePath], entry.NativeSessionID)
+	}
+	for path, ids := range hermes {
+		u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}
+		db, err := sql.Open("sqlite", u.String())
+		if err != nil {
+			return nil, err
+		}
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		h, closeHistory, err := historyFile(path)
+		if err != nil {
+			tx.Rollback()
+			db.Close()
+			return nil, err
+		}
+		turns, err := d.HermesSelected(ctx, tx, h, float64(contextStart.Unix()), float64(windowStart.Unix()), float64(asOf.Unix()), ids)
+		closeHistory()
+		if err == nil {
+			err = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
+		if closeErr := db.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, err
+		}
+		storedSource, err := store.SourceID("hermes", "sqlite", path)
+		if err != nil {
+			return nil, err
+		}
+		for _, turn := range turns {
+			turn.Evidence = store.ScopedID("observation", storedSource, turn.Session, "id:"+strconv.FormatInt(turn.Ordinal, 10))
+			if turn.UID != "" {
+				turn.Evidence = store.ScopedID("observation", storedSource, "uid:"+turn.UID, "user", strconv.FormatInt(turn.At, 10))
+			}
+			if err := r.add(ctx, turn.Event, turn.Steer); err != nil {
+				return nil, fmt.Errorf("Hermes native observation join: %w", err)
+			}
 		}
 	}
 	return r.events, nil
