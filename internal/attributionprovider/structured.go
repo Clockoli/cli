@@ -32,9 +32,15 @@ func (p Provider) RunStructured(ctx context.Context, r BatchRequest, schema []by
 	}
 	var result StructuredResult
 	usage, err := p.invoke(ctx, r, schema, true, func(events []byte) (BatchResult, error) {
-		var err error
-		result, err = StructuredEvents(events)
-		return result.Usage, err
+		// Retain bounded local output for diagnostics if transport succeeded but
+		// the structured result failed validation. No decision is returned.
+		result.Events = bytes.Clone(events)
+		parsed, decodeErr := StructuredEvents(events)
+		if decodeErr != nil {
+			return BatchResult{}, decodeErr
+		}
+		result = parsed
+		return result.Usage, nil
 	})
 	result.Usage = usage
 	return result, err

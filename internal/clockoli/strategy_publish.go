@@ -35,6 +35,23 @@ func sumD(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
 var badReceipt = errors.New("unverified semantic receipt")
 
+type packetAttempt struct {
+	Status     string `json:"status"`
+	RequestSHA string `json:"request_sha256"`
+}
+
+func failedPacketStatus(err error) string {
+	switch {
+	case errors.Is(err, ap.ErrUnavailable), errors.Is(err, ap.ErrInvalidRequest), errors.Is(err, ap.ErrConsentRequired):
+		return "preflight_failed"
+	case errors.Is(err, ap.ErrInvalidOutput):
+		return "response_invalid"
+	default:
+		// A timeout, interruption, or process failure may have consumed tokens.
+		return "execution_uncertain"
+	}
+}
+
 func replayD(dir string, p d.Packet, downstream bool) (semanticReceipt, []byte, map[string][]byte, error) {
 	var rc semanticReceipt
 	if !privateDirectory(dir) {
@@ -77,6 +94,9 @@ func liveD(ctx context.Context, runner ap.StructuredRunner, p d.Packet, model st
 	req := p.Request()
 	result, err := runner.RunStructured(ctx, ap.BatchRequest{Prompt: req, Consent: true, Timeout: 2 * time.Minute}, []byte(d.Schema))
 	if err != nil {
+		if len(result.Events) != 0 {
+			return rc, nil, map[string][]byte{"failed-events.jsonl": result.Events}, err
+		}
 		return rc, nil, nil, err
 	}
 	files := map[string][]byte{"request": req, "schema.json": []byte(d.Schema), "response": result.Response, "events.jsonl": result.Events}
@@ -177,11 +197,17 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 		}
 	}
 	for i, p := range plan.Packets {
+		dir := filepath.Join(c.out, fmt.Sprint(i))
 		var rc semanticReceipt
 		var raw []byte
 		var files map[string][]byte
 		if live {
 			if err = r.verify(ctx, seal); err != nil {
+				return err
+			}
+			// Written before transmission. An interrupted process leaves an
+			// explicit uncertain attempt rather than a reusable empty packet.
+			if err = saveD(dir, "attempt.json", packetAttempt{"execution_uncertain", sumD(p.Request())}); err != nil {
 				return err
 			}
 			rc, raw, files, err = liveD(ctx, ap.Provider{Executable: c.exe, Model: c.model}, p, c.model)
@@ -193,13 +219,16 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 			rc, raw, files, err = replayD(dir, p, c.downstream)
 		}
 		if err != nil {
+			if live {
+				for name, b := range files {
+					if saveErr := saveD(dir, name, b); saveErr != nil {
+						return saveErr
+					}
+				}
+				_ = saveD(dir, "attempt.json", packetAttempt{failedPacketStatus(err), sumD(p.Request())})
+			}
 			return fmt.Errorf("packet %d: %w", i, err)
 		}
-		owners, err := p.Validate(raw)
-		if err != nil {
-			return err
-		}
-		dir := filepath.Join(c.out, fmt.Sprint(i))
 		for name, b := range files {
 			if name == "request" {
 				if !c.downstream {
@@ -227,6 +256,18 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 		}
 		if err = r.store.SaveAttributionInvocation(ctx, call); err != nil {
 			return fmt.Errorf("save semantic invocation: %w", err)
+		}
+		owners, err := p.Validate(raw)
+		if err != nil {
+			if live {
+				_ = saveD(dir, "attempt.json", packetAttempt{"response_invalid", sumD(p.Request())})
+			}
+			return fmt.Errorf("packet %d: %w", i, err)
+		}
+		if live {
+			if err = saveD(dir, "attempt.json", packetAttempt{"validated", sumD(p.Request())}); err != nil {
+				return err
+			}
 		}
 		for _, session := range p.Sessions {
 			for _, turn := range session.Evaluate {
