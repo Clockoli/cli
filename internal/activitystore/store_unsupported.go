@@ -455,6 +455,7 @@ func (*Store) NeedsWindowProofs(context.Context, string, int64, int64) (bool, er
 	return false, errUnsupported
 }
 func (*Store) ApplyVerifiedCodexAppend(context.Context, Batch) error { return errUnsupported }
+func (*Store) ApplyVerifiedJSONLAppend(context.Context, Batch) error { return errUnsupported }
 func (*Store) ReadOriginalInvocation(context.Context, AttributionBatch) (AttributionBatch, bool, error) {
 	return AttributionBatch{}, false, errUnsupported
 }

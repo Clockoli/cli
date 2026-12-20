@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 32
+const schemaVersion = 33
 
 type Options struct {
 	ConfigDir string
@@ -1334,6 +1334,25 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: semantic case migration failed")
 		}
 	}
+	if v < 33 {
+		// The proof table's historical name predates Claude support. Its rows
+		// remain per-decision, and only an authenticated JSONL append may add
+		// one. Replacement, source identity changes and deletions still retire
+		// the decision through this trigger.
+		if _, e = tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS reconciliation_source_changed;
+ CREATE TRIGGER reconciliation_source_changed AFTER UPDATE OF generation,offset,fingerprint,status,source_size,source_identity ON sources
+ WHEN new.status='complete' AND (old.generation!=new.generation OR old.offset!=new.offset OR old.fingerprint!=new.fingerprint OR old.source_size!=new.source_size OR old.source_identity!=new.source_identity)
+ BEGIN
+   DELETE FROM reconciliation_decisions WHERE source_id=old.source_id AND NOT (
+    new.harness IN ('codex','claude') AND new.type='jsonl' AND new.source_identity=source_identity
+    AND new.generation=source_generation AND new.offset=new.source_size AND new.offset>source_size
+    AND EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=reconciliation_decisions.id
+      AND a.fingerprint=new.fingerprint AND a.size=new.offset));
+ END;
+ PRAGMA user_version=33`); e != nil {
+			return errors.New("activitystore: JSONL append proof migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1499,20 +1518,28 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 	return s.apply(ctx, b, false)
 }
 
-// ApplyVerifiedCodexAppend requires the reader to have checked the entire
+// ApplyVerifiedJSONLAppend requires the reader to have checked the entire
 // previous SHA-256 prefix and file identity, with no reset or skipped bytes.
 // Older collectors could mark a committed EOF partial after an interrupted
 // read. A successful reread still proves that exact prefix. Only completed
 // original decisions can receive an append proof in apply.
-func (s *Store) ApplyVerifiedCodexAppend(ctx context.Context, b Batch) error {
+func (s *Store) ApplyVerifiedJSONLAppend(ctx context.Context, b Batch) error {
 	c := b.Expected
-	if c == nil || b.Replace || b.Source.Harness != "codex" || b.Source.Type != "jsonl" ||
+	if c == nil || b.Replace || !oneOf(b.Source.Harness, "codex", "claude") || b.Source.Type != "jsonl" ||
 		(c.Status != "complete" && c.Status != "partial") || c.Offset != c.SourceSize || c.SourceIdentity == "" ||
 		b.Source.Status != "complete" || b.Source.Generation != c.Generation ||
 		b.Source.Offset <= c.Offset || b.Source.Offset != b.Source.SourceSize {
 		return ErrConflict
 	}
 	return s.apply(ctx, b, true)
+}
+
+// Preserve the existing collector/test API for Codex callers.
+func (s *Store) ApplyVerifiedCodexAppend(ctx context.Context, b Batch) error {
+	if b.Source.Harness != "codex" {
+		return ErrConflict
+	}
+	return s.ApplyVerifiedJSONLAppend(ctx, b)
 }
 
 func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
@@ -1578,13 +1605,15 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	}
 	if verifiedAppend {
 		// Prove continuity only for instructions already complete inside
-		// the original prefix. Never extend a decision to a new instruction.
+		// the original Codex prefix. Claude user observations are immutable
+		// within the authenticated prefix even when the reply arrives later.
+		// Never extend a decision to a new instruction.
 		_, e = tx.ExecContext(ctx, `INSERT INTO codex_append_proofs(decision_id,fingerprint,size)
         SELECT d.id,?1,?2 FROM reconciliation_decisions d
         JOIN sources s ON s.source_id=d.source_id AND s.generation=d.source_generation
         AND s.source_identity=d.source_identity `+verifiedWorkCursor+`
         WHERE d.source_id=?3 AND d.source_status='complete' AND d.source_offset=d.source_size
-        AND (EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
+        AND (s.harness='claude' OR EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
           AND i.evidence_id=d.evidence_id AND i.basis IN ('native-turn','event-turn') AND i.last_offset<d.source_offset)
           OR EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
             AND a.fingerprint=s.fingerprint AND a.size=s.offset))

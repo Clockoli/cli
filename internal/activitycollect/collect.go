@@ -409,11 +409,11 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 			next.Offset > previous.Offset && errors.Is(readErr, ai.ErrClockoliJSONLBudget) {
 			batch.Source.Status = "complete"
 			batch.Source.SourceSize = next.Offset
-			e = store.ApplyVerifiedCodexAppend(ctx, batch)
-		} else if source.Harness == "codex" && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
+			e = store.ApplyVerifiedJSONLAppend(ctx, batch)
+		} else if (source.Harness == "codex" || source.Harness == "claude") && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
 			previous.SourceIdentity != "" && previous.Offset == previous.SourceSize && status == "complete" &&
 			next.Offset == next.SourceSize && next.Offset > previous.Offset {
-			e = store.ApplyVerifiedCodexAppend(ctx, batch)
+			e = store.ApplyVerifiedJSONLAppend(ctx, batch)
 		} else {
 			e = store.Apply(ctx, batch)
 		}

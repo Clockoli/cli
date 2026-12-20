@@ -28,7 +28,7 @@ const linkOwnership = `
  AND s.source_identity=d.source_identity`
 const exactLinkSource = ` AND s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size`
 const verifiedWorkCursor = ` AND ((s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size)
- OR (s.harness='codex' AND s.type='jsonl' AND s.offset=s.source_size AND s.offset>d.source_offset
+ OR (s.harness IN ('codex','claude') AND s.type='jsonl' AND s.offset=s.source_size AND s.offset>d.source_offset
      AND EXISTS (SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
           AND a.fingerprint=s.fingerprint AND a.size=s.offset)))`
 const linkCatalog = `
