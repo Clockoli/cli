@@ -19,6 +19,7 @@ import (
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/attributioncorpus"
 	"github.com/Clockoli/cli/internal/attributionopencode"
+	"github.com/Clockoli/cli/internal/attributionparity"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	d "github.com/Clockoli/cli/internal/strategyd"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -46,9 +47,6 @@ func (r *retrospective) add(ctx context.Context, e d.Event, steer bool) error {
 	if e.At < r.contextStart().UnixMilli() || e.At >= r.end.UnixMilli() {
 		return nil
 	}
-	if d.HostEnvelope(e.Agent, e.Text) {
-		return nil
-	}
 	ob, ok, err := r.store.ReconciliationObservationByID(ctx, e.Evidence)
 	if err != nil {
 		return err
@@ -60,23 +58,32 @@ func (r *retrospective) add(ctx context.Context, e d.Event, steer bool) error {
 	if e.Agent == "hermes" {
 		raw = e.Text
 	}
-	if !steer {
-		e.Text = attributionsource.Instruction(e.Text)
+	if e.Agent == "hermes" && e.At < r.start.UnixMilli() {
+		e.Text = d.Normalize(d.Clean(e.Text), e.Agent, "")
+	} else {
+		if !steer {
+			e.Text, err = attributioncorpus.ProjectInstruction(e.Text)
+			if err != nil {
+				e.Text = "[local sanitization failed]"
+				e.Unsafe = true
+				r.events = append(r.events, e)
+				return nil
+			}
+		}
+		if e.Text == "" || e.Agent == "codex" && d.Wrapper(e.Text) {
+			return nil
+		}
+		if !utf8.ValidString(e.Text) {
+			e.Text = "[local sanitization failed]"
+			e.Unsafe = true
+			r.events = append(r.events, e)
+			return nil
+		}
+		e.Text = d.Normalize(e.Text, e.Agent, raw)
+		if !r.full {
+			e.Text = d.Clean(e.Text)
+		}
 	}
-	if d.HostEnvelope(e.Agent, e.Text) {
-		return nil
-	}
-	if strings.TrimSpace(e.Text) == "" {
-		return nil
-	}
-	clean, redactErr := attributioncorpus.RedactSensitiveOnly(e.Text)
-	if redactErr != nil || !utf8.ValidString(clean) {
-		e.Text = "[local sanitization failed]"
-		e.Unsafe = true
-		r.events = append(r.events, e)
-		return nil
-	}
-	e.Text = d.Normalize(d.Clean(clean), e.Agent, raw)
 	r.events = append(r.events, e)
 	return nil
 }
@@ -214,21 +221,12 @@ func (r *retrospective) sqlite(ctx context.Context, src ai.LocalActivitySource, 
 		return err
 	}
 	for _, t := range turns {
-		if d.HostEnvelope(t.Agent, t.Text) {
-			continue
-		}
 		t.Evidence = r.store.ScopedID("observation", id, t.Session, "id:"+fmt.Sprint(t.Ordinal))
 		if t.UID != "" {
 			t.Evidence = r.store.ScopedID("observation", id, "uid:"+t.UID, "user", fmt.Sprint(t.At))
 		}
-		if t.At < r.start.UnixMilli() {
-			clean, redactErr := attributioncorpus.RedactSensitiveOnly(d.Clean(t.Text))
-			if redactErr != nil || !utf8.ValidString(clean) {
-				t.Text = "[local sanitization failed]"
-				t.Unsafe = true
-			} else {
-				t.Text = clean
-			}
+		if r.full && t.At < r.start.UnixMilli() {
+			t.Text = d.Clean(t.Text)
 			r.events = append(r.events, t.Event)
 			continue
 		}
@@ -323,7 +321,7 @@ func (r *retrospective) discover(ctx context.Context, p AttributionRunPreparatio
 	unique := genericUniqueWitnesses(r.store, requests)
 	for _, u := range requests {
 		seg := attributionsource.GenericSegment{ID: u.ID, Source: u.Session, Agent: u.Agent, Repository: u.Repository, Text: u.Body, Turn: u.Turn, Start: u.Start, End: u.End}
-		if !seg.Allowed() || !unique(u) || u.End.After(r.end) {
+		if !seg.Allowed() || !unique(u) || u.End.After(r.end) || !attributionparity.SafeLocalInput(u.Body) {
 			continue
 		}
 		if r.store.VerifyGenericRequest(ctx, u.ID, u.Source, u.Session, u.Turn, u.Body) != nil {

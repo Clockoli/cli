@@ -33,8 +33,8 @@ func runStrategyD(args []string, out, diag io.Writer) int {
 	f.StringVar(&c.from, "from", "", "first calendar date")
 	f.StringVar(&c.to, "to", "", "exclusive end date")
 	f.StringVar(&c.replay, "replay", "", "offline receipt directory")
-	f.BoolVar(&c.full, "full-session-context", false, "full available conversation context (default)")
-	f.BoolVar(&c.bounded, "bounded-context", false, "legacy three-day context for offline comparison")
+	f.BoolVar(&c.full, "full-session-context", false, "include full available conversation context")
+	f.BoolVar(&c.bounded, "bounded-context", false, "three-day context (default)")
 	f.BoolVar(&c.downstream, "downstream-only", false, "reuse verified ownership for matching turn IDs and times despite changed text")
 	f.StringVar(&c.model, "codex-model", "", "explicit live model")
 	f.StringVar(&c.exe, "codex-executable", "", "explicit live executable")
@@ -112,17 +112,17 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if err != nil || !end.After(start) {
 		return errors.New("invalid end")
 	}
-	// The reporting period limits evaluated turns, not their conversation
-	// ancestry. The bounded mode exists only to compare older frozen requests.
-	live := c.approve != "" || c.exe != "" || c.model != "" || c.ack
-	if c.bounded && (c.full || live) {
-		return errors.New("bounded context is offline only")
+	// The reporting period limits evaluated turns. The frozen independent
+	// evaluation uses three days of preceding context; the existing full
+	// session option permits a separately reviewed wider ancestry.
+	if c.bounded && c.full {
+		return errors.New("conflicting context options")
 	}
-	contextLo := time.Unix(0, 0).UTC()
-	if c.bounded {
-		contextLo = start.AddDate(0, 0, -3).UTC()
+	contextLo := start.AddDate(0, 0, -3).UTC()
+	if c.full {
+		contextLo = time.Unix(0, 0).UTC()
 	}
-	r := retrospective{full: !c.bounded, lo: start.AddDate(0, 0, -3).UTC(), contextLo: contextLo, start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
+	r := retrospective{full: c.full, lo: start.AddDate(0, 0, -3).UTC(), contextLo: contextLo, start: start.UTC(), end: end.UTC(), in: c.input, out: c.out, tasks: map[string]string{}}
 	seal, err := snapshotDigest(c.input)
 	if err != nil {
 		return err

@@ -29,7 +29,7 @@ var sensitive = []replacement{
 	{"email", `(?<!\w)[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}`},
 	{"private_path", `(?<!\w)(?:~/(?:[^\s,;:]+)|/(?:Users|home|private|var|opt|root)/[^\s,;:]+)`},
 	{"handle", `(?<!\w)@[A-Za-z][\w.-]{2,}`},
-	{"phone", `(?<![\w#./:_-])(?:\+\d[\d ()-]{8,}\d|\(\d{2,4}\)[ -]?\d{2,4}[ -]\d{3,4}|\d{3}[ -]\d{3}[ -]\d{4})(?![\w./:_-])`},
+	{"phone", `(?<!\w)(?:\+?\d[\d ()-]{8,}\d)(?!\w)`},
 }
 
 var sensitiveRegex = func() []*regexp2.Regexp {

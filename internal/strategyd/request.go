@@ -12,8 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"unicode/utf8"
-
-	"github.com/Clockoli/cli/internal/attributioncorpus"
 )
 
 //go:embed prompt
@@ -294,15 +292,7 @@ func catalog(records []Record, start, end int64) ([]string, []byte, error) {
 	buf.WriteByte('{')
 	for i, k := range keys {
 		r := latest[k]
-		title, err := attributioncorpus.RedactSensitiveOnly(r.Title)
-		if err != nil {
-			return nil, nil, err
-		}
-		description, err := attributioncorpus.RedactSensitiveOnly(r.Description)
-		if err != nil {
-			return nil, nil, err
-		}
-		t := Task{Title: title, Description: description}
+		t := Task{Title: r.Title, Description: r.Description}
 		for x := range intervals[k] {
 			t.Intervals = append(t.Intervals, x)
 		}
@@ -387,15 +377,7 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 		s := by[k]
 		if s == nil {
 			order = append(order, k)
-			titles := make([]string, 0, len(e.Titles))
-			for _, title := range e.Titles {
-				clean, err := attributioncorpus.RedactSensitiveOnly(title)
-				if err != nil {
-					return p, err
-				}
-				titles = append(titles, clean)
-			}
-			s = &Session{ID: fmt.Sprint("S", len(order)), Titles: titles, Context: []Turn{}}
+			s = &Session{ID: fmt.Sprint("S", len(order)), Titles: append([]string{}, e.Titles...), Context: []Turn{}}
 			by[k] = s
 		}
 		id := fmt.Sprint("Q", len(p.Events)+1)
