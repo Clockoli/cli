@@ -53,6 +53,9 @@ func TestStrategyIncrementalLateTaskAndUnchangedCycle(t *testing.T) {
 	if err != nil || first.Awaiting != 1 || first.Calls != 0 || first.Published != 1 || runner.calls != 0 {
 		t.Fatalf("no-task first pass: %+v %d %v", first, runner.calls, err)
 	}
+	if _, active, err := store.ReadReconciliationActiveEngine(ctx, scopeID, evidence); err != nil || active {
+		t.Fatalf("pending case displaced existing matching engine: %t %v", active, err)
+	}
 	record := clockolitime.Record{ID: "01K3X7Q8N8F4J7R2JQZ5AKP1MD", ActorKind: scope.ActorKind, ActorID: scope.ActorID, TaskKind: "manual", TaskID: "work-entry", URL: "https://example.test/tasks/release", Title: "Release notes", StartUTC: at.Add(2 * time.Hour), EndUTC: at.Add(3 * time.Hour)}
 	if err := store.ImportClockoliSnapshot(ctx, scope, clockolitime.AttributionSnapshot{Completeness: clockolitime.Complete, Records: []clockolitime.Record{record}}); err != nil {
 		t.Fatal(err)

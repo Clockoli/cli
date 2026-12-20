@@ -228,15 +228,13 @@ func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []R
 	defer tx.Rollback()
 	for i := range sets {
 		p := &sets[i]
-		if p.Activate {
-			var manual int
-			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM manual_decisions WHERE obs_id=?1) OR EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN attribution_overrides a ON a.context_id=d.context_id AND a.candidate_id=d.candidate_id WHERE d.evidence_id=?1 AND d.scope_id=?2)`, p.EvidenceID, p.ScopeID).Scan(&manual)
-			if err != nil {
-				return errors.New("activitystore: manual decision read failed")
-			}
-			if manual != 0 {
-				return ErrConflict
-			}
+		var manual int
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM manual_decisions WHERE obs_id=?1) OR EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN attribution_overrides a ON a.context_id=d.context_id AND a.candidate_id=d.candidate_id WHERE d.evidence_id=?1 AND d.scope_id=?2)`, p.EvidenceID, p.ScopeID).Scan(&manual)
+		if err != nil {
+			return errors.New("activitystore: manual decision read failed")
+		}
+		if manual != 0 {
+			return ErrConflict
 		}
 		if err := s.publishReconciliationBatchTx(ctx, tx, p.ScopeID, p.Decisions, 0, true, p); err != nil {
 			return err

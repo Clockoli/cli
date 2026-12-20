@@ -121,12 +121,15 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 			ScopeID: scope, EvidenceID: e.Evidence, AlgorithmVersion: "strategy-d", ModelID: model, PromptVersion: "session-d",
 			ExpectedVersion: selection.Versions[e.Evidence], CandidateSetID: setID, ContextID: contextID,
 			CaseContextID: selection.ContextIDs[e.Evidence], InstructionDigest: selection.InstructionDigests[e.Evidence],
-			SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: revision, SemanticState: state, Activate: true,
+			SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: revision, SemanticState: state,
+			Activate: state == "assigned" || state == "unrelated",
 		}
-		if active, found, e := store.ReadReconciliationActiveEngine(ctx, scope, e.Evidence); e != nil {
-			return 0, e
-		} else if found {
-			set.ActiveFromAlgorithm, set.ActiveFromModel, set.ActiveFromPrompt = active.Algorithm, active.Model, active.Prompt
+		if set.Activate {
+			if active, found, e := store.ReadReconciliationActiveEngine(ctx, scope, e.Evidence); e != nil {
+				return 0, e
+			} else if found {
+				set.ActiveFromAlgorithm, set.ActiveFromModel, set.ActiveFromPrompt = active.Algorithm, active.Model, active.Prompt
+			}
 		}
 		if state == "assigned" || state == "unrelated" || state == "unresolved" {
 			chosen := strings.Split(owner, "+")
