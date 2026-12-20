@@ -1305,14 +1305,32 @@ func (s *Store) migrate(ctx context.Context) error {
 	if v < 31 {
 		// An instruction-local keyed digest distinguishes native text changes
 		// from deferred catalog/context reviews without storing source content.
-		if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN instruction_digest TEXT NOT NULL DEFAULT ''; PRAGMA user_version=31`); e != nil {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name='instruction_digest')").Scan(&present); e != nil {
+			return errors.New("activitystore: instruction digest migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN instruction_digest TEXT NOT NULL DEFAULT ''`); e != nil {
+				return errors.New("activitystore: instruction digest migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=31"); e != nil {
 			return errors.New("activitystore: instruction digest migration failed")
 		}
 	}
 	if v < 32 {
 		// Packet provenance remains in context_id. This instruction-local
 		// dependency key survives a different grouping of Q/S packet IDs.
-		if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN case_context_id TEXT NOT NULL DEFAULT ''; PRAGMA user_version=32`); e != nil {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name='case_context_id')").Scan(&present); e != nil {
+			return errors.New("activitystore: semantic case migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN case_context_id TEXT NOT NULL DEFAULT ''`); e != nil {
+				return errors.New("activitystore: semantic case migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=32"); e != nil {
 			return errors.New("activitystore: semantic case migration failed")
 		}
 	}

@@ -99,7 +99,9 @@ func TestStrategyVirtualArchive(t *testing.T) {
 		var records []d.Record
 		for key, task := range frozenTasks {
 			for _, interval := range task.Intervals {
-				records = append(records, d.Record{Key: key, Title: task.Title, Description: task.Description, Start: interval[0], End: interval[1], Known: interval[0]})
+				// The final snapshot cannot prove its task title or description
+				// existed earlier. Use an opaque placeholder for scheduling only.
+				records = append(records, d.Record{Key: key, Title: "Task " + key, Start: interval[0], End: interval[1], Known: interval[0]})
 			}
 		}
 		if len(events) == 0 {
