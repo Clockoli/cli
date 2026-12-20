@@ -190,6 +190,14 @@ type ReconciliationCaseSnapshot struct {
 	State             string `json:"-"`
 	Retired           bool   `json:"-"`
 }
+type ReconciliationActiveEngine struct {
+	Algorithm, Model, Prompt string `json:"-"`
+}
+
+func (*Store) ReadReconciliationActiveEngine(context.Context, string, string) (ReconciliationActiveEngine, bool, error) {
+	return ReconciliationActiveEngine{}, false, errUnsupported
+}
+
 type ReconciliationCursor struct {
 	ScopeID       string `json:"-"`
 	ScopeRevision int64  `json:"-"`

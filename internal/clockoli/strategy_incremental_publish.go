@@ -1,0 +1,148 @@
+package clockoli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/Clockoli/cli/internal/activitystore"
+	d "github.com/Clockoli/cli/internal/strategyd"
+)
+
+// strategyIncrementalResult is a validated packet response. A caller may
+// construct it only after Packet.Validate and a durable native usage receipt.
+type strategyIncrementalResult struct {
+	Invocation activitystore.AttributionInvocation
+	Owners     map[string]string
+}
+
+// strategyPublishIncremental replaces individual native cases atomically. It
+// keeps packet provenance in ContextID and a separate stable case dependency
+// in CaseContextID. The active-engine CAS prevents counting both MVP and D.
+func strategyPublishIncremental(ctx context.Context, store *activitystore.Store, scope, model string, plan d.Plan, selection strategyCaseSelection, taskIDs map[string]string, results []strategyIncrementalResult) (int, error) {
+	if len(results) != len(plan.Packets) || len(plan.Events) != len(selection.Selected) {
+		return 0, errors.New("incomplete incremental semantic plan")
+	}
+	revision, valid, err := store.TimeScopeRevision(ctx, scope)
+	if err != nil || !valid {
+		return 0, activitystore.ErrConflict
+	}
+	versions := map[string]int64{}
+	for _, key := range plan.Keys {
+		id := taskIDs[key]
+		if id == "" {
+			return 0, errors.New("missing authorized task identity")
+		}
+		v, found, e := store.AttributionTaskRevision(ctx, id)
+		if e != nil || !found {
+			return 0, activitystore.ErrConflict
+		}
+		versions[id] = v
+	}
+	owners := map[string]string{}
+	calls := map[string]activitystore.AttributionInvocation{}
+	for i, packet := range plan.Packets {
+		result := results[i]
+		if result.Invocation.ID == "" || result.Invocation.ModelID != model || result.Invocation.PromptVersion != "session-d" {
+			return 0, errors.New("invalid incremental invocation")
+		}
+		for _, s := range packet.Sessions {
+			for _, turn := range s.Evaluate {
+				if owners[turn.ID] != "" || result.Owners[turn.ID] == "" {
+					return 0, errors.New("invalid incremental ownership")
+				}
+				owners[turn.ID] = result.Owners[turn.ID]
+				calls[turn.ID] = result.Invocation
+			}
+		}
+	}
+	withheld := map[string]bool{}
+	for _, q := range plan.Withheld {
+		withheld[q] = true
+	}
+	for i := 1; i <= len(plan.Events); i++ {
+		q := fmt.Sprint("Q", i)
+		if withheld[q] {
+			continue
+		}
+		if len(plan.Keys) == 0 {
+			if owners[q] != "" {
+				return 0, errors.New("ownership without task catalog")
+			}
+			continue
+		}
+		if owners[q] == "" {
+			return 0, errors.New("missing validated semantic ownership")
+		}
+	}
+	// Usage is immutable and idempotent. Saving it first permits recovery if a
+	// later publication CAS fails after a provider response has been received.
+	for _, result := range results {
+		if err := store.SaveAttributionInvocation(ctx, result.Invocation); err != nil {
+			return 0, err
+		}
+	}
+	sets := make([]activitystore.ReconciliationCandidateSet, 0, len(plan.Events))
+	for i := 1; i <= len(plan.Events); i++ {
+		q := fmt.Sprint("Q", i)
+		e := plan.Events[q]
+		if !selection.Selected[e.Evidence] || selection.ContextIDs[e.Evidence] == "" || selection.InstructionDigests[e.Evidence] == "" {
+			return 0, errors.New("semantic case identity changed")
+		}
+		ob, found, err := store.ReconciliationObservationByID(ctx, e.Evidence)
+		if err != nil || !found || ob.Role != "user" || ob.TimestampMS != e.At {
+			return 0, activitystore.ErrConflict
+		}
+		state, owner := "assigned", owners[q]
+		if withheld[q] {
+			state = "technical_failure"
+		} else if len(plan.Keys) == 0 {
+			state = "awaiting_task"
+		} else if owner == "unrelated" || owner == "unresolved" {
+			state = owner
+		}
+		contextID := selection.ContextIDs[e.Evidence]
+		call := calls[q]
+		if call.ID != "" {
+			contextID = call.ContextID
+		}
+		setID := store.ScopedID("strategy-d-incremental-set-v1", scope, e.Evidence, contextID)
+		set := activitystore.ReconciliationCandidateSet{
+			ScopeID: scope, EvidenceID: e.Evidence, AlgorithmVersion: "strategy-d", ModelID: model, PromptVersion: "session-d",
+			ExpectedVersion: selection.Versions[e.Evidence], CandidateSetID: setID, ContextID: contextID,
+			CaseContextID: selection.ContextIDs[e.Evidence], InstructionDigest: selection.InstructionDigests[e.Evidence],
+			SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: revision, SemanticState: state, Activate: true,
+		}
+		if active, found, e := store.ReadReconciliationActiveEngine(ctx, scope, e.Evidence); e != nil {
+			return 0, e
+		} else if found {
+			set.ActiveFromAlgorithm, set.ActiveFromModel, set.ActiveFromPrompt = active.Algorithm, active.Model, active.Prompt
+		}
+		if state == "assigned" || state == "unrelated" || state == "unresolved" {
+			chosen := strings.Split(owner, "+")
+			for j, key := range plan.Keys {
+				task := taskIDs[key]
+				decision := activitystore.ReconciliationDecision{
+					ID: store.ScopedID("strategy-d-incremental-decision-v1", setID, task), EvidenceID: e.Evidence,
+					ContextID: contextID, TaskID: task, CandidateID: store.ScopedID("strategy-d-incremental-choice-v1", e.Evidence, task),
+					CandidateSetID: setID, ModelID: model, PromptVersion: "session-d", AlgorithmVersion: "strategy-d",
+					TaskRevision: versions[task], ScopeID: scope, ScopeRevision: revision,
+					SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, Category: "semantic", Outcome: "abstained",
+					SemanticState: state, InvocationID: call.ID,
+				}
+				if slices.Contains(chosen, fmt.Sprint("T", j+1)) {
+					decision.Outcome = "linked"
+					decision.Links = []string{task}
+				}
+				set.Decisions = append(set.Decisions, decision)
+			}
+		}
+		sets = append(sets, set)
+	}
+	if err := store.PublishReconciliationCandidateSets(ctx, sets); err != nil {
+		return 0, err
+	}
+	return len(sets), nil
+}

@@ -94,6 +94,15 @@ func TestSemanticEngineActivationTransfersResourcesWithoutDeletingHistory(t *tes
 		t.Fatal(err)
 	}
 	linked(old.Decisions[0].TaskID)
+	if err := s.SetAttributionCandidateOverride(ctx, old.ContextID, old.Decisions[0].CandidateID, old.Decisions[0].TaskID); err != nil {
+		t.Fatal(err)
+	}
+	next.ExpectedVersion = 1
+	next.ActiveFromAlgorithm, next.ActiveFromModel, next.ActiveFromPrompt = old.AlgorithmVersion, old.ModelID, old.PromptVersion
+	if err := s.PublishReconciliationCandidateSet(ctx, next); !errors.Is(err, ErrConflict) {
+		t.Fatalf("manual correction was replaced: %v", err)
+	}
+	linked(old.Decisions[0].TaskID)
 }
 
 func TestSemanticEngineMigrationPreservesExistingDecisions(t *testing.T) {

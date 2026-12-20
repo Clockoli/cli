@@ -84,6 +84,25 @@ type ReconciliationCaseSnapshot struct {
 	Retired           bool   `json:"-"`
 }
 
+type ReconciliationActiveEngine struct {
+	Algorithm, Model, Prompt string `json:"-"`
+}
+
+func (s *Store) ReadReconciliationActiveEngine(ctx context.Context, scopeID, evidenceID string) (ReconciliationActiveEngine, bool, error) {
+	var v ReconciliationActiveEngine
+	if !digest(scopeID) || !digest(evidenceID) {
+		return v, false, errors.New("activitystore: invalid active engine key")
+	}
+	err := s.db.QueryRowContext(ctx, `SELECT algorithm_version,model_id,prompt_version FROM reconciliation_active_engines WHERE scope_id=? AND evidence_id=?`, scopeID, evidenceID).Scan(&v.Algorithm, &v.Model, &v.Prompt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v, false, nil
+	}
+	if err != nil || !validLabel(v.Algorithm) || !validLabel(v.Model) || !validLabel(v.Prompt) {
+		return ReconciliationActiveEngine{}, false, errors.New("activitystore: active engine read failed")
+	}
+	return v, true, nil
+}
+
 func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evidenceID, algorithm, model, prompt string) (ReconciliationCaseSnapshot, bool, error) {
 	var v ReconciliationCaseSnapshot
 	if !digest(scopeID) || !digest(evidenceID) || !validLabel(algorithm) || !validLabel(model) || !validLabel(prompt) {
@@ -209,6 +228,16 @@ func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []R
 	defer tx.Rollback()
 	for i := range sets {
 		p := &sets[i]
+		if p.Activate {
+			var manual int
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM manual_decisions WHERE obs_id=?1) OR EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN attribution_overrides a ON a.context_id=d.context_id AND a.candidate_id=d.candidate_id WHERE d.evidence_id=?1 AND d.scope_id=?2)`, p.EvidenceID, p.ScopeID).Scan(&manual)
+			if err != nil {
+				return errors.New("activitystore: manual decision read failed")
+			}
+			if manual != 0 {
+				return ErrConflict
+			}
+		}
 		if err := s.publishReconciliationBatchTx(ctx, tx, p.ScopeID, p.Decisions, 0, true, p); err != nil {
 			return err
 		}
