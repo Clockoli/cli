@@ -38,6 +38,7 @@ type ReconciliationCandidateSet struct {
 	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
 	ExpectedVersion                                               int64                    `json:"-"`
 	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
+	InstructionDigest                                             string                   `json:"-"`
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`
 	SemanticState                                                 string                   `json:"-"`
@@ -76,10 +77,11 @@ type ReconciliationPublication struct {
 // ReconciliationCaseSnapshot is a durable per-instruction cache key. It does
 // not expose text, task choices or a packet-local Q/S identity.
 type ReconciliationCaseSnapshot struct {
-	Version   int64  `json:"-"`
-	ContextID string `json:"-"`
-	State     string `json:"-"`
-	Retired   bool   `json:"-"`
+	Version           int64  `json:"-"`
+	ContextID         string `json:"-"`
+	InstructionDigest string `json:"-"`
+	State             string `json:"-"`
+	Retired           bool   `json:"-"`
 }
 
 func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evidenceID, algorithm, model, prompt string) (ReconciliationCaseSnapshot, bool, error) {
@@ -88,11 +90,11 @@ func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evi
 		return v, false, errors.New("activitystore: invalid reconciliation case key")
 	}
 	var retired int
-	err := s.db.QueryRowContext(ctx, `SELECT version,context_id,semantic_state,retired FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, scopeID, evidenceID, algorithm, model, prompt).Scan(&v.Version, &v.ContextID, &v.State, &retired)
+	err := s.db.QueryRowContext(ctx, `SELECT version,context_id,instruction_digest,semantic_state,retired FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, scopeID, evidenceID, algorithm, model, prompt).Scan(&v.Version, &v.ContextID, &v.InstructionDigest, &v.State, &retired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, false, nil
 	}
-	if err != nil || !digest(v.ContextID) || !oneOf(v.State, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
+	if err != nil || !digest(v.ContextID) || v.InstructionDigest != "" && !digest(v.InstructionDigest) || !oneOf(v.State, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
 		return ReconciliationCaseSnapshot{}, false, errors.New("activitystore: reconciliation case read failed")
 	}
 	v.Retired = retired != 0
@@ -232,7 +234,7 @@ func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []R
 }
 
 func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
-	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 1 || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
+	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || p.InstructionDigest != "" && !digest(p.InstructionDigest) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 1 || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
 		return errors.New("activitystore: invalid candidate set")
 	}
 	if p.SemanticState != "" && !oneOf(p.SemanticState, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
@@ -394,11 +396,11 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 			return ErrConflict
 		}
 		var version int64
-		var oldSet, oldContext, oldState string
+		var oldSet, oldContext, oldState, oldDigest string
 		var count int
 		var owner sql.NullString
 		var retired bool
-		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count,source_id,retired,semantic_state FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count, &owner, &retired, &oldState)
+		e := tx.QueryRowContext(ctx, `SELECT version,candidate_set_id,context_id,row_count,source_id,retired,semantic_state,instruction_digest FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion).Scan(&version, &oldSet, &oldContext, &count, &owner, &retired, &oldState, &oldDigest)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return errors.New("activitystore: candidate set read failed")
 		}
@@ -409,9 +411,9 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 		if state == "" {
 			state = "legacy_unknown"
 		}
-		sameSetVersion = !retired && version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions) && oldState == state
+		sameSetVersion = !retired && version > 0 && version == publication.ExpectedVersion && oldSet == publication.CandidateSetID && oldContext == publication.ContextID && count == len(decisions) && oldState == state && oldDigest == publication.InstructionDigest
 		if version != publication.ExpectedVersion {
-			if version != publication.ExpectedVersion+1 || oldSet != publication.CandidateSetID || oldContext != publication.ContextID || count != len(decisions) || oldState != state {
+			if version != publication.ExpectedVersion+1 || oldSet != publication.CandidateSetID || oldContext != publication.ContextID || count != len(decisions) || oldState != state || oldDigest != publication.InstructionDigest {
 				return ErrConflict
 			}
 		} else if version == 0 {
@@ -565,7 +567,7 @@ func (s *Store) publishReconciliationBatchTx(ctx context.Context, tx *sql.Tx, sc
 		if state == "" {
 			state = "legacy_unknown"
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count,source_id,semantic_state) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count,source_id=excluded.source_id,semantic_state=excluded.semantic_state,retired=0`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions), publication.SourceID, state); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_publications(scope_id,evidence_id,algorithm_version,model_id,prompt_version,version,candidate_set_id,context_id,row_count,source_id,semantic_state,instruction_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,evidence_id,algorithm_version,model_id,prompt_version) DO UPDATE SET version=excluded.version,candidate_set_id=excluded.candidate_set_id,context_id=excluded.context_id,row_count=excluded.row_count,source_id=excluded.source_id,semantic_state=excluded.semantic_state,instruction_digest=excluded.instruction_digest,retired=0`, publication.ScopeID, publication.EvidenceID, publication.AlgorithmVersion, publication.ModelID, publication.PromptVersion, publication.ExpectedVersion+1, publication.CandidateSetID, publication.ContextID, len(decisions), publication.SourceID, state, publication.InstructionDigest); err != nil {
 			return errors.New("activitystore: candidate set version write failed")
 		}
 	}

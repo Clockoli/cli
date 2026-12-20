@@ -175,6 +175,7 @@ type ReconciliationCandidateSet struct {
 	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
 	ExpectedVersion                                               int64                    `json:"-"`
 	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
+	InstructionDigest                                             string                   `json:"-"`
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`
 	SemanticState                                                 string                   `json:"-"`
@@ -183,10 +184,11 @@ type ReconciliationCandidateSet struct {
 	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
 type ReconciliationCaseSnapshot struct {
-	Version   int64  `json:"-"`
-	ContextID string `json:"-"`
-	State     string `json:"-"`
-	Retired   bool   `json:"-"`
+	Version           int64  `json:"-"`
+	ContextID         string `json:"-"`
+	InstructionDigest string `json:"-"`
+	State             string `json:"-"`
+	Retired           bool   `json:"-"`
 }
 type ReconciliationCursor struct {
 	ScopeID       string `json:"-"`

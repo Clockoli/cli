@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 30
+const schemaVersion = 31
 
 type Options struct {
 	ConfigDir string
@@ -1300,6 +1300,13 @@ func (s *Store) migrate(ctx context.Context) error {
  PRIMARY KEY(scope_id,evidence_id));
  PRAGMA user_version=30`); e != nil {
 			return errors.New("activitystore: semantic engine migration failed")
+		}
+	}
+	if v < 31 {
+		// An instruction-local keyed digest distinguishes native text changes
+		// from deferred catalog/context reviews without storing source content.
+		if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN instruction_digest TEXT NOT NULL DEFAULT ''; PRAGMA user_version=31`); e != nil {
+			return errors.New("activitystore: instruction digest migration failed")
 		}
 	}
 	var verifier string

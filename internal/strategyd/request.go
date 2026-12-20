@@ -26,6 +26,7 @@ func Prefix() string { return prompt + "DATA:\n" }
 type Record struct {
 	Key, Title, Description string
 	Start, End, Known       int64
+	Open                    bool // Live timer: terminal end is not yet a stable catalog dependency.
 	Metadata                map[string]string
 }
 type Task struct {

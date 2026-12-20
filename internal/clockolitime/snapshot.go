@@ -35,6 +35,9 @@ type Record struct {
 	StartUTC, EndUTC                                     time.Time
 	running                                              bool
 }
+
+func (r Record) IsRunning() bool { return r.running }
+
 type AttributionSnapshot struct {
 	Completeness Completeness
 	Records      []Record
