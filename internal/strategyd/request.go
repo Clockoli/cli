@@ -4,12 +4,14 @@ package strategyd
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/Clockoli/cli/internal/attributioncorpus"
 )
@@ -65,6 +67,106 @@ type Plan struct {
 	Packets         []Packet
 	Withheld        []string
 	WithheldContext []string
+	Reduced         map[string]Reduction
+}
+
+type Reduction struct {
+	OriginalBytes int    `json:"original_bytes"`
+	SentBytes     int    `json:"sent_bytes"`
+	OriginalSHA   string `json:"original_sha256"`
+	SentSHA       string `json:"sent_sha256"`
+}
+
+const packetByteLimit = (258400 - 8573 - 6000) * 100 / 35
+
+func cutPrefix(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func cutSuffix(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	start := len(s) - n
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+// A candidate-independent representative keeps the beginning, center and
+// end of an exceptional instruction. The full sanitized text remains in its
+// native source; only the model wire is reduced.
+func representative(text string, budget int) (string, bool) {
+	const marker = "\n[omitted portion of user-supplied technical evidence]\n"
+	if len(text) <= budget {
+		return text, true
+	}
+	if budget < 256 {
+		return "", false
+	}
+	available := budget - 2*len(marker)
+	if available < 128 {
+		return "", false
+	}
+	head := cutPrefix(text, available/4)
+	middleStart := (len(text) - available/4) / 2
+	for middleStart < len(text) && !utf8.RuneStart(text[middleStart]) {
+		middleStart++
+	}
+	if middleStart < len(head) {
+		middleStart = len(head)
+	}
+	middle := cutPrefix(text[middleStart:], available/4)
+	tail := cutSuffix(text, available-len(head)-len(middle))
+	return head + marker + middle + marker + tail, true
+}
+
+func reduceOversized(tasks []byte, sessions []Session, limit int, p *Plan) []Session {
+	result := make([]Session, 0, len(sessions))
+	for _, session := range sessions {
+		kept := make([]Turn, 0, len(session.Evaluate))
+		for _, turn := range session.Evaluate {
+			minimal := session
+			minimal.Context = []Turn{}
+			minimal.Evaluate = []Turn{{turn.ID, turn.At, ""}}
+			budget := limit - len(encode(Packet{tasks, []Session{minimal}}))
+			minimal.Evaluate[0] = turn
+			if len(encode(Packet{tasks, []Session{minimal}})) > limit {
+				original := turn.Text
+				fit := false
+				for size := budget; size >= 256; size = size * 3 / 4 {
+					candidate, ok := representative(original, size)
+					if !ok {
+						break
+					}
+					turn.Text = candidate
+					minimal.Evaluate[0].Text = candidate
+					if len(encode(Packet{tasks, []Session{minimal}})) <= limit {
+						fit = true
+						break
+					}
+				}
+				if !fit {
+					p.Withheld = append(p.Withheld, turn.ID)
+					continue
+				}
+				p.Reduced[turn.ID] = Reduction{OriginalBytes: len(original), SentBytes: len(turn.Text), OriginalSHA: fmt.Sprintf("%x", sha256.Sum256([]byte(original))), SentSHA: fmt.Sprintf("%x", sha256.Sum256([]byte(turn.Text)))}
+			}
+			kept = append(kept, turn)
+		}
+		session.Evaluate = kept
+		if len(kept) != 0 {
+			result = append(result, session)
+		}
+	}
+	return result
 }
 
 // IsolateUnsafe keeps native identities of individually untransmittable
@@ -139,7 +241,7 @@ func (p Plan) IsolateUnsafe() (Plan, error) {
 		p.Packets = nil
 		return p, nil
 	}
-	packets, err := pack(p.Packets[0].Tasks, sessions, (258400-8573-6000)*100/35-len(Prefix()))
+	packets, err := pack(p.Packets[0].Tasks, sessions, packetByteLimit-len(Prefix()))
 	if err != nil {
 		return p, err
 	}
@@ -232,7 +334,7 @@ func PrepareChronological(events []Event, records []Record, start, end, asOf int
 
 func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	keys, body, err := catalog(records, start, end)
-	p := Plan{Keys: keys, Events: map[string]Event{}, ContextEvents: map[string]Event{}, Withheld: []string{}, WithheldContext: []string{}}
+	p := Plan{Keys: keys, Events: map[string]Event{}, ContextEvents: map[string]Event{}, Withheld: []string{}, WithheldContext: []string{}, Reduced: map[string]Reduction{}}
 	if err != nil {
 		return p, err
 	}
@@ -322,7 +424,9 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	if len(keys) == 0 {
 		return p, nil
 	}
-	p.Packets, err = pack(body, sessions, (258400-8573-6000)*100/35-len(Prefix()))
+	limit := packetByteLimit - len(Prefix())
+	sessions = reduceOversized(body, sessions, limit, &p)
+	p.Packets, err = pack(body, sessions, limit)
 	return p, err
 }
 

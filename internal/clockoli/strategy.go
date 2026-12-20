@@ -204,6 +204,9 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	if err = saveD(c.out, "withheld.json", plan.Withheld); err != nil {
 		return err
 	}
+	if err = saveD(c.out, "reduced.json", plan.Reduced); err != nil {
+		return err
+	}
 	withheldContext := make(map[string]d.Event, len(plan.WithheldContext))
 	for _, id := range plan.WithheldContext {
 		withheldContext[id] = plan.ContextEvents[id]
