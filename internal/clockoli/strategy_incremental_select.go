@@ -115,8 +115,6 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		case prior.InstructionDigest != "" && prior.InstructionDigest != instructionID:
 			out.Selected[e.Evidence] = true
 			out.Reviewed++
-		case prior.State == "unrelated":
-			out.Reused++ // A known unrelated instruction stays local.
 		case prior.ContextID == contextID:
 			out.Reused++
 		case prior.State == "technical_failure":
