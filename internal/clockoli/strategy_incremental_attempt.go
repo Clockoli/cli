@@ -23,6 +23,14 @@ type strategyAttemptMarker struct {
 	StartedMS  int64  `json:"started_ms"`
 }
 
+func strategyAttemptDirectoryKey(model, requestSHA string) string {
+	return sumD([]byte("strategy-d-attempt-v2\x00" + model + "\x00" + requestSHA))
+}
+
+func strategyInvocationID(model, requestSHA, eventsSHA string) string {
+	return sumD([]byte("strategy-d-invocation-v2\x00" + model + "\x00" + requestSHA + "\x00" + eventsSHA))
+}
+
 func strategyAttemptRoot(root string) (string, error) {
 	path := filepath.Join(root, "strategy-d-attempts")
 	if err := privatefs.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -82,7 +90,7 @@ func strategyRecoverCase(root, evidence, caseContext, model string) (strategyInc
 	if err != nil || !ap.UniqueJSON(raw) || json.Unmarshal(raw, &marker) != nil || len(marker.RequestSHA) != 64 || marker.StartedMS <= 0 {
 		return out, true, errors.New("invalid semantic attempt marker")
 	}
-	dir := filepath.Join(base, marker.RequestSHA)
+	dir := filepath.Join(base, strategyAttemptDirectoryKey(model, marker.RequestSHA))
 	if !privateDirectory(dir) {
 		return out, true, errors.New("semantic attempt directory unavailable")
 	}
@@ -114,7 +122,7 @@ func strategyRecoverCase(root, evidence, caseContext, model string) (strategyInc
 				return out, true, errors.New("semantic attempt identity changed")
 			}
 			out.Owner = owners[q]
-			out.Invocation = activitystore.AttributionInvocation{ID: rc.Checksums["events.jsonl"], ContextID: rc.Checksums["request"], ModelID: model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}
+			out.Invocation = activitystore.AttributionInvocation{ID: strategyInvocationID(model, rc.Checksums["request"], rc.Checksums["events.jsonl"]), ContextID: rc.Checksums["request"], ModelID: model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}
 			return out, true, nil
 		}
 	}
@@ -135,7 +143,7 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 	}
 	request := packet.Request()
 	sha := sumD(request)
-	dir := filepath.Join(base, sha)
+	dir := filepath.Join(base, strategyAttemptDirectoryKey(model, sha))
 	if err := privatefs.Mkdir(dir, 0700); err != nil {
 		return nil, errors.New("semantic packet already attempted")
 	}
@@ -220,7 +228,7 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		}
 	}
 	for q, c := range cases {
-		result[c.Evidence] = strategyIncrementalResult{Owner: owners[q], Invocation: activitystore.AttributionInvocation{ID: rc.Checksums["events.jsonl"], ContextID: rc.Checksums["request"], ModelID: model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}}
+		result[c.Evidence] = strategyIncrementalResult{Owner: owners[q], Invocation: activitystore.AttributionInvocation{ID: strategyInvocationID(model, rc.Checksums["request"], rc.Checksums["events.jsonl"]), ContextID: rc.Checksums["request"], ModelID: model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}}
 	}
 	return result, nil
 }

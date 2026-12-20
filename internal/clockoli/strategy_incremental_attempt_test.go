@@ -17,10 +17,12 @@ type inertStrategyRunner struct {
 	calls    int
 	fail     error
 	response []byte
+	prompts  [][]byte
 }
 
-func (r *inertStrategyRunner) RunStructured(context.Context, ap.BatchRequest, []byte) (ap.StructuredResult, error) {
+func (r *inertStrategyRunner) RunStructured(_ context.Context, request ap.BatchRequest, _ []byte) (ap.StructuredResult, error) {
 	r.calls++
+	r.prompts = append(r.prompts, append([]byte(nil), request.Prompt...))
 	if r.fail != nil {
 		return ap.StructuredResult{}, r.fail
 	}
@@ -87,7 +89,7 @@ func TestStrategyAttemptRecoveryAvoidsRepeatedInference(t *testing.T) {
 	if _, err := strategyRunPacket(context.Background(), bad, "synthetic-model", invalid, plan.Packets[0], plan.Events, selection); err == nil || bad.calls != 1 {
 		t.Fatalf("invalid response was accepted: %d %v", bad.calls, err)
 	}
-	base := filepath.Join(invalid, "strategy-d-attempts", sumD(plan.Packets[0].Request()))
+	base := filepath.Join(invalid, "strategy-d-attempts", strategyAttemptDirectoryKey("synthetic-model", sumD(plan.Packets[0].Request())))
 	for _, name := range []string{"failed-response", "failed-events.jsonl", "failed-usage.json", "failure.json"} {
 		if info, err := os.Stat(filepath.Join(base, name)); err != nil || !info.Mode().IsRegular() {
 			t.Fatalf("missing invalid-response provenance %s: %v", name, err)
