@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,6 +113,63 @@ func TestStrategyDPrivateRetrospective(t *testing.T) {
 	}
 	if _, e = os.Stat(filepath.Join(root, "invalid", "calendar.json")); !os.IsNotExist(e) {
 		t.Fatal("published invalid result")
+	}
+	// A later invalid packet must leave the first invocation receipt available
+	// without publishing a partial set of semantic decisions or resources.
+	var longJournal strings.Builder
+	for i := 0; i < 120; i++ {
+		row, _ := json.Marshal(map[string]any{"type": "user", "sessionId": fmt.Sprintf("many-%d", i/60), "timestamp": "2026-08-26T12:00:00Z", "message": map[string]any{"role": "user", "content": fmt.Sprintf("Investigate build step %d: %s", i, strings.Repeat("x", 6000))}})
+		longJournal.Write(row)
+		longJournal.WriteByte('\n')
+	}
+	put(journal, []byte(longJournal.String()))
+	if run("multi-prep") != 0 {
+		t.Fatal("multi packet preparation")
+	}
+	multi := filepath.Join(root, "multi-prep")
+	packets, err := filepath.Glob(filepath.Join(multi, "*", "request"))
+	if err != nil || len(packets) < 2 {
+		t.Fatal("fixture did not create multiple packets", err, len(packets))
+	}
+	for i, path := range packets {
+		dir := filepath.Dir(path)
+		answer := raw
+		if i == 1 {
+			answer = []byte(`{}`)
+		}
+		quoted, _ := json.Marshal(string(answer))
+		stream := []byte(`{"type":"thread.started"}` + "\n" + `{"type":"turn.started"}` + "\n" + `{"type":"item.completed","item":{"type":"agent_message","text":` + string(quoted) + `}}` + "\n" + `{"type":"turn.completed","usage":{"input_tokens":99,"output_tokens":4}}`)
+		put(filepath.Join(dir, "response"), answer)
+		put(filepath.Join(dir, "events.jsonl"), stream)
+		receipt := semanticReceipt{Status: "validated", Model: "offline", Checksums: map[string]string{}}
+		receipt.Usage.Input, receipt.Usage.Output = 99, 4
+		for _, name := range []string{"request", "schema.json", "response", "events.jsonl"} {
+			content, e := os.ReadFile(filepath.Join(dir, name))
+			if e != nil {
+				t.Fatal(e)
+			}
+			receipt.Checksums[name] = sumD(content)
+		}
+		encoded, _ := json.Marshal(receipt)
+		put(filepath.Join(dir, "receipt.json"), encoded)
+	}
+	if run("partial", "--replay", multi) == 0 {
+		t.Fatal("accepted invalid second packet")
+	}
+	if _, e = os.Stat(filepath.Join(root, "partial", "calendar.json")); !os.IsNotExist(e) {
+		t.Fatal("published a partial calendar")
+	}
+	partialDB, e := sql.Open("sqlite", "file:"+filepath.Join(root, "partial", "activity.sqlite")+"?mode=ro")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer partialDB.Close()
+	var invocations, publications int
+	if e = partialDB.QueryRow(`SELECT count(*) FROM attribution_usage`).Scan(&invocations); e != nil || invocations != 2 {
+		t.Fatal("valid transport receipts lost", invocations, e)
+	}
+	if e = partialDB.QueryRow(`SELECT count(*) FROM reconciliation_publications`).Scan(&publications); e != nil || publications != 0 {
+		t.Fatal("partial decisions published", publications, e)
 	}
 	put(journal, []byte("changed"))
 	r := retrospective{in: in}
