@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -26,7 +27,10 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 	mapCtx, cancel := context.WithTimeout(ctx, automaticSourceMapDeadline)
 	defer cancel()
 	mapRoot := filepath.Join(root, "strategy-d-map")
-	inventory, extra, err := automaticSelectedSourceMapCursorProgress(mapCtx, "", automaticSourceMapWorkLimit, selected, 32, allowed, 0, nil, mapRoot, from, to)
+	// Reuse the mapper's durable aged rotation. Without a completion callback
+	// its limit would repeatedly select the same first 32 source paths.
+	unfinished := func(attributionsource.Entry) (bool, error) { return false, nil }
+	inventory, extra, err := automaticSelectedSourceMapCursorProgress(mapCtx, "", automaticSourceMapWorkLimit, selected, 32, allowed, 0, unfinished, mapRoot, from, to)
 	if err != nil {
 		return nil, deferred + extra, err
 	}
@@ -41,13 +45,24 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 	}
 	var events []d.Event
 	if len(inventory) > 0 {
-		extracted, err := attributionsource.Extract(ctx, attributionsource.ExtractConfig{Sources: inventory, IdentityKey: key, CohortStartUTC: from, CutoffUTC: to})
-		if err != nil {
-			return nil, deferred, err
+		ids := make([]string, 0, len(inventory))
+		for id := range inventory {
+			ids = append(ids, id)
 		}
-		events, err = strategyIncrementalEvents(ctx, store, extracted, inventory, windowStart, asOf)
-		if err != nil {
-			return nil, deferred, err
+		sort.Strings(ids)
+		for _, id := range ids {
+			one := map[string]attributionsource.Entry{id: inventory[id]}
+			extracted, e := attributionsource.Extract(ctx, attributionsource.ExtractConfig{Sources: one, IdentityKey: key, CohortStartUTC: from, CutoffUTC: to})
+			if e != nil {
+				deferred++
+				continue
+			}
+			more, e := strategyIncrementalEvents(ctx, store, extracted, one, windowStart, asOf)
+			if e != nil {
+				deferred++
+				continue
+			}
+			events = append(events, more...)
 		}
 	}
 	if selected["hermes"] {
