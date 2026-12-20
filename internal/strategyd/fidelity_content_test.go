@@ -110,3 +110,20 @@ func TestUnsafeContextRetainsNativeIdentityWithoutBlockingCurrentTurn(t *testing
 		t.Fatal("valid current turn blocked")
 	}
 }
+
+func TestNoTaskCatalogRetainsEligibleNativeRequests(t *testing.T) {
+	p, err := Prepare([]Event{
+		{Agent: "codex", Root: "one", Session: "one", Evidence: "earlier-native", Text: "Plan the work", At: 5},
+		{Agent: "codex", Root: "one", Session: "one", Evidence: "current-native", Text: "Continue", At: 20},
+	}, nil, 10, 100)
+	if err != nil || len(p.Keys) != 0 || len(p.Packets) != 0 || len(p.Events) != 1 || len(p.ContextEvents) != 1 {
+		t.Fatalf("empty catalog discarded native identity: %+v %v", p, err)
+	}
+	if p.Events["Q1"].Evidence != "current-native" || p.ContextEvents["H1"].Evidence != "earlier-native" {
+		t.Fatal("wrong native provenance")
+	}
+	p, err = p.IsolateUnsafe()
+	if err != nil || len(p.Withheld) != 0 {
+		t.Fatal("pending request was withheld", err)
+	}
+}

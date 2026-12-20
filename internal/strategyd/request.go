@@ -71,6 +71,23 @@ type Plan struct {
 // turns while preparing independent safe instructions in their original
 // logical conversations. It never converts a failed safety check into consent.
 func (p Plan) IsolateUnsafe() (Plan, error) {
+	if len(p.Packets) == 0 {
+		for i := 1; i <= len(p.Events); i++ {
+			id := fmt.Sprint("Q", i)
+			e := p.Events[id]
+			if e.Unsafe || !safeText(e.Text) {
+				p.Withheld = append(p.Withheld, id)
+			}
+		}
+		for i := 1; i <= len(p.ContextEvents); i++ {
+			id := fmt.Sprint("H", i)
+			e := p.ContextEvents[id]
+			if e.Unsafe || !safeText(e.Text) {
+				p.WithheldContext = append(p.WithheldContext, id)
+			}
+		}
+		return p, nil
+	}
 	allSafe := true
 	for _, packet := range p.Packets {
 		if !packet.SafeForTransmission() {
@@ -216,7 +233,7 @@ func PrepareChronological(events []Event, records []Record, start, end, asOf int
 func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 	keys, body, err := catalog(records, start, end)
 	p := Plan{Keys: keys, Events: map[string]Event{}, ContextEvents: map[string]Event{}, Withheld: []string{}, WithheldContext: []string{}}
-	if err != nil || len(keys) == 0 {
+	if err != nil {
 		return p, err
 	}
 	events = append([]Event(nil), events...)
@@ -301,6 +318,9 @@ func Prepare(events []Event, records []Record, start, end int64) (Plan, error) {
 			return a.At < b.At || a.At == b.At && ai < bi
 		})
 		sessions = append(sessions, *s)
+	}
+	if len(keys) == 0 {
+		return p, nil
 	}
 	p.Packets, err = pack(body, sessions, (258400-8573-6000)*100/35-len(Prefix()))
 	return p, err

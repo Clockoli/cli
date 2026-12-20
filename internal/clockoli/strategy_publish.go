@@ -102,7 +102,7 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 			return badReceipt
 		}
 	}
-	if live {
+	if live && len(plan.Packets) > 0 {
 		mode = "live"
 		approved := strings.Split(c.approve, ",")
 		if c.replay != "" || !c.ack || c.model == "" || !filepath.IsAbs(c.exe) || len(approved) != len(plan.Packets) {
@@ -154,6 +154,27 @@ func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockol
 			ContextID:      r.store.ScopedID("session-d-withheld-context", r.scope, ev),
 			SourceID:       ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: rev,
 		})
+	}
+	if len(plan.Keys) == 0 {
+		for i := 1; i <= len(plan.Events); i++ {
+			q := fmt.Sprint("Q", i)
+			if ownership[q] != "" {
+				continue
+			}
+			ownership[q] = "awaiting_task"
+			ev := plan.Events[q].Evidence
+			ob, found, e := r.store.ReconciliationObservationByID(ctx, ev)
+			if e != nil || !found {
+				return fmt.Errorf("pending semantic observation: %w", activitystore.ErrConflict)
+			}
+			sets = append(sets, activitystore.ReconciliationCandidateSet{
+				ScopeID: r.scope, EvidenceID: ev, AlgorithmVersion: algorithm,
+				ModelID: "local", PromptVersion: "session-d", SemanticState: "awaiting_task",
+				CandidateSetID: r.store.ScopedID("session-d-awaiting-set", r.scope, ev),
+				ContextID:      r.store.ScopedID("session-d-awaiting-context", r.scope, ev),
+				SourceID:       ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: rev,
+			})
+		}
 	}
 	for i, p := range plan.Packets {
 		var rc semanticReceipt
