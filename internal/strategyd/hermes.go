@@ -187,6 +187,9 @@ func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selecte
 		for id := range closure {
 			ids = append(ids, id)
 		}
+		if len(ids) > 900 {
+			return nil, errors.New("selected Hermes lineage exceeds SQL bind limit")
+		}
 		slices.Sort(ids)
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 		query = `select ` + sessionColumns + ` from sessions where started_at<? and id in (` + placeholders + `) order by started_at`
@@ -213,6 +216,11 @@ func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selecte
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
+	}
+	for _, id := range selected {
+		if by[id] == nil {
+			return nil, errors.New("selected Hermes session is not a direct native thread")
+		}
 	}
 	messageQuery := `select id,session_id,role,coalesce(message_uid,''),timestamp,coalesce(content,''),coalesce(tool_call_id,''),coalesce(tool_calls,''),display_kind is null and coalesce(_compressed_summary,0)=0 from messages where timestamp<? order by id`
 	messageArgs := []any{hi}
