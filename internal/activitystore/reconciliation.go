@@ -268,7 +268,7 @@ func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []R
 }
 
 func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {
-	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || p.CaseContextID != "" && !digest(p.CaseContextID) || p.InstructionDigest != "" && !digest(p.InstructionDigest) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 1 || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
+	if !validCandidateSetKey(p) || !digest(p.CandidateSetID) || !digest(p.ContextID) || p.CaseContextID != "" && !digest(p.CaseContextID) || p.InstructionDigest != "" && !digest(p.InstructionDigest) || !digest(p.SourceID) || p.ExpectedVersion < 0 || p.ExpectedVersion == int64(^uint64(0)>>1) || p.ScopeRevision < 0 || p.ScopeRevision == 0 && !oneOf(p.SemanticState, "awaiting_task", "technical_failure") || len(p.Decisions) > 8192 || p.SourceCursor.Status != "complete" || !digest(p.SourceCursor.Fingerprint) || p.SourceCursor.SourceIdentity != "" && !digest(p.SourceCursor.SourceIdentity) || p.SourceCursor.Generation < 1 || p.SourceCursor.Offset < 0 || p.SourceCursor.SourceSize < 0 {
 		return errors.New("activitystore: invalid candidate set")
 	}
 	if p.SemanticState != "" && !oneOf(p.SemanticState, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {

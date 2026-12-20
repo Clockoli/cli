@@ -133,6 +133,17 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 	if !privateDirectory(dir) {
 		return nil, errors.New("unsafe semantic packet directory")
 	}
+	submitted := false
+	var reserved []string
+	defer func() {
+		if submitted {
+			return
+		}
+		for _, marker := range reserved {
+			_ = os.Remove(marker)
+		}
+		_ = os.RemoveAll(dir)
+	}()
 	cases := map[string]strategyAttemptCase{}
 	for _, session := range packet.Sessions {
 		for _, turn := range session.Evaluate {
@@ -154,13 +165,16 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 	}
 	marker, _ := json.Marshal(strategyAttemptMarker{sha, time.Now().UnixMilli()})
 	for _, c := range cases {
-		if err := strategyWriteOnce(filepath.Join(base, c.Context+".json"), marker); err != nil {
+		path := filepath.Join(base, c.Context+".json")
+		if err := strategyWriteOnce(path, marker); err != nil {
 			return nil, errors.New("semantic case already attempted")
 		}
+		reserved = append(reserved, path)
 	}
 	if err := strategyWriteOnce(filepath.Join(dir, "submitted"), []byte("1\n")); err != nil {
 		return nil, err
 	}
+	submitted = true
 	rc, response, files, err := liveD(ctx, runner, packet, model)
 	if err != nil {
 		for name, body := range files {
