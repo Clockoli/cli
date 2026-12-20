@@ -60,7 +60,7 @@ func TestStrategyDPrivateRetrospective(t *testing.T) {
 		t.Fatal("missing sources")
 	}
 	journal := filepath.Join(in, "claude", "projects", "test", "session.jsonl")
-	put(journal, []byte(`{"type":"user","sessionId":"abc","timestamp":"2026-08-20T12:00:00Z","message":{"role":"user","content":"Plan the drift investigation"}}`+"\n"+`{"type":"user","sessionId":"abc","timestamp":"2026-08-26T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Investigate"},{"type":"text","text":"drift"}]}}`+"\n"))
+	put(journal, []byte(`{"type":"user","sessionId":"abc","timestamp":"2026-08-24T12:00:00Z","message":{"role":"user","content":"Plan the drift investigation"}}`+"\n"+`{"type":"user","sessionId":"abc","timestamp":"2026-08-26T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Investigate"},{"type":"text","text":"drift"}]}}`+"\n"))
 	seal, e := snapshotDigest(in)
 	if e != nil {
 		t.Fatal(e)
@@ -118,7 +118,7 @@ func TestStrategyDPrivateRetrospective(t *testing.T) {
 	// without publishing a partial set of semantic decisions or resources.
 	var longJournal strings.Builder
 	for i := 0; i < 120; i++ {
-		row, _ := json.Marshal(map[string]any{"type": "user", "sessionId": fmt.Sprintf("many-%d", i/60), "timestamp": "2026-08-26T12:00:00Z", "message": map[string]any{"role": "user", "content": fmt.Sprintf("Investigate build step %d: %s", i, strings.Repeat("x", 6000))}})
+		row, _ := json.Marshal(map[string]any{"type": "user", "sessionId": fmt.Sprintf("many-%d", i/60), "timestamp": "2026-08-26T12:00:00Z", "message": map[string]any{"role": "user", "content": fmt.Sprintf("Investigate build step %d: %s", i, strings.Repeat("inspect operation state and update tests. ", 300))}})
 		longJournal.Write(row)
 		longJournal.WriteByte('\n')
 	}
