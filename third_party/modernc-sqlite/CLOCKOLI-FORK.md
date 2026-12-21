@@ -1,0 +1,9 @@
+# Clockoli's local SQLite driver fork
+
+This is a pinned local copy of `modernc.org/sqlite` v1.60.1 under its BSD-3-Clause license (`LICENSE`); retain `LICENSE-3RD-PARTY.md` and the other upstream notices. The default SQLite VFS and generated `lib/` implementation are unchanged; only upstream absolute home-path text in generated provenance comments and explanatory examples was sanitized.
+
+Clockoli adds `OpenedMainFileIdentity.FileControlMainFileIdentity()` in `fcntl.go` and `opened_identity_{unix,windows,unsupported}.go`. On a pinned `*sql.Conn.Raw` callback, the method identifies the SQLite connection's *already-opened* main database file, not a separately opened pathname. The built-in locking VFS pointer is pinned at driver initialization; a later change to SQLite's process-wide default VFS cannot make a non-locking VFS trusted. Unix obtains device/inode via `fstat` on that VFS's file descriptor; Windows obtains volume serial/file index from its opened HANDLE. Other platforms fail closed. No handle is retained or closed by the identity method. These IDs are valid for comparing concurrently opened files on one filesystem, not durable global IDs or content hashes.
+
+This fork must be kept in sync deliberately with upstream: the Unix method depends on the pinned version's `TunixFile` layout; the Windows method uses SQLite's `SQLITE_FCNTL_WIN32_GET_HANDLE`. Run the opening-window swap, same-bytes replacement, cross-process WAL/checkpoint, and native target-platform tests before updating the upstream version. Cross-compilation alone is not native runtime validation. Do not switch to a read-only custom VFS without proving cross-process WAL locking and shared-memory behavior.
+
+The additions were made by Clockoli contributors; they are not upstream SQLite APIs. No real agent history is included in this fork.

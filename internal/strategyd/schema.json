@@ -1,0 +1,41 @@
+{
+ "additionalProperties": false,
+ "properties": {
+  "sessions": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "exceptions": {
+      "items": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "type": "array"
+     },
+     "id": {
+      "type": "string"
+     },
+     "primary": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "id",
+     "primary",
+     "exceptions"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  }
+ },
+ "required": [
+  "sessions"
+ ],
+ "type": "object"
+}

@@ -1,0 +1,26 @@
+[
+  {
+    "id": "example-conversation",
+    "title": "Release notes",
+    "current_node": "assistant-1",
+    "mapping": {
+      "root": {"id": "root", "parent": null, "children": ["user-1"], "message": null},
+      "user-1": {
+        "id": "user-1", "parent": "root", "children": ["assistant-1"],
+        "message": {
+          "id": "user-message-1", "author": {"role": "user"},
+          "create_time": 1787745600.25,
+          "content": {"content_type": "text", "parts": ["Prepare the release notes"]}
+        }
+      },
+      "assistant-1": {
+        "id": "assistant-1", "parent": "user-1", "children": [],
+        "message": {
+          "id": "assistant-message-1", "author": {"role": "assistant"},
+          "create_time": 1787745660.0,
+          "content": {"content_type": "text", "parts": ["Draft ready"]}
+        }
+      }
+    }
+  }
+]

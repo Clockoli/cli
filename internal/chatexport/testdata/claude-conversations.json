@@ -1,0 +1,11 @@
+[
+  {
+    "uuid": "claude-demo-conversation",
+    "name": "Prepare release notes",
+    "chat_messages": [
+      {"uuid": "c-user-1", "sender": "human", "created_at": "2026-08-26T12:00:00Z", "content": [{"type": "text", "text": "Prepare the release notes"}, {"type": "image", "source": "attachment"}]},
+      {"uuid": "c-assistant-1", "sender": "assistant", "created_at": "2026-08-26T12:01:00Z", "content": [{"type": "text", "text": "Draft prepared"}]},
+      {"uuid": "c-user-2", "sender": "human", "created_at": "2026-08-26T12:02:00Z", "content": [{"type": "text", "text": "Continue with the examples"}], "future_unknown": {"x": 1}}
+    ]
+  }
+]

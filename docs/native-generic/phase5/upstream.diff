@@ -1,0 +1,1061 @@
+diff --git a/pkg/ai/ai.go b/pkg/ai/ai.go
+index de1a1f9..10aa0a8 100644
+--- a/pkg/ai/ai.go
++++ b/pkg/ai/ai.go
+@@ -18 +17,0 @@ import (
+-	"github.com/spf13/viper"
+@@ -27,0 +27 @@ import (
++	"github.com/spf13/viper"
+@@ -53,0 +54 @@ type ParserConfig struct {
++	sqliteAfter       time.Time // SQLite cursors use the global cutoff, not file discovery.
+@@ -329 +330,2 @@ func parseAIHeartbeats(
+-			checkpoint: state,
++			checkpoint:  state,
++			sqliteAfter: after,
+@@ -333,3 +335,3 @@ func parseAIHeartbeats(
+-	// Parsers reading SQLite databases do not take part in checkpoints. They keep
+-	// their own per-database cursors and use the global cutoff, which keeps row
+-	// hashes out of the checkpoint file that is loaded and rewritten on every sync.
++	// SQLite-only parsers do not take part in file checkpoints. Mixed parsers
++	// checkpoint their files, but SQLite still uses independent per-table cursors
++	// and the global cutoff (never file discovery or session cutoffs).
+@@ -364,2 +366,2 @@ func parseAIHeartbeats(
+-		Crush(sqliteConfig),
+-		CursorAgent(sqliteConfig),
++		Crush(parserConfig((Crush{}).Name())),
++		CursorAgent(parserConfig((CursorAgent{}).Name())),
+@@ -368 +370 @@ func parseAIHeartbeats(
+-		Forge(sqliteConfig),
++		Forge(parserConfig((Forge{}).Name())),
+@@ -371 +373 @@ func parseAIHeartbeats(
+-		KiloCode(sqliteConfig),
++		KiloCode(parserConfig((KiloCode{}).Name())),
+@@ -380,2 +382,2 @@ func parseAIHeartbeats(
+-		QuickDesk(sqliteConfig),
+-		Warp(sqliteConfig),
++		QuickDesk(parserConfig((QuickDesk{}).Name())),
++		Warp(parserConfig((Warp{}).Name())),
+@@ -383 +385 @@ func parseAIHeartbeats(
+-		Zed(sqliteConfig),
++		Zed(parserConfig((Zed{}).Name())),
+@@ -397 +399,4 @@ func parseAIHeartbeats(
+-		heartbeats, err := parseHeartbeats(ctx, p, func(report aiPanicReport) {
++		// Generic parsers return file and cursor rows through this call-local
++		// sideband. Provenance never enters heartbeat records or persisted state.
++		parseCtx := context.WithValue(ctx, genericAIResultKey{}, &genericAIResult{})
++		heartbeats, err := parseHeartbeats(parseCtx, p, func(report aiPanicReport) {
+@@ -406,15 +411 @@ func parseAIHeartbeats(
+-		if err != nil {
+-			logger.Errorf("unexpected error occurred at %q: %s", p.Name(), err)
+-
+-			if before != nil {
+-				checkpoints.Parsers[p.Name()] = before
+-			}
+-
+-			continue
+-		}
+-
+-		if tracked[p.Name()] {
+-			heartbeats = checkpoints.Parsers[p.Name()].filter(heartbeats)
+-		}
+-
+-		aiHeartbeats = append(aiHeartbeats, heartbeats...)
++		aiHeartbeats = collectAIParserHeartbeats(parseCtx, aiHeartbeats, p, heartbeats, err, before, checkpoints)
+@@ -423,2 +414,2 @@ func parseAIHeartbeats(
+-	// Drop state left by parsers that no longer use checkpoints, such as sqlite
+-	// cursors stored by earlier builds.
++	// Drop state left by parsers that no longer use file checkpoints, such as
++	// SQLite-only cursors stored by earlier builds.
+@@ -446,0 +438,29 @@ func parseAIHeartbeats(
++// SQLite parsers commit cursors as rows are read, so their parsed heartbeats
++// must survive later failures. Generic file prefixes are filtered and retried;
++// other file parsers roll back their checkpoint on error.
++func collectAIParserHeartbeats(ctx context.Context, collected Heartbeats, parser Parser, parsed Heartbeats, parseErr error, before *parserCheckpoint, checkpoints *syncCheckpoints) Heartbeats {
++	if parseErr != nil {
++		log.Extract(ctx).Errorf("unexpected error occurred at %q: %s", parser.Name(), parseErr)
++	}
++	if sources, ok := ctx.Value(genericAIResultKey{}).(*genericAIResult); ok && sources.ready {
++		// A failed file is deliberately not source-checkpointed. Filter its
++		// completed prefix now so another unchanged retry cannot resend it.
++		if before != nil {
++			collected = append(collected, checkpoints.Parsers[parser.Name()].filter(sources.files)...)
++		} else {
++			collected = append(collected, sources.files...)
++		}
++		return append(collected, sources.sqlite...)
++	}
++	if parseErr != nil {
++		if before != nil {
++			checkpoints.Parsers[parser.Name()] = before
++			return collected
++		}
++	}
++	if before != nil {
++		parsed = checkpoints.Parsers[parser.Name()].filter(parsed)
++	}
++	return append(collected, parsed...)
++}
++
+@@ -1653 +1673 @@ func (f *entityExclusions) loadParams(ctx context.Context, h heartbeat.Heartbeat
+-	if err := ini.ReadInConfig(v, fp); err != nil {
++	if err := ini.ReadInConfigContext(ctx, v, fp); err != nil {
+diff --git a/pkg/ai/ai_internal_test.go b/pkg/ai/ai_internal_test.go
+index b84e537..24e50ad 100644
+--- a/pkg/ai/ai_internal_test.go
++++ b/pkg/ai/ai_internal_test.go
+@@ -5,0 +6 @@ import (
++	"database/sql"
+@@ -12,0 +14 @@ import (
++	"strings"
+@@ -13,0 +16 @@ import (
++	"time"
+@@ -14,0 +18 @@ import (
++	"github.com/Clockoli/cli/pkg/log"
+@@ -18 +21,0 @@ import (
+-	"github.com/Clockoli/cli/pkg/log"
+@@ -42,0 +46,8 @@ type errorParser struct{}
++type mixedSQLitePanicParser struct{ provider genericAIProvider }
++
++func (p mixedSQLitePanicParser) Parse(ctx context.Context) (Heartbeats, error) {
++	return parseGenericAIProvider(ctx, p.provider)
++}
++
++func (mixedSQLitePanicParser) Name() string { return "mixed-sqlite-panic" }
++
+@@ -86,0 +98,116 @@ func TestParseHeartbeats_Error(t *testing.T) {
++// Exercise the collector boundary: file failure must not discard a committed
++// SQLite row or resend a valid prefix of an unchanged malformed file.
++func TestAISyncMixedGenericSourcesPartialRetry(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	t.Setenv("USERPROFILE", home)
++	t.Setenv("WAKATIME_HOME", home)
++	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
++	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
++	paths, err := kiloCodePaths(t.Context())
++	require.NoError(t, err)
++	root := paths.roots[0]
++	require.NoError(t, os.MkdirAll(filepath.Join(root, "task"), 0o700))
++	file := filepath.Join(root, "task", "ui_messages.json")
++	line := `{"timestamp":"2026-09-06T12:02:00Z","session_id":"file","input_tokens":11}` + "\n"
++	require.NoError(t, os.WriteFile(file, []byte(line+strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
++	require.NoError(t, os.MkdirAll(paths.sqliteRoots[0], 0o700))
++	dbPath := filepath.Join(paths.sqliteRoots[0], "state.db")
++	db, err := sql.Open("sqlite", dbPath)
++	require.NoError(t, err)
++	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
++	require.NoError(t, err)
++	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"db","input_tokens":13}`)
++	require.NoError(t, err)
++	require.NoError(t, db.Close())
++	badDB := filepath.Join(paths.sqliteRoots[0], "broken.db")
++	require.NoError(t, os.WriteFile(badDB, []byte("not a database"), 0o600))
++	v := viper.New()
++	v.Set("internal-config", filepath.Join(home, "internal.cfg"))
++	var logs bytes.Buffer
++	ctx := log.ToContext(t.Context(), log.New(&logs))
++	sync := func() Heartbeats {
++		t.Helper()
++		got, err := parseAIHeartbeats(ctx, time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC), nil, Config{V: v})
++		require.NoError(t, err)
++		var result Heartbeats
++		for _, h := range got {
++			if h.AISession == "file" || h.AISession == "db" || h.AISession == "db-new" {
++				result = append(result, h)
++			}
++		}
++		return result
++	}
++	first := sync()
++	require.Len(t, first, 2, "file prefix and independently committed SQLite row")
++	assert.ElementsMatch(t, []int64{11, 13}, []int64{first[0].AIInputTokens, first[1].AIInputTokens})
++	assert.NotContains(t, logs.String(), root)
++	assert.Empty(t, sync(), "unchanged malformed file must not duplicate prefix or cursor rows")
++	require.NoError(t, os.WriteFile(file, []byte(line+`{"timestamp":"2026-09-06T12:03:00Z","session_id":"file","input_tokens":17}`+"\n"), 0o600))
++	require.NoError(t, os.Remove(badDB))
++	db, err = sql.Open("sqlite", dbPath)
++	require.NoError(t, err)
++	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:02:30Z","session_id":"db-new","input_tokens":19}`)
++	require.NoError(t, err)
++	require.NoError(t, db.Close())
++	third := sync()
++	require.Len(t, third, 2, "successful file filtering must leave older SQLite rows intact")
++	assert.ElementsMatch(t, []int64{17, 19}, []int64{third[0].AIInputTokens, third[1].AIInputTokens})
++	assert.Empty(t, sync())
++}
++
++func TestMixedSQLiteCursorRowsSurviveLaterTablePanic(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("WAKATIME_HOME", home)
++	dbPath := filepath.Join(home, "provider.db")
++	db, err := sql.Open("sqlite", dbPath)
++	require.NoError(t, err)
++	for _, table := range []string{"first", "second"} {
++		_, err = db.Exec(`CREATE TABLE ` + table + ` (payload TEXT)`)
++		require.NoError(t, err)
++		_, err = db.Exec(`INSERT INTO `+table+` VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"`+table+`","input_tokens":13}`)
++		require.NoError(t, err)
++	}
++	require.NoError(t, db.Close())
++	filePath := filepath.Join(home, "messages.json")
++	require.NoError(t, os.WriteFile(filePath, []byte(`{"timestamp":"2026-09-06T12:02:00Z","session_id":"file","input_tokens":7}`), 0o600))
++
++	panicSecond := true // Provider-local callback, never a process-global hook.
++	parser := mixedSQLitePanicParser{}
++	parser.provider = genericAIProvider{
++		parser: parser, roots: []string{filePath}, extensions: map[string]bool{".json": true},
++		sqliteRoots: []string{dbPath}, sqliteTables: []string{"first", "second"},
++		config: ParserConfig{After: time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC)},
++		sqliteEvents: func(table string, row map[string]any) []genericAIEvent {
++			if table == "second" && panicSecond {
++				panic("synthetic second table failure")
++			}
++			return []genericAIEvent{genericAIEventFromValue(genericAISQLiteDecodeRow(row))}
++		},
++	}
++	ctx := context.WithValue(t.Context(), genericAIResultKey{}, &genericAIResult{})
++	parsed, parseErr := parseHeartbeats(ctx, parser, nil)
++	require.ErrorContains(t, parseErr, "synthetic second table failure")
++	require.Empty(t, parsed, "panic boundary clears direct parser result")
++	cursorPath, err := genericAISQLiteCursorPath(ctx, parser.provider, dbPath, "first")
++	require.NoError(t, err)
++	cursor, err := readGenericAISQLiteCursor(cursorPath)
++	require.NoError(t, err)
++	require.NotNil(t, cursor.RowID, "first table has already committed its cursor")
++	got := collectAIParserHeartbeats(ctx, nil, parser, parsed, parseErr, nil, nil)
++	require.Len(t, got, 2, "file and cursor-backed first table row must survive later panic")
++	assert.Equal(t, "file", got[0].AISession)
++	assert.Equal(t, int64(7), got[0].AIInputTokens)
++	assert.Equal(t, "first", got[1].AISession)
++	assert.Equal(t, int64(13), got[1].AIInputTokens)
++
++	panicSecond = false
++	ctx = context.WithValue(t.Context(), genericAIResultKey{}, &genericAIResult{})
++	parsed, parseErr = parseHeartbeats(ctx, parser, nil)
++	require.NoError(t, parseErr)
++	got = collectAIParserHeartbeats(ctx, nil, parser, parsed, parseErr, nil, nil)
++	require.Len(t, got, 2, "uncheckpointed file repeats, but committed SQLite row does not")
++	assert.Equal(t, "file", got[0].AISession)
++	assert.Equal(t, "second", got[1].AISession)
++}
++
+diff --git a/pkg/ai/ai_test.go b/pkg/ai/ai_test.go
+index aa7d4b9..a7b8c8f 100644
+--- a/pkg/ai/ai_test.go
++++ b/pkg/ai/ai_test.go
+@@ -29,0 +30,34 @@ import (
++func TestWithAISyncFreshConfigParentStillParsesAgentHeartbeats(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	t.Setenv("USERPROFILE", home)
++	t.Setenv("WAKATIME_HOME", filepath.Join(home, "wakatime"))
++	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
++	entity, err := filepath.Abs("testdata/main.go")
++	require.NoError(t, err)
++	entity = filepath.ToSlash(entity)
++	transcriptDir := filepath.Join(home, ".claude", "projects", "sample-project")
++	require.NoError(t, os.MkdirAll(transcriptDir, 0o700))
++	transcript := filepath.Join(transcriptDir, "session.jsonl")
++	line := `{"timestamp":"2026-03-18T12:30:00Z","toolUseResult":{"filePath":"` + entity + `","content":"synthetic"}}` + "\n"
++	require.NoError(t, os.WriteFile(transcript, []byte(line), 0o600))
++	lastActivity := time.Date(2026, 3, 18, 12, 30, 0, 0, time.UTC)
++	require.NoError(t, os.Chtimes(transcript, lastActivity, lastActivity))
++	v := viper.New()
++	parent := filepath.Join(home, "fresh", "nested")
++	v.Set("internal-config", filepath.Join(parent, "internal.cfg"))
++	v.Set("internal.ai_logs_last_parsed_at", "2026-03-18T11:00:00Z")
++	parsed := false
++	handle := ai.WithAISync(ai.Config{V: v})(func(_ context.Context, hh []heartbeat.Heartbeat) ([]heartbeat.Result, error) {
++		for _, h := range hh {
++			if h.Category == heartbeat.AICodingCategory.String() && h.Time == float64(lastActivity.Unix()) {
++				parsed = true
++			}
++		}
++		return nil, nil
++	})
++	_, err = handle(t.Context(), []heartbeat.Heartbeat{{Entity: entity, EntityType: heartbeat.FileType, Time: float64(lastActivity.Add(time.Hour).Unix())}})
++	require.NoError(t, err)
++	require.True(t, parsed, "fresh config parent skipped AI parsing")
++}
++
+diff --git a/pkg/ai/checkpoints_internal_test.go b/pkg/ai/checkpoints_internal_test.go
+index 57c572d..ebd3a5f 100644
+--- a/pkg/ai/checkpoints_internal_test.go
++++ b/pkg/ai/checkpoints_internal_test.go
+@@ -11,0 +12 @@ import (
++	"github.com/Clockoli/cli/pkg/heartbeat"
+@@ -15 +15,0 @@ import (
+-	"github.com/Clockoli/cli/pkg/heartbeat"
+@@ -170 +170 @@ func TestSyncCheckpointQuietSessionDoesNotLowerDiscovery(t *testing.T) {
+-func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
++func TestAISyncSQLiteOnlyParsersUseCursorsAndMixedParsersCheckpointFiles(t *testing.T) {
+@@ -178,0 +179,2 @@ func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
++	// SQLite-only parsers have no file checkpoint; mixed parsers checkpoint
++	// only transcript files while their SQLite row cursors remain separate.
+@@ -184,0 +187,4 @@ func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
++	mixed := map[string]bool{
++		(Crush{}).Name(): true, (CursorAgent{}).Name(): true, (Forge{}).Name(): true,
++		(KiloCode{}).Name(): true, (QuickDesk{}).Name(): true, (Warp{}).Name(): true, (Zed{}).Name(): true,
++	}
+@@ -207 +213,6 @@ func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
+-		assert.NotContains(t, state.Parsers, name, "sqlite parser %s must not be checkpointed", name)
++		if mixed[name] {
++			require.Contains(t, state.Parsers, name, "mixed parser %s needs a file checkpoint", name)
++			assert.Empty(t, state.Parsers[name].Sources)
++		} else {
++			assert.NotContains(t, state.Parsers, name, "sqlite-only parser %s must not be checkpointed", name)
++		}
+diff --git a/pkg/ai/generic_json.go b/pkg/ai/generic_json.go
+index b7e88e4..72e0dee 100644
+--- a/pkg/ai/generic_json.go
++++ b/pkg/ai/generic_json.go
+@@ -8,0 +9 @@ import (
++	"errors"
+@@ -25,0 +27 @@ type genericAIProvider struct {
++	observer            *genericObservation
+@@ -40,0 +43,9 @@ type genericAIProvider struct {
++	entryInfo           func(os.DirEntry) (os.FileInfo, error)
++}
++
++type genericAIResultKey struct{}
++
++type genericAIResult struct {
++	files  Heartbeats
++	sqlite Heartbeats
++	ready  bool
+@@ -89,3 +100,6 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-	paths, err := provider.transcriptPaths()
+-	if err != nil {
+-		return nil, err
++	if o, ok := ctx.Value(genericObservationKey{}).(*genericObservation); ok {
++		if o == nil || o.scan == nil {
++			return nil, errGenericObservation
++		}
++		provider.observer = o
++		return nil, o.scan(ctx, provider)
+@@ -92,0 +107 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
++	paths, discoveryErr := provider.transcriptPaths()
+@@ -95,2 +110 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-
+-	logger := log.Extract(ctx)
++	readErr := discoveryErr
+@@ -98,0 +113 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
++		var prefix Heartbeats
+@@ -100 +115,3 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-			return parseGenericAITranscript(ctx, provider, path)
++			beats, parseErr := parseGenericAITranscript(ctx, provider, path)
++			prefix = beats
++			return beats, parseErr
+@@ -102,0 +120 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
++			heartbeats = append(heartbeats, prefix...)
+@@ -104 +122 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-				return nil, ctxErr
++				return heartbeats, errors.Join(readErr, ctxErr)
+@@ -107 +125 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-			logger.Warnf("failed parsing %s transcript %q: %s", provider.parser.Name(), path, err)
++			readErr = errors.Join(readErr, fmt.Errorf("%s transcript read incomplete: %w", provider.parser.Name(), genericAIPrivatePathError(err)))
+@@ -115,3 +133,5 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-	sqliteHeartbeats, err := parseGenericAISQLite(ctx, provider)
+-	if err != nil {
+-		return nil, err
++	// File discovery can overlap earlier sessions; SQLite cursors must keep
++	// the caller's global cutoff independent of that file checkpoint.
++	sqliteProvider := provider
++	if !provider.config.sqliteAfter.IsZero() {
++		sqliteProvider.config.After = provider.config.sqliteAfter
+@@ -118,0 +139,9 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
++	sqliteProvider.config.checkpoint = nil
++	// Publish file provenance before entering SQLite: a later panic cannot
++	// return through this function to mark the sideband ready.
++	if result, ok := ctx.Value(genericAIResultKey{}).(*genericAIResult); ok {
++		result.files, result.ready = heartbeats, true
++	}
++	sqliteHeartbeats, err := parseGenericAISQLite(ctx, sqliteProvider)
++	return append(heartbeats, sqliteHeartbeats...), errors.Join(readErr, err)
++}
+@@ -120 +149,17 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
+-	return append(heartbeats, sqliteHeartbeats...), nil
++// Avoid exposing provider file names in parser errors, including paths embedded
++// by the OS or the SQLite driver. Keep cancellation distinguishable to callers.
++func genericAIPrivatePathError(err error) error {
++	if errors.Is(err, context.Canceled) {
++		return context.Canceled
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		return context.DeadlineExceeded
++	}
++	// These fixed diagnostics contain no file or URI and drive resumable scans.
++	if strings.Contains(err.Error(), "sqlite parsing exceeded byte budget") {
++		return errors.New("sqlite parsing exceeded byte budget")
++	}
++	if strings.Contains(err.Error(), "sqlite row exceeds transcript size limit") {
++		return errors.New("sqlite row exceeds transcript size limit")
++	}
++	return errors.New("provider source read failed")
+@@ -126,0 +172,5 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
++	var discoveryErr error
++	entryInfo := g.entryInfo
++	if entryInfo == nil {
++		entryInfo = os.DirEntry.Info
++	}
+@@ -135 +185 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-			if os.IsNotExist(err) {
++			if os.IsNotExist(err) && aiDiscoveryPathAbsent(root) {
+@@ -139 +189,2 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-			return nil, fmt.Errorf("failed to stat %s data path %q: %s", g.parser.Name(), root, err)
++			discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to stat %s data path: %w", g.parser.Name(), genericAIPrivatePathError(err)))
++			continue
+@@ -143 +194,5 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-			if g.accepts(root) && timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
++			accepted, acceptErr := g.accepts(root)
++			if acceptErr != nil {
++				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to inspect %s data path: %w", g.parser.Name(), genericAIPrivatePathError(acceptErr)))
++			}
++			if accepted && timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
+@@ -152 +207,2 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-				return walkErr
++				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to walk %s data path: %w", g.parser.Name(), genericAIPrivatePathError(walkErr)))
++				return nil
+@@ -155 +211,8 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-			if entry.IsDir() || !g.accepts(path) || seen[path] {
++			if entry.IsDir() || seen[path] {
++				return nil
++			}
++			accepted, acceptErr := g.accepts(path)
++			if acceptErr != nil {
++				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to inspect %s data path: %w", g.parser.Name(), genericAIPrivatePathError(acceptErr)))
++			}
++			if !accepted {
+@@ -159,2 +222,6 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-			info, err := entry.Info()
+-			if err != nil || !timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
++			info, err := entryInfo(entry)
++			if err != nil {
++				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to inspect %s data path: %w", g.parser.Name(), genericAIPrivatePathError(err)))
++				return nil
++			}
++			if !timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
+@@ -170 +237 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-			return nil, fmt.Errorf("failed to walk %s data path %q: %s", g.parser.Name(), root, err)
++			discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to walk %s data path: %w", g.parser.Name(), genericAIPrivatePathError(err)))
+@@ -174 +241 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-	return paths, nil
++	return paths, discoveryErr
+@@ -177 +244 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
+-func (g genericAIProvider) accepts(path string) bool {
++func (g genericAIProvider) accepts(path string) (bool, error) {
+@@ -181 +248 @@ func (g genericAIProvider) accepts(path string) bool {
+-			return true
++			return true, nil
+@@ -186 +253,2 @@ func (g genericAIProvider) accepts(path string) bool {
+-			return !genericAITranscriptHasTokens(messagesPath)
++			hasTokens, scanErr := genericAITranscriptHasTokens(messagesPath)
++			return !hasTokens && scanErr == nil, scanErr
+@@ -191 +259 @@ func (g genericAIProvider) accepts(path string) bool {
+-		return true
++		return true, nil
+@@ -194 +262 @@ func (g genericAIProvider) accepts(path string) bool {
+-	return g.extensions[strings.ToLower(filepath.Ext(name))]
++	return g.extensions[strings.ToLower(filepath.Ext(name))], nil
+@@ -197 +265 @@ func (g genericAIProvider) accepts(path string) bool {
+-func genericAITranscriptHasTokens(path string) bool {
++func genericAITranscriptHasTokens(path string) (bool, error) {
+@@ -201 +269 @@ func genericAITranscriptHasTokens(path string) bool {
+-		return false
++		return false, genericAIPrivatePathError(err)
+@@ -204 +272,2 @@ func genericAITranscriptHasTokens(path string) bool {
+-	for _, value := range genericAIJSONValues(contents) {
++	values, scanErr := genericAIJSONValues(contents)
++	for _, value := range values {
+@@ -211 +280 @@ func genericAITranscriptHasTokens(path string) bool {
+-					return true
++					return true, scanErr
+@@ -217 +286 @@ func genericAITranscriptHasTokens(path string) bool {
+-	return false
++	return false, scanErr
+@@ -233 +302 @@ func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, p
+-		return nil, fmt.Errorf("failed reading transcript: %s", err)
++		return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(err))
+@@ -236 +305 @@ func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, p
+-	values := genericAIJSONValues(contents)
++	values, scanErr := genericAIJSONValues(contents)
+@@ -243,0 +313,3 @@ func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, p
++		if scanErr != nil {
++			return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(scanErr))
++		}
+@@ -247 +319,8 @@ func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, p
+-	return genericAIHeartbeats(ctx, provider, path, values)
++	heartbeats, err := genericAIHeartbeats(ctx, provider, path, values)
++	if err != nil {
++		return heartbeats, err
++	}
++	if scanErr != nil {
++		return heartbeats, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(scanErr))
++	}
++	return heartbeats, nil
+@@ -254 +333 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-		return nil, fmt.Errorf("failed opening transcript: %s", err)
++		return nil, fmt.Errorf("failed opening transcript: %w", genericAIPrivatePathError(err))
+@@ -260 +339 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-		return nil, fmt.Errorf("failed stating transcript: %s", err)
++		return nil, fmt.Errorf("failed stating transcript: %w", genericAIPrivatePathError(err))
+@@ -267 +346 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-			return nil, fmt.Errorf("failed seeking transcript: %s", err)
++			return nil, fmt.Errorf("failed seeking transcript: %w", genericAIPrivatePathError(err))
+@@ -280 +359 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-			return nil, fmt.Errorf("failed reading transcript: %s", err)
++			return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(err))
+@@ -300,2 +379,3 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-			logger.Warnf("failed parsing %s transcript line from %q: %s", providerName, path, err)
+-			logger.Debugf("failed parsing transcript line: %s", line)
++			// The malformed line may contain prompts or credentials. Even
++			// verbose diagnostics must not quote source bytes.
++			logger.Warnf("failed parsing %s transcript line", providerName)
+@@ -310 +390 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-		return nil, fmt.Errorf("failed reading transcript: %s", err)
++		return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(err))
+@@ -316 +396 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
+-func genericAIJSONValues(contents []byte) []any {
++func genericAIJSONValues(contents []byte) ([]any, error) {
+@@ -320 +400 @@ func genericAIJSONValues(contents []byte) []any {
+-			return values
++			return values, nil
+@@ -323 +403 @@ func genericAIJSONValues(contents []byte) []any {
+-		return []any{document}
++		return []any{document}, nil
+@@ -338 +418,4 @@ func genericAIJSONValues(contents []byte) []any {
+-	return values
++	if err := scanner.Err(); err != nil {
++		return values, genericAIPrivatePathError(err)
++	}
++	return values, nil
+@@ -454 +537 @@ func genericAIHeartbeats(
+-func genericAIEvents(path string, values iter.Seq[any]) iter.Seq[genericAIEvent] {
++func genericAIEvents(path string, values iter.Seq[any], observer *genericObservation) iter.Seq[genericAIEvent] {
+@@ -461 +544 @@ func genericAIEvents(path string, values iter.Seq[any]) iter.Seq[genericAIEvent]
+-			event := genericAIEventFromValue(value)
++			event := observer.decode(value)
+@@ -496 +579 @@ func genericAIHeartbeatsFromValues(
+-	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values), &genericAIParseState{})
++	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values, provider.observer), &genericAIParseState{})
+diff --git a/pkg/ai/generic_json_internal_test.go b/pkg/ai/generic_json_internal_test.go
+index 9bcbf26..f92a03a 100644
+--- a/pkg/ai/generic_json_internal_test.go
++++ b/pkg/ai/generic_json_internal_test.go
+@@ -3,0 +4 @@ import (
++	"bytes"
+@@ -4,0 +6,2 @@ import (
++	"database/sql"
++	"errors"
+@@ -10,0 +14,2 @@ import (
++	"github.com/Clockoli/cli/pkg/heartbeat"
++	"github.com/Clockoli/cli/pkg/log"
+@@ -13 +17,0 @@ import (
+-	"github.com/Clockoli/cli/pkg/heartbeat"
+@@ -15,0 +20,16 @@ import (
++func TestImmediateChildPathsRejectsNonDirectoryAncestor(t *testing.T) {
++	root := t.TempDir()
++	blocked := filepath.Join(root, "file-parent")
++	if err := os.WriteFile(blocked, []byte("not a directory"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	paths, err := immediateChildPaths(filepath.Join(blocked, "nested"), "history.db")
++	if err == nil || len(paths) != 0 || strings.Contains(err.Error(), root) {
++		t.Fatalf("malformed root treated as absent or exposed: %d %v", len(paths), err)
++	}
++	paths, err = immediateChildPaths(filepath.Join(root, "absent", "nested"), "history.db")
++	if err != nil || len(paths) != 0 {
++		t.Fatalf("absent optional root rejected: %d %v", len(paths), err)
++	}
++}
++
+@@ -108 +128,3 @@ func TestGenericAITranscriptHasTokensMissingFile(t *testing.T) {
+-	assert.False(t, genericAITranscriptHasTokens(filepath.Join(t.TempDir(), "missing.json")))
++	found, err := genericAITranscriptHasTokens(filepath.Join(t.TempDir(), "missing.json"))
++	require.Error(t, err)
++	assert.False(t, found)
+@@ -151,0 +174,12 @@ func TestGenericAITranscriptPathsFiltersAndDeduplicates(t *testing.T) {
++func TestGenericAIJSONLinesDoesNotLogMalformedTranscriptContent(t *testing.T) {
++	secret := "synthetic-private-prompt"
++	path := filepath.Join(t.TempDir(), "session.jsonl")
++	require.NoError(t, os.WriteFile(path, []byte(`{"prompt":"`+secret+`",invalid}`+"\n"), 0o600))
++	var output bytes.Buffer
++	ctx := log.ToContext(t.Context(), log.New(&output, log.WithVerbose(true)))
++	_, err := genericAIJSONLines(ctx, "Droid", path)
++	require.NoError(t, err)
++	assert.NotContains(t, output.String(), secret, "malformed source content entered verbose logs")
++	assert.NotContains(t, output.String(), path, "local source path entered verbose logs")
++}
++
+@@ -178,0 +213,104 @@ func TestParseGenericAITranscriptMissingFile(t *testing.T) {
++func TestGenericAIProviderMixedSourcesRetainBeatsAndRetryFailedFile(t *testing.T) {
++	t.Setenv("WAKATIME_HOME", t.TempDir())
++	root := t.TempDir()
++	failed := filepath.Join(root, "a.jsonl")
++	succeeded := filepath.Join(root, "b.jsonl")
++	data := `{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}` + "\n"
++	require.NoError(t, os.WriteFile(failed, []byte(strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
++	require.NoError(t, os.WriteFile(succeeded, []byte(data), 0o600))
++	dbPath := filepath.Join(root, "events.db")
++	db, err := sql.Open("sqlite", dbPath)
++	require.NoError(t, err)
++	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
++	require.NoError(t, err)
++	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"db","input_tokens":13}`)
++	require.NoError(t, err)
++	require.NoError(t, db.Close())
++	corruptDB := filepath.Join(root, "corrupt.db")
++	require.NoError(t, os.WriteFile(corruptDB, []byte("not a sqlite database"), 0o600))
++
++	checkpoint := &parserCheckpoint{Sessions: make(map[string]*sessionCheckpoint)}
++	provider := genericAIProvider{
++		parser: QuickDesk{}, config: ParserConfig{checkpoint: checkpoint},
++		roots: []string{root}, extensions: map[string]bool{".jsonl": true}, sqliteRoots: []string{corruptDB, dbPath},
++	}
++	got, err := parseGenericAIProvider(t.Context(), provider)
++	require.ErrorContains(t, err, "transcript read incomplete")
++	assert.ErrorContains(t, err, "sqlite store read incomplete")
++	require.Len(t, got, 2)
++	assert.ElementsMatch(t, []int64{11, 13}, []int64{got[0].AIInputTokens, got[1].AIInputTokens})
++	assert.NotContains(t, err.Error(), root)
++	_, markedFailed := checkpoint.Sources[failed]
++	assert.False(t, markedFailed)
++	_, markedSucceeded := checkpoint.Sources[succeeded]
++	assert.True(t, markedSucceeded)
++
++	require.NoError(t, os.WriteFile(failed, []byte(strings.Replace(data, `"input_tokens":11`, `"input_tokens":17`, 1)), 0o600))
++	provider.sqliteRoots = []string{dbPath}
++	got, err = parseGenericAIProvider(t.Context(), provider)
++	require.NoError(t, err)
++	require.Len(t, got, 1)
++	assert.Equal(t, int64(17), got[0].AIInputTokens)
++}
++
++func TestGenericAIProviderCancellationRetainsCompletedFile(t *testing.T) {
++	t.Setenv("WAKATIME_HOME", t.TempDir())
++	root := t.TempDir()
++	file := filepath.Join(root, "session.jsonl")
++	require.NoError(t, os.WriteFile(file, []byte(`{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}`+"\n"), 0o600))
++	dbPath := filepath.Join(root, "events.db")
++	db, err := sql.Open("sqlite", dbPath)
++	require.NoError(t, err)
++	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
++	require.NoError(t, err)
++	_, err = db.Exec(`INSERT INTO events VALUES ('{}')`)
++	require.NoError(t, err)
++	require.NoError(t, db.Close())
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	provider := genericAIProvider{
++		parser: QuickDesk{}, roots: []string{file}, extensions: map[string]bool{".jsonl": true},
++		sqliteRoots: []string{dbPath}, sqliteEvents: func(string, map[string]any) []genericAIEvent { cancel(); return nil },
++	}
++	got, err := parseGenericAIProvider(ctx, provider)
++	require.ErrorIs(t, err, context.Canceled)
++	require.Len(t, got, 1)
++	assert.Equal(t, int64(11), got[0].AIInputTokens)
++}
++
++func TestGenericAIPrivatePathsAbsentFromErrors(t *testing.T) {
++	root := t.TempDir()
++	blocking := filepath.Join(root, "private-component")
++	require.NoError(t, os.WriteFile(blocking, nil, 0o600))
++	private := filepath.Join(blocking, "session.jsonl")
++	provider := genericAIProvider{parser: QuickDesk{}, roots: []string{private}, extensions: map[string]bool{".jsonl": true}}
++	_, err := provider.transcriptPaths()
++	require.Error(t, err)
++	assert.NotContains(t, err.Error(), root)
++
++	for _, ext := range []string{".json", ".jsonl"} {
++		_, err := parseGenericAITranscript(t.Context(), provider, private+ext)
++		require.Error(t, err)
++		assert.NotContains(t, err.Error(), root)
++	}
++	_, err = genericAISQLitePaths(QuickDesk{}, ParserConfig{}, []string{filepath.Join(blocking, "state.db")})
++	require.Error(t, err)
++	assert.NotContains(t, err.Error(), root)
++	_, err = parseGenericAISQLiteDB(t.Context(), provider, filepath.Join(blocking, "state.db"))
++	require.Error(t, err)
++	assert.NotContains(t, err.Error(), root)
++}
++
++func TestGenericAITranscriptPathsRejectNonDirectoryAncestorWithoutDroppingIndependentFile(t *testing.T) {
++	root := t.TempDir()
++	blocked := filepath.Join(root, "blocked")
++	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
++	good := filepath.Join(root, "good.json")
++	require.NoError(t, os.WriteFile(good, []byte(`{"timestamp":"2026-09-06T12:00:00Z","input_tokens":11}`), 0o600))
++	provider := genericAIProvider{parser: QuickDesk{}, roots: []string{filepath.Join(blocked, "nested", "bad.json"), good}, extensions: map[string]bool{".json": true}}
++	paths, err := provider.transcriptPaths()
++	require.ErrorContains(t, err, "failed to stat")
++	assert.NotContains(t, err.Error(), root)
++	assert.Equal(t, []string{good}, paths)
++}
++
+@@ -483,0 +622,93 @@ func TestGenericAIJSONLinesReadsTailOfLargeTranscript(t *testing.T) {
++
++func TestGenericAIDiscoveryFailureRetainsIndependentSources(t *testing.T) {
++	t.Setenv("WAKATIME_HOME", t.TempDir())
++	root := t.TempDir()
++	file := filepath.Join(root, "session.json")
++	require.NoError(t, os.WriteFile(file, []byte(`{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}`), 0o600))
++	blocked := filepath.Join(root, "blocked")
++	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
++	dbPath := filepath.Join(root, "events.db")
++	db, err := sql.Open("sqlite", dbPath)
++	require.NoError(t, err)
++	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
++	require.NoError(t, err)
++	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"db","input_tokens":13}`)
++	require.NoError(t, err)
++	require.NoError(t, db.Close())
++	corruptDB := filepath.Join(root, "corrupt.db")
++	require.NoError(t, os.WriteFile(corruptDB, []byte("invalid database"), 0o600))
++
++	provider := genericAIProvider{
++		parser: QuickDesk{}, roots: []string{filepath.Join(blocked, "private.json"), file},
++		extensions: map[string]bool{".json": true}, sqliteRoots: []string{dbPath, corruptDB},
++	}
++	got, err := parseGenericAIProvider(t.Context(), provider)
++	require.ErrorContains(t, err, "failed to stat")
++	assert.ErrorContains(t, err, "sqlite store read incomplete")
++	assert.NotContains(t, err.Error(), root)
++	require.Len(t, got, 2)
++	assert.ElementsMatch(t, []int64{11, 13}, []int64{got[0].AIInputTokens, got[1].AIInputTokens})
++}
++
++func TestGenericAIEntryInfoFailureReportsPartialDiscovery(t *testing.T) {
++	root := t.TempDir()
++	for _, name := range []string{"a.json", "b.json", "c.json"} {
++		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(`{"input_tokens":1}`), 0o600))
++	}
++	provider := genericAIProvider{
++		parser: QuickDesk{}, roots: []string{root}, extensions: map[string]bool{".json": true},
++		entryInfo: func(entry os.DirEntry) (os.FileInfo, error) {
++			if entry.Name() == "b.json" {
++				return nil, errors.New("private-marker")
++			}
++			return entry.Info()
++		},
++	}
++	paths, err := provider.transcriptPaths()
++	require.ErrorContains(t, err, "failed to inspect")
++	assert.NotContains(t, err.Error(), "private-marker")
++	assert.ElementsMatch(t, []string{filepath.Join(root, "a.json"), filepath.Join(root, "c.json")}, paths)
++	got, err := parseGenericAIProvider(t.Context(), provider)
++	require.ErrorContains(t, err, "failed to inspect")
++	require.Len(t, got, 2)
++}
++
++func TestGenericAIJSONFallbackScannerFailureRetainsUncheckpointedPrefix(t *testing.T) {
++	t.Setenv("WAKATIME_HOME", t.TempDir())
++	root := t.TempDir()
++	path := filepath.Join(root, "session.json")
++	valid := `{"timestamp":"2026-09-06T12:00:00Z","session_id":"file","input_tokens":11}` + "\n"
++	require.NoError(t, os.WriteFile(path, []byte(valid+strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
++	checkpoint := &parserCheckpoint{Sessions: make(map[string]*sessionCheckpoint)}
++	provider := genericAIProvider{
++		parser: QuickDesk{}, roots: []string{path}, extensions: map[string]bool{".json": true},
++		config: ParserConfig{checkpoint: checkpoint},
++	}
++	got, err := parseGenericAIProvider(t.Context(), provider)
++	require.ErrorContains(t, err, "transcript read incomplete")
++	assert.NotContains(t, err.Error(), root)
++	require.Len(t, got, 1)
++	assert.Equal(t, int64(11), got[0].AIInputTokens)
++	_, cached := checkpoint.Sources[path]
++	assert.False(t, cached)
++	require.NoError(t, os.WriteFile(path, []byte(valid), 0o600))
++	got, err = parseGenericAIProvider(t.Context(), provider)
++	require.NoError(t, err)
++	require.Len(t, got, 1)
++}
++
++func TestGenericAIPreferenceScannerFailureIsReported(t *testing.T) {
++	root := t.TempDir()
++	original := filepath.Join(root, "session.json")
++	messages := filepath.Join(root, "session.messages.json")
++	require.NoError(t, os.WriteFile(original, []byte(`{"input_tokens":9}`), 0o600))
++	require.NoError(t, os.WriteFile(messages, []byte(`{"messages":[{"input_tokens":11}]}`+"\n"+strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
++	provider := genericAIProvider{
++		parser: ClineCLI{}, roots: []string{root}, extensions: map[string]bool{".json": true},
++		preferMessagesFile: true,
++	}
++	paths, err := provider.transcriptPaths()
++	require.ErrorContains(t, err, "failed to inspect")
++	assert.NotContains(t, err.Error(), root)
++	assert.Equal(t, []string{messages}, paths)
++}
+diff --git a/pkg/ai/generic_provider.go b/pkg/ai/generic_provider.go
+index 66718fd..2a3c166 100644
+--- a/pkg/ai/generic_provider.go
++++ b/pkg/ai/generic_provider.go
+@@ -130 +130 @@ func immediateChildPaths(root, name string) ([]string, error) {
+-	if os.IsNotExist(err) {
++	if os.IsNotExist(err) && aiDiscoveryPathAbsent(root) {
+@@ -135 +135 @@ func immediateChildPaths(root, name string) ([]string, error) {
+-		return nil, err
++		return nil, genericAIPrivatePathError(err)
+diff --git a/pkg/ai/generic_sqlite.go b/pkg/ai/generic_sqlite.go
+index 5d21c6c..5dcce80 100644
+--- a/pkg/ai/generic_sqlite.go
++++ b/pkg/ai/generic_sqlite.go
+@@ -7,0 +8 @@ import (
++	"errors"
+@@ -14,2 +14,0 @@ import (
+-	"github.com/Clockoli/cli/pkg/log"
+-
+@@ -32,2 +30,0 @@ func parseGenericAISQLite(
+-	logger := log.Extract(ctx)
+-
+@@ -34,0 +32 @@ func parseGenericAISQLite(
++	var readErr error
+@@ -42 +40 @@ func parseGenericAISQLite(
+-				return nil, ctx.Err()
++				return heartbeats, ctx.Err()
+@@ -45 +43 @@ func parseGenericAISQLite(
+-			logger.Warnf("failed parsing %s sqlite transcript %q: %s", provider.parser.Name(), path, err)
++			readErr = errors.Join(readErr, fmt.Errorf("%s sqlite store read incomplete: %w", provider.parser.Name(), genericAIPrivatePathError(err)))
+@@ -53 +51,4 @@ func parseGenericAISQLite(
+-	return heartbeats, nil
++	if err := parseCtx.Err(); err != nil {
++		readErr = errors.Join(readErr, err)
++	}
++	return heartbeats, readErr
+@@ -68 +69 @@ func genericAISQLitePaths(parser Parser, _ ParserConfig, roots []string) ([]stri
+-			if os.IsNotExist(err) {
++			if os.IsNotExist(err) && aiDiscoveryPathAbsent(root) {
+@@ -72 +73 @@ func genericAISQLitePaths(parser Parser, _ ParserConfig, roots []string) ([]stri
+-			return nil, fmt.Errorf("failed to stat %s sqlite path %q: %s", parser.Name(), root, err)
++			return nil, fmt.Errorf("failed to stat %s sqlite path: %w", parser.Name(), genericAIPrivatePathError(err))
+@@ -98 +99 @@ func genericAISQLitePaths(parser Parser, _ ParserConfig, roots []string) ([]stri
+-			return nil, fmt.Errorf("failed to walk %s sqlite path %q: %s", parser.Name(), root, err)
++			return nil, fmt.Errorf("failed to walk %s sqlite path: %w", parser.Name(), genericAIPrivatePathError(err))
+@@ -117 +118 @@ func parseGenericAISQLiteDB(
+-		return nil, fmt.Errorf("failed opening db: %s", err)
++		return nil, fmt.Errorf("failed opening db: %w", genericAIPrivatePathError(err))
+@@ -138 +139 @@ func parseGenericAISQLiteDB(
+-	logger := log.Extract(ctx)
++	var readErr error
+@@ -142,0 +144,5 @@ func parseGenericAISQLiteDB(
++		// A completed table may return cursor-backed rows even with an error.
++		// Publish once here, before a subsequent table can panic.
++		if result, ok := ctx.Value(genericAIResultKey{}).(*genericAIResult); ok && result.ready {
++			result.sqlite = append(result.sqlite, parsed...)
++		}
+@@ -149 +155 @@ func parseGenericAISQLiteDB(
+-			logger.Warnf("failed parsing %s sqlite table %q from %q: %s", provider.parser.Name(), table, path, err)
++			readErr = errors.Join(readErr, fmt.Errorf("sqlite table %q read incomplete: %w", table, err))
+@@ -153 +159 @@ func parseGenericAISQLiteDB(
+-	return heartbeats, nil
++	return heartbeats, readErr
+@@ -258,0 +265,8 @@ func genericAISQLiteDecodeRow(row map[string]any) map[string]any {
++	return genericAISQLiteObservedRow(row, "", nil)
++}
++
++func genericAISQLiteObservedRow(row map[string]any, table string, observer *genericObservation) map[string]any {
++	if observer != nil {
++		observer.table = table
++		observer.parent = row
++	}
+diff --git a/pkg/ai/generic_sqlite_stub.go b/pkg/ai/generic_sqlite_stub.go
+index 8967589..1e35470 100644
+--- a/pkg/ai/generic_sqlite_stub.go
++++ b/pkg/ai/generic_sqlite_stub.go
+@@ -5 +5,4 @@ package ai
+-import "context"
++import (
++	"context"
++	"time"
++)
+@@ -7 +10,2 @@ import "context"
+-func aiSQLiteBudgetContext(ctx context.Context) context.Context { return ctx }
++func aiSQLiteBudgetContext(ctx context.Context) context.Context                      { return ctx }
++func aiSQLiteBudgetWithTimeout(ctx context.Context, _ time.Duration) context.Context { return ctx }
+diff --git a/pkg/ai/helpers_more_internal_test.go b/pkg/ai/helpers_more_internal_test.go
+index e918a1b..eab45a9 100644
+--- a/pkg/ai/helpers_more_internal_test.go
++++ b/pkg/ai/helpers_more_internal_test.go
+@@ -291,13 +290,0 @@ func TestQwenCodeResolveDir(t *testing.T) {
+-func TestSyncLockClockNow(t *testing.T) {
+-	assert.False(t, syncLockClock{}.Now().IsZero())
+-}
+-
+-func TestSyncLockClockAfterHonorsDelay(t *testing.T) {
+-	delay := 20 * time.Millisecond
+-	startedAt := time.Now()
+-
+-	<-syncLockClock{}.After(delay)
+-
+-	assert.GreaterOrEqual(t, time.Since(startedAt), delay)
+-}
+-
+diff --git a/pkg/ai/sqlite.go b/pkg/ai/sqlite.go
+index 467041d..f88fb81 100644
+--- a/pkg/ai/sqlite.go
++++ b/pkg/ai/sqlite.go
+@@ -20 +19,0 @@ const (
+-	aiSQLiteTimeout = 5 * time.Second
+@@ -27,8 +25,0 @@ const (
+-type aiSQLiteBudgetKey struct{}
+-
+-type aiSQLiteBudget struct {
+-	bytes  int64
+-	spent  time.Duration
+-	active bool
+-}
+-
+@@ -78,0 +70,7 @@ func aiSQLiteBudgetContext(ctx context.Context) context.Context {
++func aiSQLiteBudgetWithTimeout(ctx context.Context, timeout time.Duration) context.Context {
++	if budget, ok := ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget); ok {
++		budget.timeout = timeout
++	}
++	return ctx
++}
++
+@@ -95 +93,5 @@ func aiSQLiteContext(ctx context.Context) (context.Context, context.CancelFunc)
+-	ctx, cancel := context.WithTimeout(ctx, aiSQLiteTimeout-budget.spent)
++	timeout := aiSQLiteTimeout
++	if budget.timeout > 0 {
++		timeout = budget.timeout
++	}
++	ctx, cancel := context.WithTimeout(ctx, timeout-budget.spent)
+diff --git a/pkg/ai/sqlite_cursor.go b/pkg/ai/sqlite_cursor.go
+index 22d5e3b..966851e 100644
+--- a/pkg/ai/sqlite_cursor.go
++++ b/pkg/ai/sqlite_cursor.go
+@@ -490,0 +491,3 @@ func genericAISQLiteRowHeartbeats(
++		if provider.observer != nil {
++			return nil, provider.observer.transformed(table, events)
++		}
+@@ -494 +497 @@ func genericAISQLiteRowHeartbeats(
+-	values := []any{genericAISQLiteDecodeRow(row)}
++	values := []any{genericAISQLiteObservedRow(row, table, provider.observer)}
+@@ -501 +504 @@ func genericAISQLiteRowHeartbeats(
+-		events = append(events, genericAIEventFromValue(value))
++		events = append(events, provider.observer.decode(value))
+@@ -503,0 +507,3 @@ func genericAISQLiteRowHeartbeats(
++	if provider.observer != nil {
++		return nil, provider.observer.err
++	}
+diff --git a/pkg/ai/sqlite_internal_test.go b/pkg/ai/sqlite_internal_test.go
+index 06cec70..d64da50 100644
+--- a/pkg/ai/sqlite_internal_test.go
++++ b/pkg/ai/sqlite_internal_test.go
+@@ -75 +75 @@ func TestGenericAISQLiteContinuesAfterCorruptDatabase(t *testing.T) {
+-	require.NoError(t, err)
++	require.ErrorContains(t, err, "sqlite store read incomplete")
+@@ -318,0 +319,12 @@ func TestAISQLiteTimeBudgetDoesNotCancelOtherParsers(t *testing.T) {
++func TestAISQLiteLocalTimeoutPreservesDefaultBudget(t *testing.T) {
++	ctx := aiSQLiteBudgetWithTimeout(aiSQLiteBudgetContext(t.Context()), 15*time.Second)
++	ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).spent = aiSQLiteTimeout
++	parseCtx, cancel := aiSQLiteContext(ctx)
++	defer cancel()
++	deadline, ok := parseCtx.Deadline()
++	require.True(t, ok)
++	require.Greater(t, time.Until(deadline), 8*time.Second)
++	require.NoError(t, parseCtx.Err())
++	require.NoError(t, ctx.Err())
++}
++
+@@ -463 +475 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
+-	require.NoError(t, err)
++	require.ErrorContains(t, err, "byte budget")
+@@ -471 +483 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
+-	require.NoError(t, err)
++	require.ErrorContains(t, err, "byte budget")
+diff --git a/pkg/ai/sync_lock.go b/pkg/ai/sync_lock.go
+index 4da96d3..80ae009 100644
+--- a/pkg/ai/sync_lock.go
++++ b/pkg/ai/sync_lock.go
+@@ -7,2 +7 @@ import (
+-	"hash/fnv"
+-	"strconv"
++
+@@ -11,2 +10 @@ import (
+-	"github.com/juju/mutex"
+-	"github.com/spf13/viper"
++	"github.com/Clockoli/cli/internal/processlock"
+@@ -13,0 +12 @@ import (
++	"github.com/spf13/viper"
+@@ -17 +16 @@ const (
+-	syncLockNamePrefix = "wakatime-ai-sync"
++	syncLockNamePrefix = "ai-sync"
+@@ -25 +24 @@ const (
+-func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration) (mutex.Releaser, error) {
++func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration) (*processlock.Lock, error) {
+@@ -30 +29 @@ func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration)
+-	name, err := syncLockName(ctx, v)
++	internalFilepath, err := ini.InternalFilePath(ctx, v)
+@@ -32 +31 @@ func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration)
+-		return nil, err
++		return nil, fmt.Errorf("failed to load internal config path for ai sync lock: %w", err)
+@@ -35,7 +34 @@ func AcquireSyncLock(ctx context.Context, v *viper.Viper, timeout time.Duration)
+-	return mutex.Acquire(mutex.Spec{
+-		Name:    name,
+-		Delay:   time.Millisecond,
+-		Timeout: timeout,
+-		Cancel:  ctx.Done(),
+-		Clock:   syncLockClock{},
+-	})
++	return processlock.AcquireForFile(ctx, internalFilepath, syncLockNamePrefix, timeout)
+@@ -47,23 +40 @@ func IsSyncLockBusy(err error) bool {
+-	return errors.Is(err, mutex.ErrTimeout) || errors.Is(err, mutex.ErrCancelled)
+-}
+-
+-func syncLockName(ctx context.Context, v *viper.Viper) (string, error) {
+-	internalFilepath, err := ini.InternalFilePath(ctx, v)
+-	if err != nil {
+-		return "", fmt.Errorf("failed to load internal config path for ai sync lock: %w", err)
+-	}
+-
+-	hash := fnv.New32a()
+-	_, _ = hash.Write([]byte(internalFilepath))
+-
+-	return syncLockNamePrefix + "-" + strconv.FormatUint(uint64(hash.Sum32()), 16), nil
+-}
+-
+-type syncLockClock struct{}
+-
+-func (syncLockClock) After(delay time.Duration) <-chan time.Time {
+-	return time.After(delay)
+-}
+-
+-func (syncLockClock) Now() time.Time {
+-	return time.Now()
++	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+diff --git a/pkg/ai/zcode_internal_test.go b/pkg/ai/zcode_internal_test.go
+index 103962f..f030d16 100644
+--- a/pkg/ai/zcode_internal_test.go
++++ b/pkg/ai/zcode_internal_test.go
+@@ -344,3 +344,4 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
+-	provider := (ZCode{After: started.Add(-time.Minute)}).sqliteProvider(path)
+-	// Force interruption inside a batch, after some complete rows. The real
+-	// byte-budget path must checkpoint exactly the usage already returned.
++	parser := ZCode{After: started.Add(-time.Minute)}
++	provider := parser.sqliteProvider(path)
++	// Force interruption inside a batch, after some complete rows. The public
++	// parser must return the completed prefix with the incomplete-scan error.
+@@ -349,4 +350,2 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
+-	got, err := parseGenericAISQLiteDB(ctx, provider, path)
+-	// The DB wrapper logs a per-table byte-limit error and returns the completed
+-	// rows. Both tables must retain their original cutoff for the next run.
+-	require.NoError(t, err)
++	got, err := parser.Parse(ctx)
++	require.ErrorContains(t, err, "byte budget")
+@@ -354,0 +354 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
++	assertZCodeTotals(t, got, int64(len(got))*8, int64(len(got))*2, int64(len(got))*4, 0)
+@@ -365 +365,2 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
+-	provider.config.After = started.Add(time.Hour)
++	parser.After = started.Add(time.Hour)
++	provider.config.After = parser.After
+@@ -369 +370 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
+-		more, parseErr := parseGenericAISQLiteDB(ctx, provider, path)
++		more, parseErr := parser.Parse(ctx)
+@@ -375 +376,5 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
+-			require.ErrorIs(t, parseErr, deadlineErr)
++			if deadlineErr != nil {
++				require.ErrorIs(t, parseErr, deadlineErr)
++			} else {
++				require.ErrorContains(t, parseErr, "byte budget")
++			}

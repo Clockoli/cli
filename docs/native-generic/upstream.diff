@@ -1,0 +1,49 @@
+diff --git a/pkg/ai/generic_json.go b/pkg/ai/generic_json.go
+index 9d7347c..07ca9df 100644
+--- a/pkg/ai/generic_json.go
++++ b/pkg/ai/generic_json.go
+@@ -26,0 +27 @@ type genericAIProvider struct {
++	observer            *genericObservation
+@@ -98,0 +100,7 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
++	if o, ok := ctx.Value(genericObservationKey{}).(*genericObservation); ok {
++		if o == nil || o.scan == nil || provider.sqliteEvents != nil || provider.containerKey != "" {
++			return nil, errGenericObservation
++		}
++		provider.observer = o
++		return nil, o.scan(ctx, provider)
++	}
+@@ -529 +537 @@ func genericAIHeartbeats(
+-func genericAIEvents(path string, values iter.Seq[any]) iter.Seq[genericAIEvent] {
++func genericAIEvents(path string, values iter.Seq[any], observer *genericObservation) iter.Seq[genericAIEvent] {
+@@ -536 +544 @@ func genericAIEvents(path string, values iter.Seq[any]) iter.Seq[genericAIEvent]
+-			event := genericAIEventFromValue(value)
++			event := observer.decode(value)
+@@ -571 +579 @@ func genericAIHeartbeatsFromValues(
+-	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values), &genericAIParseState{})
++	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values, provider.observer), &genericAIParseState{})
+diff --git a/pkg/ai/generic_sqlite.go b/pkg/ai/generic_sqlite.go
+index 94e1262..3136b6b 100644
+--- a/pkg/ai/generic_sqlite.go
++++ b/pkg/ai/generic_sqlite.go
+@@ -264,0 +265,7 @@ func genericAISQLiteDecodeRow(row map[string]any) map[string]any {
++	return genericAISQLiteObservedRow(row, "", nil)
++}
++
++func genericAISQLiteObservedRow(row map[string]any, table string, observer *genericObservation) map[string]any {
++	if observer != nil {
++		observer.table = table
++	}
+diff --git a/pkg/ai/sqlite_cursor.go b/pkg/ai/sqlite_cursor.go
+index 22d5e3b..0279fd4 100644
+--- a/pkg/ai/sqlite_cursor.go
++++ b/pkg/ai/sqlite_cursor.go
+@@ -494 +494 @@ func genericAISQLiteRowHeartbeats(
+-	values := []any{genericAISQLiteDecodeRow(row)}
++	values := []any{genericAISQLiteObservedRow(row, table, provider.observer)}
+@@ -501 +501 @@ func genericAISQLiteRowHeartbeats(
+-		events = append(events, genericAIEventFromValue(value))
++		events = append(events, provider.observer.decode(value))
+@@ -503,0 +504,3 @@ func genericAISQLiteRowHeartbeats(
++	if provider.observer != nil {
++		return nil, provider.observer.err
++	}

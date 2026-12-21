@@ -19,6 +19,8 @@ jobs:
             binary: clockoli
           - os: windows-latest
             binary: clockoli.exe
+            # Keep per-test timing to distinguish waits from storage overhead.
+            test_args: '-v'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -29,12 +31,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.11'
       - name: Check formatting of Clockoli code
         shell: bash
         run: |
-          test -z "$(gofmt -l main.go internal/clockoli pkg/ai/clockoli_*.go pkg/ai/hermes.go pkg/ini/ini.go)"
+          test -z "$(gofmt -l main.go internal/clockoli internal/activitystore internal/activitycollect internal/processlock internal/activitysegment internal/attribution internal/attributionprovider internal/clockolitime pkg/ai/clockoli_*.go pkg/ai/generic_sqlite.go pkg/ai/hermes.go pkg/ini/ini.go third_party/modernc-sqlite/fcntl.go third_party/modernc-sqlite/opened_identity_*.go)"
+      - name: Verify opened SQLite file identity and cross-process WAL
+        run: go test modernc.org/sqlite -run '^Test(OpeningWindowABA|SameBytesDifferentInode|OSIdentityEquivalence|RejectMemoryDatabase|CrossProcessWAL|RejectNonLockingDefaultVFS)$' -count=1 -timeout 120s
       - name: Test Clockoli and reused parsers
-        run: go test ./internal/clockoli ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
+        run: go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock ./internal/activitysegment ./internal/attribution ./internal/attributionprovider ./internal/clockolitime ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat ${{ matrix.test_args }}
       - name: Build Clockoli
         run: go build -trimpath -o ${{ matrix.binary }} .
       - name: Smoke test CLI
@@ -42,6 +49,26 @@ jobs:
         run: |
           ./${{ matrix.binary }} version
           ./${{ matrix.binary }} --help
+      - name: Verify native target notices and compiled dependency graph
+        shell: bash
+        run: |
+          python3 scripts/third_party_notices.py --binary ${{ matrix.binary }} --output THIRD_PARTY_NOTICES.txt --graph-output COMPILED_DEPENDENCIES.json
+          test -s THIRD_PARTY_NOTICES.txt
+          test -s COMPILED_DEPENDENCIES.json
+          test -s LICENSE
+          test -s UPSTREAM.txt
+          test -s SOURCE_AVAILABILITY.txt
+      - name: Package exact committed modified SQLite source
+        shell: bash
+        run: |
+          git -c core.autocrlf=false archive --format=tar.gz --output=SQLITE_FORK_SOURCE.tar.gz HEAD third_party/modernc-sqlite
+          test -s SQLITE_FORK_SOURCE.tar.gz
+          tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/LICENSE'
+          tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/LICENSE-3RD-PARTY.md'
+          tar -tzf SQLITE_FORK_SOURCE.tar.gz | grep -Fx 'third_party/modernc-sqlite/NOTICE-CLOCKOLI'
+      - name: Test notice and artifact contract
+        shell: bash
+        run: python3 -m unittest scripts.test_third_party_notices -v
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: clockoli-${{ matrix.os }}
@@ -49,5 +76,9 @@ jobs:
             ${{ matrix.binary }}
             LICENSE
             UPSTREAM.txt
+            THIRD_PARTY_NOTICES.txt
+            COMPILED_DEPENDENCIES.json
+            SOURCE_AVAILABILITY.txt
+            SQLITE_FORK_SOURCE.tar.gz
           if-no-files-found: error
           retention-days: 7

@@ -3,6 +3,8 @@ package clockoli
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -51,5 +53,45 @@ func TestCLIRejectsLegacyNetworkFlags(t *testing.T) {
 	}
 	if code := Run([]string{"version"}, &out, &errOut); code != 0 {
 		t.Fatal(code)
+	}
+}
+
+func TestHelpListsPersistentCommands(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("help exit %d", code)
+	}
+	for _, command := range []string{"scan", "collect", "status", "stats", "diagnose", "version"} {
+		if !strings.Contains(out.String(), "clockoli "+command) {
+			t.Fatalf("help omitted %s", command)
+		}
+	}
+}
+
+func TestOversizedClaudeRecordProducesPartialReportWithoutLosingNeighbors(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", root)
+	path := filepath.Join(root, "projects", "fixture", "session.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	line := func(id, timestamp string) string {
+		return `{"type":"user","timestamp":"` + timestamp + `","sessionId":"` + id + `","message":{"role":"user","content":"synthetic"}}` + "\n"
+	}
+	transcript := line("early", "2026-11-25T17:00:00Z") +
+		`{"type":"unknown","payload":"` + strings.Repeat("x", 17*1024*1024) + `"}` + "\n" +
+		line("late", "2026-11-25T17:00:02Z")
+	if err := os.WriteFile(path, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	code := Run([]string{"scan", "--harness", "claude", "--since", "2026-11-25T00:00:00Z"}, &out, &errOut)
+	var report scanReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || len(report.Sources) != 1 || report.Sources[0].State != "partial" ||
+		report.Sources[0].Warnings != 1 || len(report.Sources[0].Events) < 2 {
+		t.Fatalf("oversized record was not reported as partial with neighbors: exit=%d sources=%d", code, len(report.Sources))
 	}
 }
