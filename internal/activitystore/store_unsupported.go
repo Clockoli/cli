@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/Clockoli/cli/internal/chatgptimport"
+	"github.com/Clockoli/cli/internal/chatexport/model"
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
@@ -490,8 +490,20 @@ type ChatGPTLinkReport struct {
 	ExecutionMS, NativeTokens *int64
 }
 
-func (*Store) ImportChatGPTConversation(context.Context, string, chatgptimport.Conversation, bool) (ChatGPTImportResult, error) {
+func (*Store) ImportChatGPTConversation(context.Context, string, model.Conversation, bool) (ChatGPTImportResult, error) {
 	return ChatGPTImportResult{}, errUnsupported
+}
+func (*Store) ImportChatConversation(context.Context, string, string, model.Conversation, bool) (ChatGPTImportResult, error) {
+	return ChatGPTImportResult{}, errUnsupported
+}
+func (*Store) ChatMessages(context.Context, string, string) ([]ChatGPTStoredMessage, error) {
+	return nil, errUnsupported
+}
+func (*Store) ChatMessagesWindow(context.Context, string, string, int64, int64) ([]ChatGPTStoredMessage, int, error) {
+	return nil, 0, errUnsupported
+}
+func (*Store) ChatLinks(context.Context, string, string, string) ([]ChatGPTLinkReport, error) {
+	return nil, errUnsupported
 }
 func (*Store) ChatGPTMessages(context.Context, string) ([]ChatGPTStoredMessage, error) {
 	return nil, errUnsupported

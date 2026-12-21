@@ -16,31 +16,38 @@ import (
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
-	"github.com/Clockoli/cli/internal/chatgptimport"
+	"github.com/Clockoli/cli/internal/chatexport"
 	"github.com/Clockoli/cli/internal/clockolitime"
 	d "github.com/Clockoli/cli/internal/strategyd"
 )
 
 type chatGPTImportReport struct {
 	State         string `json:"state"`
+	Format        string `json:"format"`
 	Files         int    `json:"files"`
 	Conversations int    `json:"conversations"`
 	activitystore.ChatGPTImportResult
-	Diagnostics []string `json:"diagnostics,omitempty"`
+	Capabilities map[string]int `json:"capabilities"`
+	Diagnostics  []string       `json:"diagnostics,omitempty"`
 }
 
 func runImportChatGPT(args []string, out, diag io.Writer) int {
-	f := flag.NewFlagSet("import-chatgpt", flag.ContinueOnError)
+	return runImportChats(append([]string{"--format", "chatgpt"}, args...), out, diag)
+}
+
+func runImportChats(args []string, out, diag io.Writer) int {
+	f := flag.NewFlagSet("import-chats", flag.ContinueOnError)
 	f.SetOutput(diag)
-	source := f.String("source", "", "conversations.json or unpacked export directory")
+	source := f.String("source", "", "export JSON/HTML file or unpacked export directory")
+	format := f.String("format", "", "chatgpt, claude or gemini when autodetection is ambiguous")
 	account := f.String("account", "", "stable local account scope")
 	db := f.String("db", "", "private ActivityStore database")
 	dry := f.Bool("dry-run", false, "validate and report without writes")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 || *source == "" || strings.TrimSpace(*account) == "" || len(*account) > 128 {
-		fmt.Fprintln(diag, "invalid ChatGPT import arguments")
+		fmt.Fprintln(diag, "invalid chat import arguments")
 		return 2
 	}
-	files, err := chatgptimport.Files(*source)
+	selection, err := chatexport.Discover(*source, *format)
 	if err != nil {
 		fmt.Fprintln(diag, err)
 		return 1
@@ -62,15 +69,21 @@ func runImportChatGPT(args []string, out, diag io.Writer) int {
 	if store != nil {
 		defer store.Close()
 	}
-	report := chatGPTImportReport{State: "complete", Files: len(files)}
+	report := chatGPTImportReport{State: "complete", Format: selection.Format, Files: len(selection.Files), Capabilities: map[string]int{}}
 	drySeen := map[string]string{}
-	for _, file := range files {
-		err = chatgptimport.Read(file, func(c chatgptimport.Conversation) error {
+	for _, file := range selection.Files {
+		err = chatexport.Read(&selection, file, func(c chatexport.Conversation) error {
 			report.Conversations++
+			cap := chatexport.Inspect(selection.Format, c)
+			for key, present := range map[string]bool{"conversation_id": cap.ConversationID, "message_ids": cap.MessageIDs, "title": cap.Title, "roles": cap.Roles, "text": cap.Text, "time": cap.Time, "order": cap.Order, "branches": cap.Branches, "non_text": cap.NonText} {
+				if present {
+					report.Capabilities[key]++
+				}
+			}
 			var r activitystore.ChatGPTImportResult
 			var e error
 			if store != nil {
-				r, e = store.ImportChatGPTConversation(ctx, *account, c, *dry)
+				r, e = store.ImportChatConversation(ctx, selection.Format, *account, c, *dry)
 			} else {
 				if c.Skipped != "" {
 					r.Skipped = 1
@@ -90,7 +103,7 @@ func runImportChatGPT(args []string, out, diag io.Writer) int {
 			}
 			if *dry && c.Skipped == "" {
 				for _, m := range c.Messages {
-					key := c.ID + "\x00" + m.NodeID + "\x00" + m.MessageID
+					key := selection.Format + "\x00" + c.ID + "\x00" + m.NodeID + "\x00" + m.MessageID
 					signature := fmt.Sprintf("%q:%q:%d:%t:%d:%t", m.Role, m.Text, m.TimestampMS, m.TimeKnown, m.Ordinal, m.Selected)
 					if old, ok := drySeen[key]; ok {
 						if r.Added > 0 {
@@ -134,7 +147,7 @@ func runImportChatGPT(args []string, out, diag io.Writer) int {
 	if *dry && report.State == "complete" {
 		report.State = "dry-run"
 	}
-	fmt.Fprintf(diag, "ChatGPT import: %s; %d conversations, %d added, %d updated, %d repeated, %d skipped, %d unsupported parts\n", report.State, report.Conversations, report.Added, report.Updated, report.Repeated, report.Skipped, report.Unsupported)
+	fmt.Fprintf(diag, "%s import: %s; %d conversations, %d added, %d updated, %d repeated, %d skipped, %d unsupported parts\n", selection.Format, report.State, report.Conversations, report.Added, report.Updated, report.Repeated, report.Skipped, report.Unsupported)
 	if json.NewEncoder(out).Encode(report) != nil {
 		return 1
 	}
@@ -145,7 +158,11 @@ func runImportChatGPT(args []string, out, diag io.Writer) int {
 }
 
 func chatGPTEvents(ctx context.Context, store *activitystore.Store, account string, start, end time.Time) ([]d.Event, int, error) {
-	rows, unknown, err := store.ChatGPTMessagesWindow(ctx, account, start.Add(-72*time.Hour).UnixMilli(), end.UnixMilli())
+	return chatEvents(ctx, store, "chatgpt", account, start, end)
+}
+
+func chatEvents(ctx context.Context, store *activitystore.Store, format, account string, start, end time.Time) ([]d.Event, int, error) {
+	rows, unknown, err := store.ChatMessagesWindow(ctx, format, account, start.Add(-72*time.Hour).UnixMilli(), end.UnixMilli())
 	if err != nil {
 		return nil, 0, err
 	}
@@ -154,7 +171,7 @@ func chatGPTEvents(ctx context.Context, store *activitystore.Store, account stri
 		if strings.TrimSpace(m.Text) == "" {
 			continue
 		}
-		e := d.Event{Agent: "chatgpt", Root: m.Conversation, Session: m.Conversation, Evidence: m.Evidence, At: m.TimestampMS, Ordinal: m.Ordinal, Text: m.Text, Titles: []string{m.Title}}
+		e := d.Event{Agent: format, Root: m.Conversation, Session: m.Conversation, Evidence: m.Evidence, At: m.TimestampMS, Ordinal: m.Ordinal, Text: m.Text, Titles: []string{m.Title}}
 		if err := r.add(ctx, e, false); err != nil {
 			return nil, unknown, err
 		}
@@ -163,6 +180,10 @@ func chatGPTEvents(ctx context.Context, store *activitystore.Store, account stri
 }
 
 func strategyChatGPTPass(ctx context.Context, store *activitystore.Store, transport clockolitime.TransportSnapshot, account, root, model string, runner ap.StructuredRunner, start, end time.Time) (strategyIncrementalSummary, int, []activitystore.ChatGPTLinkReport, error) {
+	return strategyChatPass(ctx, store, transport, "chatgpt", account, root, model, runner, start, end)
+}
+
+func strategyChatPass(ctx context.Context, store *activitystore.Store, transport clockolitime.TransportSnapshot, format, account, root, model string, runner ap.StructuredRunner, start, end time.Time) (strategyIncrementalSummary, int, []activitystore.ChatGPTLinkReport, error) {
 	var empty strategyIncrementalSummary
 	flags, err := automaticSyncScopeForWindow(transport, activityWindow{Start: start, End: end})
 	if err != nil {
@@ -189,15 +210,32 @@ func strategyChatGPTPass(ctx context.Context, store *activitystore.Store, transp
 	if err != nil {
 		return empty, 0, nil, err
 	}
-	events, unknown, err := chatGPTEvents(ctx, store, account, start, end)
-	if err != nil {
-		return empty, unknown, nil, err
+	formats := []string{format}
+	if format == "all" {
+		formats = chatexport.Names()
+	}
+	var events []d.Event
+	var unknown int
+	for _, name := range formats {
+		one, missing, e := chatEvents(ctx, store, name, account, start, end)
+		unknown += missing
+		if e != nil {
+			return empty, unknown, nil, e
+		}
+		events = append(events, one...)
 	}
 	result, err := strategyExecuteIncremental(ctx, store, scope, model, root, runner, events, records, tasks, start, end, 2, 72*time.Hour)
 	if err != nil {
 		return result, unknown, nil, err
 	}
-	links, err := store.ChatGPTLinks(ctx, account, scope)
+	var links []activitystore.ChatGPTLinkReport
+	for _, name := range formats {
+		one, e := store.ChatLinks(ctx, name, account, scope)
+		if e != nil {
+			return result, unknown, nil, e
+		}
+		links = append(links, one...)
+	}
 	if err == nil {
 		titles := map[string]string{}
 		for _, record := range transport.Snapshot.Records {
@@ -211,16 +249,21 @@ func strategyChatGPTPass(ctx context.Context, store *activitystore.Store, transp
 }
 
 func runMatchChatGPT(args []string, out, diag io.Writer) int {
-	f := flag.NewFlagSet("match-chatgpt", flag.ContinueOnError)
+	return runMatchChats(append([]string{"--format", "chatgpt"}, args...), out, diag)
+}
+
+func runMatchChats(args []string, out, diag io.Writer) int {
+	f := flag.NewFlagSet("match-chats", flag.ContinueOnError)
 	f.SetOutput(diag)
+	format := f.String("format", "all", "all, chatgpt, claude or gemini")
 	account := f.String("account", "", "import account scope")
 	db := f.String("db", "", "existing private ActivityStore")
 	from := f.String("from", "", "UTC first date")
 	to := f.String("to", "", "UTC exclusive date")
 	provider := f.String("provider", "", "codex")
 	ack := f.Bool("ack-codex-read-only-risk", false, "authorize selected conversation transmission")
-	if f.Parse(args) != nil || f.NArg() != 0 || *account == "" || *from == "" || *to == "" || *provider != "codex" || !*ack {
-		fmt.Fprintln(diag, "match-chatgpt requires account, UTC period, --provider codex and explicit transmission acknowledgement")
+	if f.Parse(args) != nil || f.NArg() != 0 || *account == "" || *from == "" || *to == "" || *provider != "codex" || !*ack || *format != "all" && !chatexport.Has(*format) {
+		fmt.Fprintln(diag, "match-chats requires account, UTC period, --provider codex and explicit transmission acknowledgement")
 		return 2
 	}
 	if *db != "" && !filepath.IsAbs(*db) {
@@ -258,9 +301,9 @@ func runMatchChatGPT(args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, "Codex provider unavailable")
 		return 1
 	}
-	summary, unknown, links, err := strategyChatGPTPass(ctx, store, bridge, *account, root, model, runner, start, end)
+	summary, unknown, links, err := strategyChatPass(ctx, store, bridge, *format, *account, root, model, runner, start, end)
 	if err != nil {
-		fmt.Fprintln(diag, "ChatGPT matching failed:", err)
+		fmt.Fprintln(diag, "chat matching failed:", err)
 		return 1
 	}
 	value := struct {

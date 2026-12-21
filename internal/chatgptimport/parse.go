@@ -14,21 +14,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Clockoli/cli/internal/chatexport/model"
 )
 
-type Message struct {
-	NodeID, MessageID, Role, Text string
-	TimestampMS                   int64
-	TimeKnown, Selected           bool
-	Ordinal                       int64
-	Unsupported                   int
-}
-type Conversation struct {
-	ID, Title, CurrentNode string
-	Messages               []Message
-	Branches               int
-	Skipped                string
-}
+type Message = model.Message
+type Conversation = model.Conversation
 type node struct {
 	ID       string   `json:"id"`
 	Parent   *string  `json:"parent"`

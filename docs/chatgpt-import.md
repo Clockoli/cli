@@ -1,5 +1,7 @@
 # Local ChatGPT history import
 
+The shared three-service command and capability table are in [chats-export.md](chats-export.md). The commands below remain supported compatibility aliases and retain the original ChatGPT source, observation, and decision identities.
+
 The Go importer accepts a `conversations.json` array or an unpacked directory containing `conversations.json` and numbered `conversations-1.json` / `conversations_001.json` files. Other archive JSON files and ZIP files are not imported. [A synthetic example](../internal/chatgptimport/testdata/conversations.json) is included. Real user exports have not yet been tested.
 
 ```sh
