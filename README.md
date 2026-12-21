@@ -4,6 +4,18 @@ Local-first AI agent activity collector for Clockoli. GitHub remains the storage
 
 [WakaTime parser reuse and explicit source enrollment](docs/native-generic/phase5/README.md)
 
+## Ordinary local attribution
+
+Connect the private Clockoli bridge folder in the browser extension, then run:
+
+```sh
+clockoli attribution sync --consent-history
+clockoli attribution background enable
+clockoli attribution background status
+```
+
+The first command grants local history collection and inference consent and performs the same session-based matching used by the background job. By default, the job collects every 3 minutes and matches every 30 minutes when work is due. `clockoli attribution background disable` stops the job. An existing launchd job keeps its configured intervals until disabled and enabled again; old jobs with an algorithm flag continue to tick with a migration warning. Historical experiment replay is available through `clockoli attribution replay`. The installed CLI and scheduler are not changed merely by building this branch.
+
 ## Bootstrap
 
 The repository was initialized from [WakaTime CLI](https://github.com/wakatime/wakatime-cli) at commit `7ab26b5db6fe233fd7ead543bf70ffae2dd7c188` (BSD-3-Clause). Preserve its original copyright, license and history.
