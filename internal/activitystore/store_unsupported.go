@@ -496,6 +496,9 @@ func (*Store) ImportChatGPTConversation(context.Context, string, model.Conversat
 func (*Store) ImportChatConversation(context.Context, string, string, model.Conversation, bool) (ChatGPTImportResult, error) {
 	return ChatGPTImportResult{}, errUnsupported
 }
+func (*Store) ChatExportEvidence(string, string, string, model.Message) (string, string) {
+	return "", ""
+}
 func (*Store) ChatMessages(context.Context, string, string) ([]ChatGPTStoredMessage, error) {
 	return nil, errUnsupported
 }

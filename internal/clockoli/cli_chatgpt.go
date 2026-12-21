@@ -36,6 +36,10 @@ func runImportChatGPT(args []string, out, diag io.Writer) int {
 }
 
 func runImportChats(args []string, out, diag io.Writer) int {
+	return runImportChatsWith(args, out, diag, liveChatWorkflowDependencies())
+}
+
+func runImportChatsWith(args []string, out, diag io.Writer, deps chatWorkflowDependencies) int {
 	f := flag.NewFlagSet("import-chats", flag.ContinueOnError)
 	f.SetOutput(diag)
 	source := f.String("source", "", "export JSON/HTML file or unpacked export directory")
@@ -43,8 +47,34 @@ func runImportChats(args []string, out, diag io.Writer) int {
 	account := f.String("account", "", "stable local account scope")
 	db := f.String("db", "", "private ActivityStore database")
 	dry := f.Bool("dry-run", false, "validate and report without writes")
+	from := f.String("from", "", "UTC first date for matching")
+	to := f.String("to", "", "UTC exclusive date for matching")
+	provider := f.String("provider", "", "semantic provider for matching")
+	ack := f.Bool("ack-codex-read-only-risk", false, "authorize conversation transmission")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 || *source == "" || strings.TrimSpace(*account) == "" || len(*account) > 128 {
 		fmt.Fprintln(diag, "invalid chat import arguments")
+		return 2
+	}
+	withPeriod := *from != "" || *to != ""
+	var start, end time.Time
+	if withPeriod {
+		var e1, e2 error
+		start, e1 = time.Parse(time.DateOnly, *from)
+		end, e2 = time.Parse(time.DateOnly, *to)
+		if e1 != nil || e2 != nil || !start.Before(end) || *provider != "" && *provider != "codex" || !*dry && (*provider != "codex" || !*ack) {
+			fmt.Fprintln(diag, "matching requires a valid UTC period, --provider codex and transmission acknowledgement")
+			return 2
+		}
+		if !*dry && !chatCalendarDatabaseAllowed(*db) {
+			fmt.Fprintln(diag, "a custom database requires an explicit isolated CLOCKOLI_BRIDGE_DIR for calendar publication")
+			return 2
+		}
+	} else if *provider != "" || *ack {
+		fmt.Fprintln(diag, "--provider and transmission acknowledgement require --from and --to")
+		return 2
+	}
+	if *db != "" && !filepath.IsAbs(*db) {
+		fmt.Fprintln(diag, "--db must be absolute")
 		return 2
 	}
 	selection, err := chatexport.Discover(*source, *format)
@@ -70,9 +100,19 @@ func runImportChats(args []string, out, diag io.Writer) int {
 		defer store.Close()
 	}
 	report := chatGPTImportReport{State: "complete", Format: selection.Format, Files: len(selection.Files), Capabilities: map[string]int{}}
+	var preview []chatPreviewConversation
 	drySeen := map[string]string{}
 	for _, file := range selection.Files {
 		err = chatexport.Read(&selection, file, func(c chatexport.Conversation) error {
+			if *dry && withPeriod {
+				p := chatPreviewConversation{NativeID: c.ID, Title: c.Title, Skipped: c.Skipped != ""}
+				for _, m := range c.Messages {
+					if m.Role == "user" && m.TimeKnown && m.TimestampMS >= start.Add(-72*time.Hour).UnixMilli() && m.TimestampMS < end.UnixMilli() {
+						p.Messages = append(p.Messages, m)
+					}
+				}
+				preview = append(preview, p)
+			}
 			report.Conversations++
 			cap := chatexport.Inspect(selection.Format, c)
 			for key, present := range map[string]bool{"conversation_id": cap.ConversationID, "message_ids": cap.MessageIDs, "title": cap.Title, "roles": cap.Roles, "text": cap.Text, "time": cap.Time, "order": cap.Order, "branches": cap.Branches, "non_text": cap.NonText} {
@@ -148,10 +188,76 @@ func runImportChats(args []string, out, diag io.Writer) int {
 		report.State = "dry-run"
 	}
 	fmt.Fprintf(diag, "%s import: %s; %d conversations, %d added, %d updated, %d repeated, %d skipped, %d unsupported parts\n", selection.Format, report.State, report.Conversations, report.Added, report.Updated, report.Repeated, report.Skipped, report.Unsupported)
-	if json.NewEncoder(out).Encode(report) != nil {
+	if report.State == "partial" {
+		_ = json.NewEncoder(out).Encode(report)
 		return 1
 	}
-	if report.State == "partial" {
+	if !withPeriod {
+		if json.NewEncoder(out).Encode(report) != nil {
+			return 1
+		}
+		return 0
+	}
+	root := filepath.Dir(*db)
+	if *db == "" {
+		base, e := os.UserConfigDir()
+		if e != nil {
+			return 1
+		}
+		root = filepath.Join(base, "clockoli", "activity")
+	}
+	result := chatWorkflowResult{State: "complete", Import: report}
+	if *dry {
+		result.State = "dry-run"
+		bridge, bridgeErr := deps.snapshot()
+		model, modelErr := deps.model()
+		if modelErr != nil {
+			model = "unavailable"
+		}
+		plan, e := previewChatClassification(ctx, store, selection, *account, preview, bridge, bridgeErr == nil, model, start, end)
+		if e != nil {
+			fmt.Fprintln(diag, "unable to prepare classification preview")
+			return 1
+		}
+		if modelErr != nil {
+			plan.State, plan.Reason = "limited", "model_configuration_unavailable"
+		}
+		result.Plan = &plan
+		if json.NewEncoder(out).Encode(result) != nil {
+			return 1
+		}
+		return 0
+	}
+	bridge, e := deps.snapshot()
+	if e != nil {
+		result.State, result.Reason = "partial", "authorized_catalog_unavailable"
+		_ = json.NewEncoder(out).Encode(result)
+		return 1
+	}
+	model, runner, e := deps.runner()
+	if e != nil || runner == nil {
+		result.State, result.Reason = "partial", "provider_unavailable"
+		_ = json.NewEncoder(out).Encode(result)
+		return 1
+	}
+	summary, unknown, links, e := strategyChatPass(ctx, store, bridge, selection.Format, *account, root, model, runner, start, end)
+	result.Summary, result.UnknownTime, result.Links = &summary, unknown, links
+	if e != nil {
+		result.State, result.Reason = "partial", "matching_failed"
+		_ = json.NewEncoder(out).Encode(result)
+		return 1
+	}
+	count, limited, e := deps.publish(store, bridge)
+	if e != nil {
+		result.State, result.Reason = "partial", "calendar_unavailable"
+		_ = json.NewEncoder(out).Encode(result)
+		return 1
+	}
+	result.Calendar, result.CalendarTasks = "published", count
+	if limited {
+		result.Calendar = "partial_coverage"
+	}
+	if json.NewEncoder(out).Encode(result) != nil {
 		return 1
 	}
 	return 0

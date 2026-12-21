@@ -119,6 +119,13 @@ func (s *Store) chatExportMessageID(format, conversation string, m model.Message
 	return s.ScopedID("chat-export-observation-v1", format, conversation, m.NodeID, m.MessageID)
 }
 
+// ChatExportEvidence projects a native chat message into the same stable
+// identifiers used by import. It supports a read-only import preview.
+func (s *Store) ChatExportEvidence(format, account, nativeConversation string, m model.Message) (string, string) {
+	conversation := s.chatExportIDs(format, account, nativeConversation).conversation
+	return conversation, s.chatExportMessageID(format, conversation, m)
+}
+
 // ImportChatConversation uses the same ActivityStore and reconciliation path
 // for every exported chat. ChatGPT keeps its original scoped identities.
 func (s *Store) ImportChatConversation(ctx context.Context, format, account string, c model.Conversation, dry bool) (ChatGPTImportResult, error) {
