@@ -157,7 +157,7 @@ func TestBudgetPrefixCommitsAndRetryDoesNotDuplicate(t *testing.T) {
 	}
 	id, _ := s.SourceID(src.Harness, src.Type, src.Path)
 	prior, exists, err := s.Cursor(context.Background(), id)
-	if err != nil || !exists || prior.Status != "partial" || prior.Offset != int64(len(meta)+len(started)+2) {
+	if err != nil || !exists || prior.Status != "complete" || prior.Offset != prior.SourceSize || prior.Offset != int64(len(meta)+len(started)+2) {
 		t.Fatalf("missing stable prefix cursor: %+v %v", prior, err)
 	}
 	appendLines(t, src.Path, complete)

@@ -228,8 +228,22 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 			t.Fatalf("interrupted preparation retry: code=%d out=%q diag=%q", code, stdout.String(), stderr.String())
 		}
 	}
+	// The managed cache lock is permanent metadata, not a prepared workspace.
+	readWorkspaces := func(path string) ([]os.DirEntry, error) {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return nil, err
+		}
+		workspaces := entries[:0]
+		for _, entry := range entries {
+			if entry.Name() != ".cache.lock" {
+				workspaces = append(workspaces, entry)
+			}
+		}
+		return workspaces, nil
+	}
 	runRetry()
-	entries, err := os.ReadDir(retryCache)
+	entries, err := readWorkspaces(retryCache)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("expected one initial preparation: count=%d err=%v", len(entries), err)
 	}
@@ -241,12 +255,12 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(firstWorkspace, "complete.json")); !os.IsNotExist(err) {
 		t.Fatal("interrupted workspace was overwritten")
 	}
-	entries, err = os.ReadDir(retryCache)
+	entries, err = readWorkspaces(retryCache)
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("expected a new retry workspace: count=%d err=%v", len(entries), err)
 	}
 	runRetry()
-	if entries, err = os.ReadDir(retryCache); err != nil || len(entries) != 2 {
+	if entries, err = readWorkspaces(retryCache); err != nil || len(entries) != 2 {
 		t.Fatalf("unchanged retry was not reused: count=%d err=%v", len(entries), err)
 	}
 	// Once inference might have started, losing the preparation seal cannot
@@ -263,7 +277,7 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 	if code := Run(retryArgs, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), `"state":"partial"`) || !strings.Contains(stdout.String(), `"provider_calls":0`) {
 		t.Fatalf("inference marker bypassed: code=%d out=%q diag=%q", code, stdout.String(), stderr.String())
 	}
-	if entries, err = os.ReadDir(retryCache); err != nil || len(entries) != 2 {
+	if entries, err = readWorkspaces(retryCache); err != nil || len(entries) != 2 {
 		t.Fatalf("inference marker created another workspace: count=%d err=%v", len(entries), err)
 	}
 	// Incremental planning can write only a subset wire and return for
@@ -279,7 +293,7 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 		}
 	}
 	runRetry()
-	externalEntries, err := os.ReadDir(externalCache)
+	externalEntries, err := readWorkspaces(externalCache)
 	if err != nil || len(externalEntries) != 1 {
 		t.Fatalf("expected one initial external preparation: count=%d err=%v", len(externalEntries), err)
 	}
