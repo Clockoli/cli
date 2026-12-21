@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"reflect"
 	"sort"
 	"strconv"
@@ -213,38 +214,71 @@ func (s *Store) PublishReconciliationCandidateSet(ctx context.Context, p Reconci
 // PublishReconciliationCandidateSets publishes an entire run in one transaction.
 // A conflict or write failure in any set leaves every set unchanged.
 func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []ReconciliationCandidateSet) error {
+	_, err := s.publishReconciliationCandidateSets(ctx, sets, false)
+	return err
+}
+
+// ReconciliationManualProtected uses the same manual guard as publication.
+// Selection can avoid sending an already corrected instruction to inference;
+// publication still checks again in its write transaction.
+func (s *Store) ReconciliationManualProtected(ctx context.Context, scopeID, evidenceID string) (bool, error) {
+	if !digest(scopeID) || !digest(evidenceID) {
+		return false, errors.New("activitystore: invalid manual protection key")
+	}
+	var manual int
+	if err := s.db.QueryRowContext(ctx, reconciliationManualProtectionSQL, evidenceID, scopeID).Scan(&manual); err != nil {
+		return false, errors.New("activitystore: manual decision read failed")
+	}
+	return manual != 0, nil
+}
+
+// PublishReconciliationCandidateSetsPreservingManual applies every still
+// admissible set atomically. A manual correction made while inference was in
+// flight excludes only that evidence; other CAS failures remain conflicts.
+func (s *Store) PublishReconciliationCandidateSetsPreservingManual(ctx context.Context, sets []ReconciliationCandidateSet) (int, error) {
+	return s.publishReconciliationCandidateSets(ctx, sets, true)
+}
+
+const reconciliationManualProtectionSQL = `SELECT EXISTS(SELECT 1 FROM manual_decisions WHERE obs_id=?1) OR EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN attribution_overrides a ON a.context_id=d.context_id AND a.candidate_id=d.candidate_id WHERE d.evidence_id=?1 AND d.scope_id=?2)`
+
+func (s *Store) publishReconciliationCandidateSets(ctx context.Context, sets []ReconciliationCandidateSet, preserveManual bool) (int, error) {
 	for _, p := range sets {
 		if err := validateReconciliationCandidateSet(p); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if len(sets) == 0 {
-		return nil
+		return 0, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return errors.New("activitystore: reconciliation begin failed")
+		return 0, errors.New("activitystore: reconciliation begin failed")
 	}
 	defer tx.Rollback()
+	published := 0
 	for i := range sets {
 		p := &sets[i]
 		var manual int
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM manual_decisions WHERE obs_id=?1) OR EXISTS(SELECT 1 FROM reconciliation_decisions d JOIN attribution_overrides a ON a.context_id=d.context_id AND a.candidate_id=d.candidate_id WHERE d.evidence_id=?1 AND d.scope_id=?2)`, p.EvidenceID, p.ScopeID).Scan(&manual)
+		err := tx.QueryRowContext(ctx, reconciliationManualProtectionSQL, p.EvidenceID, p.ScopeID).Scan(&manual)
 		if err != nil {
-			return errors.New("activitystore: manual decision read failed")
+			return 0, errors.New("activitystore: manual decision read failed")
 		}
 		if manual != 0 {
-			return ErrConflict
+			if preserveManual {
+				continue
+			}
+			return 0, ErrConflict
 		}
 		if err := s.publishReconciliationBatchTx(ctx, tx, p.ScopeID, p.Decisions, 0, true, p); err != nil {
-			return err
+			return 0, fmt.Errorf("publication set %d: %w", i, err)
 		}
+		published++
 		if p.Activate {
 			var oldAlgorithm, oldModel, oldPrompt string
 			err := tx.QueryRowContext(ctx, `SELECT algorithm_version,model_id,prompt_version FROM reconciliation_active_engines WHERE scope_id=? AND evidence_id=?`, p.ScopeID, p.EvidenceID).Scan(&oldAlgorithm, &oldModel, &oldPrompt)
 			if errors.Is(err, sql.ErrNoRows) {
 				if p.ActiveFromAlgorithm != "" {
-					return ErrConflict
+					return 0, ErrConflict
 				}
 				_, err = tx.ExecContext(ctx, `INSERT INTO reconciliation_active_engines(scope_id,evidence_id,algorithm_version,model_id,prompt_version) VALUES(?,?,?,?,?)`, p.ScopeID, p.EvidenceID, p.AlgorithmVersion, p.ModelID, p.PromptVersion)
 			} else if err == nil && oldAlgorithm == p.AlgorithmVersion && oldModel == p.ModelID && oldPrompt == p.PromptVersion {
@@ -252,17 +286,17 @@ func (s *Store) PublishReconciliationCandidateSets(ctx context.Context, sets []R
 			} else if err == nil && oldAlgorithm == p.ActiveFromAlgorithm && oldModel == p.ActiveFromModel && oldPrompt == p.ActiveFromPrompt {
 				_, err = tx.ExecContext(ctx, `UPDATE reconciliation_active_engines SET algorithm_version=?,model_id=?,prompt_version=? WHERE scope_id=? AND evidence_id=?`, p.AlgorithmVersion, p.ModelID, p.PromptVersion, p.ScopeID, p.EvidenceID)
 			} else {
-				return ErrConflict
+				return 0, ErrConflict
 			}
 			if err != nil {
-				return errors.New("activitystore: semantic engine activation failed")
+				return 0, errors.New("activitystore: semantic engine activation failed")
 			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return errors.New("activitystore: reconciliation commit failed")
+		return 0, errors.New("activitystore: reconciliation commit failed")
 	}
-	return nil
+	return published, nil
 }
 
 func validateReconciliationCandidateSet(p ReconciliationCandidateSet) error {

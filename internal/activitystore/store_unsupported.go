@@ -229,6 +229,12 @@ func (*Store) PublishReconciliationCandidateSet(context.Context, ReconciliationC
 func (*Store) PublishReconciliationCandidateSets(context.Context, []ReconciliationCandidateSet) error {
 	return errUnsupported
 }
+func (*Store) PublishReconciliationCandidateSetsPreservingManual(context.Context, []ReconciliationCandidateSet) (int, error) {
+	return 0, errUnsupported
+}
+func (*Store) ReconciliationManualProtected(context.Context, string, string) (bool, error) {
+	return false, errUnsupported
+}
 func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
 	return 0, errUnsupported
 }

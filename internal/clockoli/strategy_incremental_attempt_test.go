@@ -14,10 +14,11 @@ import (
 )
 
 type inertStrategyRunner struct {
-	calls    int
-	fail     error
-	response []byte
-	prompts  [][]byte
+	calls        int
+	fail         error
+	response     []byte
+	prompts      [][]byte
+	beforeReturn func()
 }
 
 func (r *inertStrategyRunner) RunStructured(_ context.Context, request ap.BatchRequest, _ []byte) (ap.StructuredResult, error) {
@@ -25,6 +26,9 @@ func (r *inertStrategyRunner) RunStructured(_ context.Context, request ap.BatchR
 	r.prompts = append(r.prompts, append([]byte(nil), request.Prompt...))
 	if r.fail != nil {
 		return ap.StructuredResult{}, r.fail
+	}
+	if r.beforeReturn != nil {
+		r.beforeReturn()
 	}
 	response := []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[]}]}`)
 	if r.response != nil {

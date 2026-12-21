@@ -152,8 +152,9 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 		}
 		sets = append(sets, set)
 	}
-	if err := store.PublishReconciliationCandidateSets(ctx, sets); err != nil {
+	published, err := store.PublishReconciliationCandidateSetsPreservingManual(ctx, sets)
+	if err != nil {
 		return 0, err
 	}
-	return len(sets), nil
+	return published, nil
 }

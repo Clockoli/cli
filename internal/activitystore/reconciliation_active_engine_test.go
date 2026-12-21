@@ -105,6 +105,37 @@ func TestSemanticEngineActivationTransfersResourcesWithoutDeletingHistory(t *tes
 	linked(old.Decisions[0].TaskID)
 }
 
+func TestPreservingManualPublicationStillRejectsOtherCASConflicts(t *testing.T) {
+	s, _, source := fixture(t)
+	defer s.Close()
+	ctx := context.Background()
+	b := batch(source)
+	b.Observations[0].Role = "user"
+	if err := s.Apply(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	record := importRecord("01K3X7Q8N8F4J7R2JQZ5AKP1MD", "https://github.com/org/repo/issues/1", 100, 200)
+	if err := s.ImportClockoliSnapshot(ctx, importScope(), importSnapshot(clockolitime.Complete, record)); err != nil {
+		t.Fatal(err)
+	}
+	queue, err := s.ListTimeInvalidations(ctx, 10)
+	if err != nil || len(queue) == 0 {
+		t.Fatalf("scope: %+v %v", queue, err)
+	}
+	scope := queue[0].ScopeID
+	cursor, _, err := s.Cursor(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := ReconciliationCandidateSet{ScopeID: scope, EvidenceID: b.Observations[0].ID, AlgorithmVersion: "strategy-d", ModelID: "test", PromptVersion: "session-d", ExpectedVersion: 1, CandidateSetID: s.ScopedID("set", "stale"), ContextID: s.ScopedID("context", "stale"), CaseContextID: s.ScopedID("case", "stale"), InstructionDigest: s.ScopedID("instruction", "stale"), SourceID: source, SourceCursor: cursor, ScopeRevision: 1, SemanticState: "awaiting_task"}
+	if n, err := s.PublishReconciliationCandidateSetsPreservingManual(ctx, []ReconciliationCandidateSet{set}); n != 0 || !errors.Is(err, ErrConflict) {
+		t.Fatalf("nonmanual conflict suppressed: %d %v", n, err)
+	}
+	if snapshot, found, err := s.ReadReconciliationCaseSnapshot(ctx, scope, set.EvidenceID, set.AlgorithmVersion, set.ModelID, set.PromptVersion); err != nil || found {
+		t.Fatalf("failed transaction changed case: %+v %t %v", snapshot, found, err)
+	}
+}
+
 func TestStrategyDResourcesSurviveUnrelatedTimeRevisionButNotTaskRemoval(t *testing.T) {
 	s, _, source := fixture(t)
 	ctx := context.Background()

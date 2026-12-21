@@ -108,6 +108,13 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		if e.At < windowStart {
 			continue // Preceding native turns contribute context, not new work.
 		}
+		manual, err := store.ReconciliationManualProtected(ctx, scope, e.Evidence)
+		if err != nil {
+			return out, err
+		}
+		if manual {
+			continue // Keep native context, but never classify a manually protected case.
+		}
 		switch {
 		case !found || prior.Retired:
 			out.Selected[e.Evidence] = true
