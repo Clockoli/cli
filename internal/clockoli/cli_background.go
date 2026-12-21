@@ -164,13 +164,11 @@ func (d *dailyRun) persist() error {
 		return e
 	}
 	if d.Repo != 0 {
-		dir := os.Getenv("CLOCKOLI_BRIDGE_DIR")
-		if dir == "" {
-			dir = filepath.Join(filepath.Dir(d.root), "bridge")
+		if dir, _, err := clockolitime.BridgeDirectory(); err == nil {
+			raw, _ := json.Marshal(d.dailyHealth)
+			// The browser may be disconnected. Progress is independent of that folder.
+			_ = clockolitime.WriteCalendarHealth(dir, raw)
 		}
-		raw, _ := json.Marshal(d.dailyHealth)
-		// The browser may be disconnected. Progress is independent of that folder.
-		_ = clockolitime.WriteCalendarHealth(dir, raw)
 	}
 	return nil
 }
@@ -320,6 +318,9 @@ func runBackground(args []string, out, diag io.Writer) int {
 		}
 		if *review != 72*time.Hour {
 			extra = append(extra, "--review-after", review.String())
+		}
+		if !ensureInteractiveBridge(diag) {
+			return 1
 		}
 		body := backgroundPlist(binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, *collect, *match, extra...)
 		if privatefs.MkdirAll(filepath.Dir(file), 0700) != nil {

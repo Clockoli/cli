@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -245,12 +244,9 @@ func runAttributionCalendar(args []string, out, diag io.Writer) int {
 }
 
 func latestCalendarSnapshot() (clockolitime.TransportSnapshot, error) {
-	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
-	if path == "" {
-		base, e := os.UserConfigDir()
-		if e == nil {
-			path = filepath.Join(base, "clockoli", "bridge")
-		}
+	path, _, err := clockolitime.BridgeDirectory()
+	if err != nil {
+		return clockolitime.TransportSnapshot{}, err
 	}
 	return clockolitime.LatestLocalTransport(path)
 

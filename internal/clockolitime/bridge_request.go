@@ -61,14 +61,14 @@ func bridgeRetryableStatus(root *os.Root, nonce string) error {
 // folder in Options; this helper does not launch a browser or read GitHub.
 // A cancelled wait leaves request.json intact so the next call resumes it.
 func AwaitBridgeTransport(ctx context.Context) (TransportSnapshot, error) {
-	if bridgePath, selected := os.LookupEnv("CLOCKOLI_BRIDGE_DIR"); selected {
-		return awaitBridgeTransportDirectory(ctx, bridgePath, 100*time.Millisecond)
-	}
-	base, err := os.UserConfigDir()
+	path, configured, err := BridgeDirectory()
 	if err != nil {
-		return TransportSnapshot{}, errBridgeRequest
+		return TransportSnapshot{}, err
 	}
-	return awaitBridgeTransport(ctx, base, 100*time.Millisecond)
+	if configured {
+		return awaitBridgeTransportDirectory(ctx, path, 100*time.Millisecond)
+	}
+	return awaitBridgeTransport(ctx, filepath.Dir(filepath.Dir(path)), 100*time.Millisecond)
 }
 
 func bridgePrivateChild(parent *os.Root, name string) (*os.Root, error) {
@@ -196,7 +196,7 @@ func awaitBridgeTransport(ctx context.Context, configDir string, interval time.D
 // The caller supplies the canonical path: a symlinked ancestor (including
 // macOS /tmp) is rejected by authorizedRoot rather than silently followed.
 func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, interval time.Duration) (TransportSnapshot, error) {
-	if ctx == nil || ctx.Err() != nil || !filepath.IsAbs(bridgePath) || filepath.Clean(bridgePath) != bridgePath || filepath.Base(bridgePath) != "bridge" || interval <= 0 {
+	if ctx == nil || ctx.Err() != nil || !validBridgeDirectory(bridgePath) || interval <= 0 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
 	return withExplicitBridge(bridgePath, func(bridge *os.Root) (TransportSnapshot, error) {
@@ -208,8 +208,8 @@ func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, inter
 // explicitly configured local bridge. AwaitBridgeTransport still owns all
 // nonce, scope and integrity checks, and is the only consumer of the reply.
 func PrefetchBridgeRequest() {
-	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != "bridge" {
+	path, configured, err := BridgeDirectory()
+	if err != nil || !configured {
 		return
 	}
 	_, _ = withExplicitBridge(path, func(b *os.Root) (TransportSnapshot, error) {

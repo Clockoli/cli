@@ -196,6 +196,9 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if !allowed {
 		return attributionResult(out, diag, attributionSyncReport("consent_required", "run_once_with_consent_history"), 0)
 	}
+	if d == nil && !ensureInteractiveBridge(diag) {
+		return 1
+	}
 	lock, err := lockSync(filepath.Dir(path))
 	if err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "sync_busy"), 1)

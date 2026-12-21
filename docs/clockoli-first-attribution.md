@@ -404,8 +404,13 @@ contain no work. The extension requires the same destination and actor.
 ## Daily operation on macOS
 
 First grant history and authenticated Codex inference consent with
-`clockoli attribution sync --consent-history` and connect the matching
-private bridge folder in the extension. Enable a per-user login job with
+`clockoli attribution sync --consent-history`. On the first interactive sync,
+the CLI asks for a bridge folder and saves the choice. Press Enter for the
+default or enter an absolute path to a folder named `bridge` under an existing
+private directory. Connect the same folder in the extension under Settings →
+Clockoli CLI bridge. Use `clockoli attribution bridge setup [ABSOLUTE_BRIDGE_PATH]`
+to change the saved path or set it noninteractively. `CLOCKOLI_BRIDGE_DIR`
+continues to override the saved choice. Enable a per-user login job with
 `clockoli attribution background enable`. This uses the installed executable
 and Codex on the current PATH. It does not store credentials. The job runs
 at login, collects every three minutes and runs the session matcher every
