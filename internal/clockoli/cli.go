@@ -127,6 +127,12 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "import-chatgpt" {
+		return runImportChatGPT(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "match-chatgpt" {
+		return runMatchChatGPT(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "strategy-d" {
 		return runStrategyD(args[1:], stdout, stderr)
 	}
@@ -143,6 +149,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "       clockoli attribution port-prepare --source-map ABSOLUTE_PRIVATE_JSON --identity-key ABSOLUTE_PRIVATE_KEY --alias-key ABSOLUTE_PRIVATE_KEY --hermes-state ABSOLUTE_PRIVATE_SQLITE --manifest ABSOLUTE_PRIVATE_JSON --graph ABSOLUTE_PRIVATE_JSON --output NEW_PRIVATE_DIRECTORY")
 		fmt.Fprintln(stdout, "       clockoli attribution run --db ABSOLUTE_PATH --directory ABSOLUTE_PATH --source-map ABSOLUTE_PRIVATE_JSON --identity-key ABSOLUTE_PRIVATE_KEY --alias-key ABSOLUTE_PRIVATE_KEY --hermes-state ABSOLUTE_SEALED_SQLITE --graph ABSOLUTE_PRIVATE_JSON --cache-root ABSOLUTE_PRIVATE_DIRECTORY --storage-login LOGIN --destination SCOPE --actor-kind KIND --actor-id ID --cohort-start-utc UTC --cutoff-utc UTC --complete --attest-unfiltered --provider codex --codex-executable ABSOLUTE_PATH --codex-model MODEL --reviewed-sha256 HEX_DIGEST --ack-codex-read-only-risk")
 		fmt.Fprintln(stdout, "       clockoli attribution port-infer --prepared PRIVATE_PORT_DIRECTORY --codex-executable ABSOLUTE_PATH --codex-model MODEL --reviewed-sha256 HEX_DIGEST --ack-codex-read-only-risk")
+		fmt.Fprintln(stdout, "       clockoli import-chatgpt --source conversations.json|EXPORT_DIRECTORY --account LOCAL_ACCOUNT [--db PATH] [--dry-run]")
+		fmt.Fprintln(stdout, "       clockoli match-chatgpt --account LOCAL_ACCOUNT --from YYYY-MM-DD --to EXCLUSIVE_DATE --provider codex --ack-codex-read-only-risk [--db PATH]")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {
