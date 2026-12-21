@@ -58,12 +58,12 @@ func windowsAttribution(root string) (backgroundScheduler, error) {
 			if err != nil {
 				return err
 			}
-			if err := exec.Command(executable, "/Create", "/TN", task, "/XML", file.Name()).Run(); err != nil {
-				return errors.New("cannot register the Clockoli task for the current Windows user")
+			if output, err := exec.Command(executable, "/Create", "/TN", task, "/XML", file.Name()).CombinedOutput(); err != nil {
+				return windowsTaskError("cannot register the Clockoli task for the current Windows user", output, err)
 			}
-			if err := exec.Command(executable, "/Run", "/TN", task).Run(); err != nil {
+			if output, err := exec.Command(executable, "/Run", "/TN", task).CombinedOutput(); err != nil {
 				_ = remove()
-				return errors.New("cannot start the Clockoli Windows task")
+				return windowsTaskError("cannot start the Clockoli Windows task", output, err)
 			}
 			return nil
 		},
@@ -76,8 +76,16 @@ func windowsAttribution(root string) (backgroundScheduler, error) {
 	}, nil
 }
 
-func windowsTaskEnabled(raw []byte) bool {
-	// schtasks /XML can emit a UTF-16LE BOM or unmarked UTF-16LE.
+func windowsTaskError(message string, raw []byte, err error) error {
+	detail := strings.TrimSpace(strings.ToValidUTF8(string(windowsTaskOutput(raw)), "�"))
+	if detail == "" {
+		return fmt.Errorf("%s: %w", message, err)
+	}
+	return fmt.Errorf("%s: %s", message, detail)
+}
+
+func windowsTaskOutput(raw []byte) []byte {
+	// schtasks can emit a UTF-16LE BOM or unmarked UTF-16LE.
 	if len(raw) >= 2 && (bytes.HasPrefix(raw, []byte{0xff, 0xfe}) || raw[1] == 0) {
 		raw = bytes.TrimPrefix(raw, []byte{0xff, 0xfe})
 		words := make([]uint16, len(raw)/2)
@@ -86,8 +94,12 @@ func windowsTaskEnabled(raw []byte) bool {
 		}
 		raw = []byte(string(utf16.Decode(words)))
 	}
+	return bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+}
+
+func windowsTaskEnabled(raw []byte) bool {
 	// The input is UTF-8 now, regardless of the original XML declaration.
-	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}))
+	raw = bytes.TrimSpace(windowsTaskOutput(raw))
 	if bytes.HasPrefix(raw, []byte("<?xml")) {
 		if end := bytes.Index(raw, []byte("?>")); end != -1 {
 			raw = raw[end+2:]
