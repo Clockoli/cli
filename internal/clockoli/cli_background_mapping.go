@@ -8,37 +8,8 @@ import (
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
-	"github.com/Clockoli/cli/internal/clockolitime"
 	"github.com/Clockoli/cli/pkg/ai"
 )
-
-// Local mapping has no catalog dependency. Use otherwise idle bridge time
-// for large changed inputs. Join before selection so normal publication
-// still verifies each file, checks authorization and owns its map exclusively.
-func awaitWithLocalMapping(ctx context.Context, root string) (clockolitime.TransportSnapshot, error) {
-	local, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	done := make(chan int, 1)
-	go func() {
-		select {
-		case <-local.Done():
-			done <- 0
-		case <-time.After(time.Second):
-			done <- advanceLargeMaps(local, root)
-		}
-	}()
-	snapshot, err := clockolitime.AwaitBridgeTransport(ctx)
-	// A retryable local-write marker can arrive immediately. It blocks
-	// inference, not the current bounded page of local preparation.
-	if err == nil {
-		cancel()
-	}
-	n := <-done
-	if operation != nil {
-		operation.Prepared = n
-	}
-	return snapshot, err
-}
 
 func advanceLargeMaps(ctx context.Context, root string) int {
 	sources, e := ai.LocalCodexSources(ctx)

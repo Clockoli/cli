@@ -19,6 +19,15 @@ var (
 	ErrClockoliJSONLBudget      = errors.New("JSONL read budget reached")
 )
 
+type clockoliJSONLAppendKey struct{}
+
+// WithClockoliJSONLAppend allows the collector to commit records from the
+// opening file size while a writer appends. An exact prefix rehash is required
+// when the file version changes. The default reader retains strict semantics.
+func WithClockoliJSONLAppend(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clockoliJSONLAppendKey{}, true)
+}
+
 type clockoliJSONLBudget struct {
 	Records int
 	Bytes   int64
@@ -118,6 +127,7 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 	}
 	// Validate all exits, including callback failures and cancellation. A
 	// replacement can leave the open handle valid but detach it from the path.
+	allowAppend, _ := ctx.Value(clockoliJSONLAppendKey{}).(bool)
 	var observedOffset int64
 	var observedHash hash.Hash
 	defer func() {
@@ -130,14 +140,14 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 		}
 		end, statErr := fh.Stat()
 		atPath, pathErr := os.Stat(path)
-		changed := statErr != nil || pathErr != nil
-		if !changed {
-			changed = !os.SameFile(info, end) || !os.SameFile(end, atPath) ||
-				end.Size() != info.Size() || !end.ModTime().Equal(info.ModTime()) ||
-				atPath.Size() != info.Size() || !atPath.ModTime().Equal(info.ModTime())
-		}
-		if !changed && observedHash != nil && observedOffset > 0 {
-			if verifiedVersion != "" {
+		same := statErr == nil && pathErr == nil && os.SameFile(info, end) && os.SameFile(end, atPath)
+		changed := !same || end.Size() != info.Size() || !end.ModTime().Equal(info.ModTime()) ||
+			atPath.Size() != info.Size() || !atPath.ModTime().Equal(info.ModTime())
+		appendOnlyCandidate := changed && same && end.Size() > info.Size() && atPath.Size() >= end.Size() &&
+			allowAppend && !result.Reset && observedOffset > 0 && observedOffset == result.Cursor.Offset &&
+			(returnErr == nil || errors.Is(returnErr, ErrClockoliJSONLBudget))
+		if appendOnlyCandidate || (!changed && observedHash != nil && observedOffset > 0) {
+			if verifiedVersion != "" && !appendOnlyCandidate {
 				version, versionErr := clockoliVerificationVersion(fh, path, info)
 				changed = versionErr != nil || version != verifiedVersion
 			} else {
@@ -146,6 +156,13 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 					clockoliJSONLHashPrefix(ctx, fh, current, observedOffset) != nil ||
 					hex.EncodeToString(current.Sum(nil)) != hex.EncodeToString(observedHash.Sum(nil)) {
 					changed = true
+				} else if appendOnlyCandidate {
+					latest, latestErr := os.Stat(path)
+					changed = latestErr != nil || !os.SameFile(info, latest) || latest.Size() < atPath.Size()
+					if !changed {
+						result.Partial = true
+						verifiedVersion = ""
+					}
 				}
 			}
 		}
@@ -230,6 +247,8 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 	extend := codexLarge && budget.Bytes == defaultClockoliJSONLBudget().Bytes
 	if extend {
 		page.N = info.Size() - readStart
+	} else if allowAppend {
+		page.N = min(page.N, info.Size()-readStart)
 	}
 	reader := bufio.NewReaderSize(page, 64*1024)
 	accepted := 0
@@ -291,7 +310,7 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 		}
 		accepted++
 		if extend && accepted == 1 {
-			page.N = max(0, budget.Bytes-int64(consumed)-int64(reader.Buffered()))
+			page.N = min(page.N, max(0, budget.Bytes-int64(consumed)-int64(reader.Buffered())))
 		}
 		result.Cursor.Offset = observedOffset
 		result.Cursor.PrefixSHA256 = hex.EncodeToString(fingerprint.Sum(nil))

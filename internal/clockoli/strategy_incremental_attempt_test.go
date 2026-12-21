@@ -8,9 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Clockoli/cli/internal/activitystore"
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
 	d "github.com/Clockoli/cli/internal/strategyd"
+	"github.com/Clockoli/cli/pkg/ai"
 )
 
 type inertStrategyRunner struct {
@@ -97,6 +100,81 @@ func TestStrategyAttemptRecoveryAvoidsRepeatedInference(t *testing.T) {
 	for _, name := range []string{"failed-response", "failed-events.jsonl", "failed-usage.json", "failure.json"} {
 		if info, err := os.Stat(filepath.Join(base, name)); err != nil || !info.Mode().IsRegular() {
 			t.Fatalf("missing invalid-response provenance %s: %v", name, err)
+		}
+	}
+}
+
+func TestStrategyCommittedPrefixReplaysReceiptAfterInterruptedPublication(t *testing.T) {
+	f := newManualStrategyFixture(t)
+	path := filepath.Join(f.root, "native.jsonl")
+	id, err := f.store.SourceID("claude", "jsonl", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor, ok, err := f.store.Cursor(f.ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("source cursor: %v %t", err, ok)
+	}
+	newInput := func() map[string]committedMatchingInput {
+		prefix := ai.NewCommittedJSONL(path, ai.ClockoliJSONLCursor{Offset: cursor.Offset, SourceSize: cursor.SourceSize, PrefixSHA256: cursor.Fingerprint, SourceID: cursor.SourceIdentity})
+		return map[string]committedMatchingInput{id: {id: id, path: path, agent: "claude", cursor: cursor, prefix: prefix}}
+	}
+	appendSuffix := func(s string) {
+		t.Helper()
+		out, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := out.WriteString(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendSuffix(`{"type":`)
+	runner := &inertStrategyRunner{beforeReturn: func() { appendSuffix(`"assistant"`) }}
+	interrupted := errors.New("interrupted after response receipt")
+	firstInputs := newInput()
+	checks := 0
+	first, err := strategyExecuteIncremental(f.ctx, f.store, f.scope, "inert", f.root, runner, f.events, f.records, f.taskIDs, f.at.Add(-time.Hour), f.asOf, 2, 72*time.Hour, func() error {
+		checks++
+		if checks == 2 {
+			// The response is saved. Continue the append just before publication.
+			appendSuffix("}\n")
+		}
+		if err := verifyCommittedInputs(f.ctx, f.store, firstInputs); err != nil {
+			return err
+		}
+		if checks == 2 {
+			return interrupted
+		}
+		return nil
+	})
+	if !errors.Is(err, interrupted) || first.Calls != 1 || first.Published != 0 {
+		t.Fatalf("expected one validated, unpublished response: %+v %v", first, err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := activitystore.OpenExistingWritable(f.ctx, attributionOptions(filepath.Join(f.root, "activity.sqlite")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	restarted := &inertStrategyRunner{}
+	for cycle := range 3 {
+		appendSuffix("{}\n")
+		inputs := newInput()
+		got, err := strategyExecuteIncremental(f.ctx, store, f.scope, "inert", f.root, restarted, f.events, f.records, f.taskIDs, f.at.Add(-time.Hour), f.asOf, 2, 72*time.Hour, func() error {
+			return verifyCommittedInputs(f.ctx, store, inputs)
+		})
+		want := 0
+		if cycle == 0 {
+			want = len(f.events)
+		}
+		if err != nil || got.Calls != 0 || got.Published != want || restarted.calls != 0 {
+			t.Fatalf("cycle %d: %+v %v", cycle, got, err)
 		}
 	}
 }

@@ -66,7 +66,25 @@ func TestStrategyAutomaticCollectedClaudeAndRestartWithoutRepeatedCall(t *testin
 	record := clockolitime.Record{ID: "01K3X7Q8N8F4J7R2JQZ5AKP1MD", ActorKind: "human", ActorID: "github:123", TaskKind: "manual", TaskID: "release", Title: "Release notes", StartUTC: at.Add(-2 * time.Hour), EndUTC: at.Add(-time.Minute), KnownMS: at.Add(-2 * time.Hour).UnixMilli()}
 	transport := clockolitime.TransportSnapshot{Directory: filepath.Join(bridge, strings.Repeat("b", 32)), Snapshot: clockolitime.AttributionSnapshot{Completeness: clockolitime.Complete, Records: []clockolitime.Record{record}}, Repository: clockolitime.RepositoryScope{ID: 42, Branch: "clockoli/users/alice", StorageLogin: "alice", HeadSHA: strings.Repeat("a", 40)}, Actors: []clockolitime.TransportActor{{Kind: "human", ID: "github:123", Name: "alice"}}}
 	report := collectionReport{State: "complete", Harnesses: []collectionHarness{{Harness: "claude", State: "complete", Sources: 1}}}
-	runner := &inertStrategyRunner{}
+	// Begin an assistant record after collection and complete it during
+	// inference. Neither part is part of the prepared packet's cursor.
+	final := at.Add(3 * time.Minute)
+	response := `{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"native-fixture","timestamp":"` + final.Format(time.RFC3339) + `","message":{"id":"response","model":"claude-opus-4","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":12,"cache_read_input_tokens":3,"output_tokens":5}}}` + "\n"
+	appendNative := func(data string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendNative(response[:len(response)/2])
+	runner := &inertStrategyRunner{beforeReturn: func() { appendNative(response[len(response)/2:]) }}
 	selected := map[string]bool{"claude": true}
 	d := &dailyRun{root: root, contextDepth: 2, reviewAfter: 72 * time.Hour}
 	var output bytes.Buffer
@@ -81,19 +99,6 @@ func TestStrategyAutomaticCollectedClaudeAndRestartWithoutRepeatedCall(t *testin
 	}
 	// The assistant completion arrives after attribution. A collection-only
 	// wake must expose its measured duration and tokens without inference.
-	final := at.Add(3 * time.Minute)
-	response := `{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"native-fixture","timestamp":"` + final.Format(time.RFC3339) + `","message":{"id":"response","model":"claude-opus-4","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":12,"cache_read_input_tokens":3,"output_tokens":5}}}` + "\n"
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(response); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
 	store, err = activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if err != nil {
 		t.Fatal(err)
@@ -141,17 +146,8 @@ func TestStrategyAutomaticCollectedClaudeAndRestartWithoutRepeatedCall(t *testin
 		t.Fatalf("unchanged collector work: %+v %v", unchanged, err)
 	}
 	nextUser := `{"type":"user","uuid":"u2","parentUuid":"a","sessionId":"native-fixture","timestamp":"` + at.Add(4*time.Minute).Format(time.RFC3339) + `","message":{"role":"user","content":"Plan a personal errand"}}` + "\n"
-	f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(nextUser); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
+	appendNative(nextUser)
+	appendNative(`{"type":"assistant"`)
 	if _, err := activitycollect.Collect(ctx, store, ai.LocalActivitySource{Harness: "claude", Type: "jsonl", Path: path}); err != nil {
 		t.Fatalf("second verified append: %v", err)
 	}

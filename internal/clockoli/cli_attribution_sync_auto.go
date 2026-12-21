@@ -866,6 +866,17 @@ func automaticExactDeferredCount(deferred int) *int {
 
 // A readable source map is not proof that each source was collected completely.
 func automaticSelectedCursors(ctx context.Context, root string, report collectionReport, selected map[string]bool, only ...string) (map[string]bool, int, error) {
+	return automaticCollectMatchingInputs(ctx, root, report, selected, nil, only...)
+}
+
+type committedMatchingInput struct {
+	path, agent string
+	id          string
+	cursor      activitystore.CursorState
+	prefix      *ai.CommittedJSONL
+}
+
+func automaticCollectMatchingInputs(ctx context.Context, root string, report collectionReport, selected map[string]bool, prefixes map[string]committedMatchingInput, only ...string) (map[string]bool, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	allowed := map[string]bool{}
@@ -924,6 +935,26 @@ func automaticSelectedCursors(ctx context.Context, root string, report collectio
 				continue
 			}
 			if source.Type == "jsonl" {
+				if prefixes != nil {
+					info, err := os.Lstat(source.Path)
+					if err != nil || !info.Mode().IsRegular() || cursor.Offset <= 0 ||
+						cursor.SourceIdentity == "" || cursor.Offset > cursor.SourceSize || info.Size() < cursor.SourceSize {
+						deferred++
+						continue
+					}
+					if _, staged, err := store.Stage(ctx, id); err != nil {
+						return nil, 0, err
+					} else if staged {
+						deferred++
+						continue
+					}
+					key := source.Harness + "\x00" + source.Path
+					prefixes[key] = committedMatchingInput{id: id, cursor: cursor, prefix: ai.NewCommittedJSONL(source.Path, ai.ClockoliJSONLCursor{
+						Offset: cursor.Offset, SourceSize: cursor.SourceSize, PrefixSHA256: cursor.Fingerprint, SourceID: cursor.SourceIdentity,
+					})}
+					allowed[key] = true
+					continue
+				}
 				info, e := os.Stat(source.Path)
 				if e != nil || !info.Mode().IsRegular() || info.Size() != cursor.SourceSize || cursor.Offset != info.Size() {
 					if operation != nil && operation.fresh[id] > 0 {

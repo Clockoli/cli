@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"time"
 
+	"github.com/Clockoli/cli/internal/activitycollect"
 	"github.com/Clockoli/cli/internal/activitystore"
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/clockolitime"
@@ -63,7 +66,7 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 		return summary, 0, err
 	}
 	start := asOf.UTC().Add(-7 * 24 * time.Hour)
-	events, deferred, err := strategyAutomaticNative(ctx, store, root, collected, selected, start, asOf.UTC())
+	events, inputs, deferred, err := strategyAutomaticNative(ctx, store, root, collected, selected, start, asOf.UTC())
 	if err != nil {
 		return summary, deferred, err
 	}
@@ -75,6 +78,52 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 		}
 		events = append(events, more...)
 	}
-	summary, err = strategyExecuteIncremental(ctx, store, scopeID, model, root, runner, events, records, tasks, start, asOf.UTC(), depth, reviewDelay)
+	summary, err = strategyExecuteIncremental(ctx, store, scopeID, model, root, runner, events, records, tasks, start, asOf.UTC(), depth, reviewDelay, func() error { return verifyCommittedInputs(ctx, store, inputs) })
+	if err == nil {
+		err = refreshCommittedCodexResources(ctx, store, root, inputs)
+	}
 	return summary, deferred, err
+}
+
+func refreshCommittedCodexResources(ctx context.Context, store *activitystore.Store, root string, inputs map[string]committedMatchingInput) error {
+	var failure error
+	for _, input := range inputs {
+		if input.agent != "codex" {
+			continue
+		}
+		if err := refreshCommittedCodexSource(ctx, store, root, input); err != nil {
+			failure = errors.Join(failure, err)
+		}
+	}
+	return failure
+}
+
+func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store, root string, input committedMatchingInput) error {
+	linked, err := store.LinkedRequests(ctx, input.id, input.cursor.Generation, 0, math.MaxInt64)
+	if err != nil || len(linked) == 0 {
+		return err
+	}
+	parts := make([]string, 0, len(linked)+3)
+	for evidence, session := range linked {
+		parts = append(parts, evidence+session)
+	}
+	sort.Strings(parts)
+	parts = append(parts, input.id, input.cursor.Fingerprint, strconv.FormatInt(input.cursor.Generation, 10))
+	revision := store.ScopedID("strategy-d-codex-spans-v1", parts...)
+	dir := filepath.Join(root, "strategy-d-map")
+	if err := automaticMapRoot(dir); err != nil {
+		return err
+	}
+	marker := filepath.Join(dir, "spans-"+input.id+".json")
+	var saved string
+	if err := automaticMapLoad(marker, &saved); err != nil {
+		return err
+	}
+	if saved == revision {
+		return nil
+	}
+	if err := activitycollect.CollectCommittedCodex(ctx, store, input.path, input.id, input.cursor, linked, input.prefix); err != nil {
+		return err
+	}
+	return automaticMapSave(dir, marker, revision)
 }

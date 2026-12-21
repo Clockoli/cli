@@ -19,6 +19,7 @@ type ExtractConfig struct {
 }
 
 type ExtractedSource struct {
+	NativeSessionID                                                                    string
 	ID, Agent, Started, Ended, Title, Repository, Branch, Lineage, Parent, Fingerprint string
 }
 
@@ -80,7 +81,7 @@ func Extract(ctx context.Context, c ExtractConfig) (Extraction, error) {
 		entry := c.Sources[sid]
 		switch entry.Agent {
 		case "codex", "claude":
-			err = b.jsonl(sid, entry)
+			err = b.jsonl(ctx, sid, entry)
 		case "opencode":
 			err = b.opencode(ctx, sid, entry)
 		case "hermes":

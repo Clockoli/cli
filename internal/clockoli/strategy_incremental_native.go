@@ -2,10 +2,13 @@ package clockoli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -14,62 +17,100 @@ import (
 	"github.com/Clockoli/cli/pkg/ai"
 )
 
-// strategyAutomaticNative reuses the ordinary collector's complete cursors
-// and the persistent native source mapper. A partial source is deferred without
-// hiding independent complete agents. Text remains ephemeral in this process.
-func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, root string, collected collectionReport, selected map[string]bool, windowStart, asOf time.Time) ([]d.Event, int, error) {
-	allowed, deferred, err := automaticSelectedCursors(ctx, root, collected, selected)
+// strategyAutomaticNative projects the ordinary collector's committed records.
+// The uncollected suffix is outside the attribution pass. A source with
+// unverifiable evidence is deferred independently. Text stays in memory.
+func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, root string, collected collectionReport, selected map[string]bool, windowStart, asOf time.Time) ([]d.Event, map[string]committedMatchingInput, int, error) {
+	prefixes := map[string]committedMatchingInput{}
+	allowed, deferred, err := automaticCollectMatchingInputs(ctx, root, collected, selected, prefixes)
 	if err != nil {
-		return nil, deferred, err
+		return nil, nil, deferred, err
 	}
 	projectionStart := windowStart.Add(-72 * time.Hour)
 	from, to := projectionStart.UTC().Format("2006-01-02T15:04:05.000Z"), asOf.UTC().Format("2006-01-02T15:04:05.000Z")
 	mapCtx, cancel := context.WithTimeout(ctx, automaticSourceMapDeadline)
 	defer cancel()
-	mapRoot := filepath.Join(root, "strategy-d-map")
-	// Reuse the mapper's durable aged rotation. Without a completion callback
-	// its limit would repeatedly select the same first 32 source paths.
-	unfinished := func(attributionsource.Entry) (bool, error) { return false, nil }
-	inventory, extra, err := automaticSelectedSourceMapCursorProgress(mapCtx, "", automaticSourceMapWorkLimit, selected, 32, allowed, 0, unfinished, mapRoot, from, to)
+	inventory := map[string]attributionsource.Entry{}
+	verified := map[string]committedMatchingInput{}
+	// Work on recent collected user observations first. The bound comes from
+	// the matching input, not from the current physical EOF.
+	priorities, err := recentCommittedSources(ctx, root, projectionStart, asOf)
 	if err != nil {
-		return nil, deferred + extra, err
+		return nil, nil, deferred, err
 	}
-	deferred += extra
+	var sources []ai.LocalActivitySource
+	for k, input := range prefixes {
+		if priorities[input.id] != 0 {
+			agent, path, _ := strings.Cut(k, "\x00")
+			sources = append(sources, ai.LocalActivitySource{Harness: agent, Type: "jsonl", Path: path})
+		}
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		a, b := sources[i], sources[j]
+		x, y := priorities[prefixes[a.Harness+"\x00"+a.Path].id], priorities[prefixes[b.Harness+"\x00"+b.Path].id]
+		if x != y {
+			return x > y
+		}
+		return a.Path < b.Path
+	})
+	if len(sources) > 1 {
+		mapRoot := filepath.Join(root, "strategy-d-map")
+		if err := automaticMapRoot(mapRoot); err != nil {
+			return nil, nil, deferred, err
+		}
+		sources, err = automaticMapAgedRotation(mapRoot, sources)
+		if err != nil {
+			return nil, nil, deferred, err
+		}
+	}
+	var mappingOrder []string
+	remaining := automaticSourceMapWorkLimit
+	for _, source := range sources {
+		input := prefixes[source.Harness+"\x00"+source.Path]
+		// The byte allowance limits additional sources. The first slot can
+		// stream a large prefix within the mapping deadline.
+		if len(inventory) >= 32 || len(inventory) > 0 && input.prefix.Offset() > remaining {
+			deferred++
+			continue
+		}
+		agent, path := source.Harness, source.Path
+		alias := automaticSourceAlias(agent, path)
+		inventory[alias] = attributionsource.Entry{Agent: agent, SourcePath: path, Prefix: input.prefix}
+		input.path, input.agent = path, agent
+		mappingOrder = append(mappingOrder, alias)
+		verified[alias] = input
+		remaining -= input.prefix.Offset()
+	}
 	keyPath := filepath.Join(root, "alias.key")
 	if err := attributionPrivateKey(keyPath); err != nil {
-		return nil, deferred, err
+		return nil, nil, deferred, err
 	}
 	key, err := os.ReadFile(keyPath)
 	if err != nil || len(key) != 32 {
-		return nil, deferred, errors.New("private native identity key unavailable")
+		return nil, nil, deferred, errors.New("private native identity key unavailable")
 	}
 	var events []d.Event
-	if len(inventory) > 0 {
-		ids := make([]string, 0, len(inventory))
-		for id := range inventory {
-			ids = append(ids, id)
+	for _, id := range mappingOrder {
+		one := map[string]attributionsource.Entry{id: inventory[id]}
+		extracted, e := attributionsource.Extract(mapCtx, attributionsource.ExtractConfig{Sources: one, IdentityKey: key, CohortStartUTC: from, CutoffUTC: to})
+		if e != nil {
+			delete(verified, id)
+			deferred++
+			continue
 		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			one := map[string]attributionsource.Entry{id: inventory[id]}
-			extracted, e := attributionsource.Extract(ctx, attributionsource.ExtractConfig{Sources: one, IdentityKey: key, CohortStartUTC: from, CutoffUTC: to})
-			if e != nil {
-				deferred++
-				continue
-			}
-			more, e := strategyIncrementalEvents(ctx, store, extracted, one, windowStart, asOf)
-			if e != nil {
-				deferred++
-				continue
-			}
-			events = append(events, more...)
+		more, e := strategyIncrementalEvents(ctx, store, extracted, one, windowStart, asOf)
+		if e != nil {
+			delete(verified, id)
+			deferred++
+			continue
 		}
+		events = append(events, more...)
 	}
 	if selected["hermes"] {
 		sources, e := ai.LocalHermesSQLiteSources(ctx)
 		if e != nil {
 			deferred++
-			return events, deferred, nil
+			return events, verified, deferred, nil
 		}
 		for _, source := range sources {
 			if !allowed["hermes\x00"+source.Path] {
@@ -97,12 +138,53 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 	for _, event := range events {
 		if prior, ok := seen[event.Evidence]; ok {
 			if prior.Agent != event.Agent || prior.Root != event.Root || prior.At != event.At || prior.Text != event.Text {
-				return nil, deferred, errors.New("inconsistent native lineage projection")
+				return nil, nil, deferred, errors.New("inconsistent native lineage projection")
 			}
 			continue
 		}
 		seen[event.Evidence] = event
 		unique = append(unique, event)
 	}
-	return unique, deferred, nil
+	return unique, verified, deferred, nil
+}
+
+func recentCommittedSources(ctx context.Context, root string, from, to time.Time) (map[string]int64, error) {
+	u := url.URL{Scheme: "file", Path: sqliteURIPath(filepath.Join(root, "activity.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT source_id, MAX(timestamp_ms) FROM observations
+		WHERE role='user' AND timestamp_ms>=? AND timestamp_ms<? GROUP BY source_id`, from.UnixMilli(), to.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sources := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var latest int64
+		if err := rows.Scan(&id, &latest); err != nil {
+			return nil, err
+		}
+		sources[id] = latest
+	}
+	return sources, rows.Err()
+}
+
+func verifyCommittedInputs(ctx context.Context, store *activitystore.Store, inputs map[string]committedMatchingInput) error {
+	for _, input := range inputs {
+		current, found, err := store.Cursor(ctx, input.id)
+		if err != nil {
+			return err
+		}
+		if !found || current != input.cursor {
+			return activitystore.ErrConflict
+		}
+		if err := input.prefix.Verify(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }

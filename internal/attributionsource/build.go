@@ -40,9 +40,10 @@ type Config struct {
 	CohortStartUTC string
 }
 type Entry struct {
-	Agent           string `json:"agent"`
-	SourcePath      string `json:"source_path"`
-	NativeSessionID string `json:"native_session_id"`
+	Agent           string             `json:"agent"`
+	SourcePath      string             `json:"source_path"`
+	NativeSessionID string             `json:"native_session_id"`
+	Prefix          *ai.CommittedJSONL `json:"-"`
 }
 type Result struct{ Counts, Redactions map[string]int }
 
@@ -351,52 +352,35 @@ type request struct {
 	text                   any
 }
 
-func (b *builder) jsonl(sid string, entry Entry) error {
-	f, e := os.Open(entry.SourcePath)
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	h := sha256.New()
-	reader := bufio.NewReader(io.TeeReader(f, h))
-	idx := ai.IndexedCodex(f, false)
-	line := 0
-	var firstStamp, last, title string
+func (b *builder) jsonl(ctx context.Context, sid string, entry Entry) error {
+	var firstStamp, last, title, native string
 	var repositoryValue, branchValue any
 	requests := []request{}
 	var invocation codexInvocation
-	var nextOffset int64
-	for {
-		var raw []byte
-		var err error
-		offset := nextOffset
-		if idx != nil {
-			line, offset, raw, err = idx.Next()
-		} else {
-			line++
-			raw, err = reader.ReadBytes('\n')
-			nextOffset += int64(len(raw))
-		}
-		if err != nil && err != io.EOF {
-			return err
-		}
-		if len(raw) == 0 && err == io.EOF {
-			break
-		}
+	var e error
+	consume := func(line int, offset int64, raw []byte) error {
 		var d map[string]any
 		if json.Unmarshal([]byte(strings.ToValidUTF8(string(raw), "�")), &d) != nil || d == nil {
 			b.result.Counts["bad_jsonl_rows"]++
-			if err == io.EOF {
-				break
+			return nil
+		}
+		if entry.Prefix != nil {
+			var id string
+			if entry.Agent == "claude" {
+				id, _ = d["sessionId"].(string)
+			} else if d["type"] == "session_meta" {
+				id, _ = obj(d["payload"])["id"].(string)
 			}
-			continue
+			if id != "" {
+				if len(id) > 256 || strings.ContainsRune(id, 0) || native != "" && native != id {
+					return errors.New("mixed native JSONL sessions")
+				}
+				native = id
+			}
 		}
 		s := stampBefore(d["timestamp"], b.cutoff)
 		if s == "" {
-			if err == io.EOF {
-				break
-			}
-			continue
+			return nil
 		}
 		if firstStamp == "" {
 			firstStamp = s
@@ -443,23 +427,37 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 				requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "claude.user", offset, text})
 			}
 		}
-		if err == io.EOF {
-			break
+		return nil
+	}
+	var digest string
+	if entry.Prefix != nil {
+		line := 0
+		e = entry.Prefix.Walk(ctx, entry.Agent == "codex", func(offset int64, raw []byte) error {
+			line++
+			return consume(line, offset, raw)
+		})
+		if e != nil {
+			return e
+		}
+		if firstStamp != "" && native == "" {
+			return errors.New("native JSONL session unavailable")
+		}
+		digest = entry.Prefix.Digest()
+	} else {
+		digest, e = readLegacyJSONL(entry.SourcePath, consume)
+		if e != nil {
+			return e
 		}
 	}
 	if firstStamp == "" {
 		b.result.Counts["empty_pre_cutoff_"+entry.Agent]++
 		return nil
 	}
-	digest := hex.EncodeToString(h.Sum(nil))
-	if idx != nil {
-		digest, e = idx.Digest()
-		if e != nil {
-			return e
-		}
-	}
 	if e = b.source(sid, entry.Agent, firstStamp, last, title, repositoryValue, branchValue, sid, nil, digest); e != nil {
 		return e
+	}
+	if entry.Prefix != nil && b.tx == nil {
+		b.extractedSources[len(b.extractedSources)-1].NativeSessionID = native
 	}
 	for _, r := range requests {
 		// Native session metadata can follow the first response item. Classify
@@ -476,6 +474,46 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 		}
 	}
 	return nil
+}
+
+// Retrospective requests keep their original projection and offsets.
+func readLegacyJSONL(path string, consume func(int, int64, []byte) error) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	reader := bufio.NewReader(io.TeeReader(f, h))
+	idx := ai.IndexedCodex(f, false)
+	line := 0
+	var nextOffset int64
+	for {
+		var raw []byte
+		offset := nextOffset
+		if idx != nil {
+			line, offset, raw, err = idx.Next()
+		} else {
+			line++
+			raw, err = reader.ReadBytes('\n')
+			nextOffset += int64(len(raw))
+		}
+		if err != nil && err != io.EOF {
+			return "", err
+		}
+		if len(raw) != 0 {
+			if e := consume(line, offset, raw); e != nil {
+				return "", e
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+	if idx != nil {
+		return idx.Digest()
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 func readOnly(path string, immutable bool) (*sql.DB, error) {
 	uri := "file:" + filepath.ToSlash(path) + "?mode=ro"
@@ -789,7 +827,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		if entry.Agent != "codex" && entry.Agent != "claude" {
 			return result, fmt.Errorf("unsupported agent %q", entry.Agent)
 		}
-		if e = b.jsonl(sid, entry); e != nil {
+		if e = b.jsonl(ctx, sid, entry); e != nil {
 			return result, fmt.Errorf("source %s: %w", sid, e)
 		}
 	}

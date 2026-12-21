@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
 	"time"
 )
 
@@ -14,5 +15,9 @@ func CollectLinkedHermes(context.Context, *activitystore.Store, string, time.Tim
 }
 
 func CollectLinkedCodex(context.Context, *activitystore.Store, string) error {
+	return errors.New("unsupported SQLite reader")
+}
+
+func CollectCommittedCodex(context.Context, *activitystore.Store, string, string, activitystore.CursorState, map[string]string, *ai.CommittedJSONL) error {
 	return errors.New("unsupported SQLite reader")
 }

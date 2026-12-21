@@ -60,7 +60,7 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 		var evidence string
 		switch seg.Agent {
 		case "codex", "claude":
-			if seg.Offset < 0 {
+			if seg.Offset < 0 || entry.Prefix != nil && seg.Offset >= entry.Prefix.Offset() {
 				return nil, errors.New("native JSONL offset unavailable")
 			}
 			evidence = store.ScopedID("observation", storedSource, strconv.FormatInt(seg.Offset, 10), "message", "user")
@@ -76,6 +76,9 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 			return nil, errors.New("unsupported native agent")
 		}
 		root := entry.NativeSessionID
+		if entry.Prefix != nil {
+			root = source.NativeSessionID
+		}
 		if root == "" {
 			return nil, errors.New("native logical session unavailable")
 		}

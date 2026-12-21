@@ -262,7 +262,7 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		} else if staged {
 			prior = jsonlCursor(stage.Cursor)
 		}
-		read, readErr := reader(ctx, source, prior)
+		read, readErr := reader(ai.WithClockoliJSONLAppend(ctx), source, prior)
 		// A zero cursor after an error is not proof of a stable read. In particular,
 		// cancellation and source replacement invalidate all staged observations.
 		if readErr != nil && read.Cursor == (ai.ClockoliJSONLCursor{}) {
@@ -277,7 +277,7 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 					continue
 				}
 				if codexPrefixIntact(ctx, source.Path, prior) {
-					return deferredCodexAppend(ctx, store, sourceID, previous, "io", readErr)
+					return deferredJSONLAppend(ctx, store, sourceID, source.Harness, previous, "io", readErr)
 				}
 			}
 			if exists {
@@ -398,21 +398,21 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		// controls the rows collected, never the validity of a prior prefix.
 		// A partial last line adds no evidence. Keep the prior complete cursor,
 		// record the failed scan independently and retry this suffix on the next wake.
-		if source.Harness == "codex" && exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
-			return deferredCodexAppend(ctx, store, sourceID, previous, code, readErr)
+		if exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
+			return deferredJSONLAppend(ctx, store, sourceID, source.Harness, previous, code, readErr)
 		}
-		// A budget boundary commits a proved prefix. Preserve the old
-		// decisions through every page. The scan stays partial, so there
-		// is no physical EOF marker and selection still requires exact EOF.
-		if windowed && source.Harness == "codex" && exists && !replace && previous.Status == "complete" &&
-			previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && next.SourceIdentity == previous.SourceIdentity &&
-			next.Offset > previous.Offset && errors.Is(readErr, ai.ErrClockoliJSONLBudget) {
+		// A budget stop or a partial final line leaves a committed record
+		// boundary. The scan outcome remains partial, with no EOF cache entry.
+		// Only a verified continuation uses append provenance.
+		if !replace && status == "partial" && next.Offset > 0 && next.SourceIdentity != "" &&
+			(readErr == nil || errors.Is(readErr, ai.ErrClockoliJSONLBudget)) {
 			batch.Source.Status = "complete"
 			batch.Source.SourceSize = next.Offset
-			e = store.ApplyVerifiedJSONLAppend(ctx, batch)
-		} else if (source.Harness == "codex" || source.Harness == "claude") && !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
-			previous.SourceIdentity != "" && previous.Offset == previous.SourceSize && status == "complete" &&
-			next.Offset == next.SourceSize && next.Offset > previous.Offset {
+		}
+		if !replace && exists && (previous.Status == "complete" || previous.Status == "partial") &&
+			previous.SourceIdentity != "" && next.SourceIdentity == previous.SourceIdentity &&
+			previous.Offset == previous.SourceSize && batch.Source.Status == "complete" &&
+			batch.Source.Offset == batch.Source.SourceSize && next.Offset > previous.Offset {
 			e = store.ApplyVerifiedJSONLAppend(ctx, batch)
 		} else {
 			e = store.Apply(ctx, batch)
@@ -479,9 +479,9 @@ func codexPrefixIntact(ctx context.Context, path string, prior ai.ClockoliJSONLC
 	return (err == nil || errors.Is(err, ai.ErrClockoliJSONLBudget)) && !result.Reset && result.Cursor.SourceID == prior.SourceID && result.Cursor.Offset == prior.Offset && result.Cursor.PrefixSHA256 == prior.PrefixSHA256 && result.Cursor.SourceSize >= prior.Offset
 }
 
-func deferredCodexAppend(ctx context.Context, store *activitystore.Store, id string, previous activitystore.CursorState, code string, readErr error) (Outcome, error) {
+func deferredJSONLAppend(ctx context.Context, store *activitystore.Store, id, harness string, previous activitystore.CursorState, code string, readErr error) (Outcome, error) {
 	out := Outcome{Status: "partial", ErrorCode: code}
-	err := store.Apply(ctx, activitystore.Batch{Source: activitystore.Source{ID: id, Harness: "codex", Type: "jsonl", CursorState: previous}, Expected: &previous, Outcome: activitystore.ScanOutcome{Status: "partial", ErrorCount: 1, ErrorCode: partialCode(code)}})
+	err := store.Apply(ctx, activitystore.Batch{Source: activitystore.Source{ID: id, Harness: harness, Type: "jsonl", CursorState: previous}, Expected: &previous, Outcome: activitystore.ScanOutcome{Status: "partial", ErrorCount: 1, ErrorCode: partialCode(code)}})
 	if err != nil {
 		return out, err
 	}

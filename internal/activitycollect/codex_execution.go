@@ -4,13 +4,13 @@ package activitycollect
 
 import (
 	"context"
-	"errors"
-	"github.com/Clockoli/cli/internal/activitysegment"
-	"github.com/Clockoli/cli/internal/activitystore"
-	"github.com/Clockoli/cli/pkg/ai"
 	"math"
 	"reflect"
 	"strconv"
+
+	"github.com/Clockoli/cli/internal/activitysegment"
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
 )
 
 // A completed run can span many collection batches. Rebuild source-order
@@ -32,34 +32,32 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 	if e != nil || len(linked) == 0 {
 		return e
 	}
+	return CollectCommittedCodex(ctx, store, path, id, cursor, linked, ai.NewCommittedJSONL(path, jsonlCursor(cursor)))
+}
+
+// CollectCommittedCodex uses the same authenticated boundary as matching.
+func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path, id string, cursor activitystore.CursorState, linked map[string]string, prefix *ai.CommittedJSONL) error {
 	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}
-	if cursor.Offset != cursor.SourceSize {
+	if prefix == nil || cursor.Offset != cursor.SourceSize || prefix.Offset() != cursor.Offset || prefix.Digest() != cursor.Fingerprint {
 		return activitystore.ErrConflict
 	}
-	var prev ai.ClockoliJSONLCursor
+	read, err := ai.ReadCodexCommittedPrefix(ctx, source, prefix)
+	if err != nil {
+		return err
+	}
 	var records, responses []ai.LocalActivityRecord
-	for prev.Offset < cursor.Offset {
-		page, err := ai.ReadCodexCommittedPage(ctx, source, prev, cursor.Offset)
-		if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
-			return err
+	for _, r := range read.Records {
+		if r.Kind == "token_usage_record" {
+			responses = append(responses, r)
+		} else if r.Role != "" || r.TurnID != "" || r.Kind == "token_count" || r.Kind == "compacted" {
+			records = append(records, r)
 		}
-		if page.Reset || page.Cursor.Offset <= prev.Offset || page.Cursor.Offset > cursor.Offset {
-			return activitystore.ErrConflict
-		}
-		prev = page.Cursor
-		for _, r := range page.Records {
-			if r.Kind == "token_usage_record" {
-				responses = append(responses, r)
-			} else if r.Role != "" || r.TurnID != "" || r.Kind == "token_count" || r.Kind == "compacted" {
-				records = append(records, r)
-			}
-		}
-	}
-	if prev.PrefixSHA256 != cursor.Fingerprint {
-		return activitystore.ErrConflict
 	}
 	spans, unallocated := codexSpans(store, id, linked, records)
 	if err := bindResponses(store, spans, records, responses); err != nil {
+		return err
+	}
+	if err := prefix.Verify(ctx); err != nil {
 		return err
 	}
 	return store.SaveInstructionSpans(ctx, id, cursor, spans, unallocated...)

@@ -330,12 +330,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	var transport clockolitime.TransportSnapshot
-	if d != nil {
-		transport, err = awaitWithLocalMapping(ctx, d.root)
-	} else {
-		transport, err = clockolitime.AwaitBridgeTransport(ctx)
-	}
+	transport, err := clockolitime.AwaitBridgeTransport(ctx)
 	if err != nil {
 		if errors.Is(err, clockolitime.ErrBridgeRetryable) {
 			return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_retryable"), 1)

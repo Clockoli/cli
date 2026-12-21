@@ -97,7 +97,16 @@ func TestStrategyIncrementalProjectionNativeOrderAcrossAppend(t *testing.T) {
 			}
 			project := func() []d.Event {
 				t.Helper()
-				inventory := map[string]attributionsource.Entry{"fixture": {Agent: agent, SourcePath: path, NativeSessionID: "native"}}
+				sourceID, err := store.SourceID(agent, "jsonl", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cursor, ok, err := store.Cursor(ctx, sourceID)
+				if err != nil || !ok {
+					t.Fatalf("committed cursor: %t %v", ok, err)
+				}
+				prefix := ai.NewCommittedJSONL(path, ai.ClockoliJSONLCursor{Offset: cursor.Offset, SourceSize: cursor.SourceSize, PrefixSHA256: cursor.Fingerprint, SourceID: cursor.SourceIdentity})
+				inventory := map[string]attributionsource.Entry{"fixture": {Agent: agent, SourcePath: path, Prefix: prefix}}
 				extracted, err := attributionsource.Extract(ctx, attributionsource.ExtractConfig{Sources: inventory, IdentityKey: []byte(strings.Repeat("k", 32)), CohortStartUTC: "2026-08-25T00:00:00.000Z", CutoffUTC: "2026-08-27T00:00:00.000Z"})
 				if err != nil {
 					t.Fatal(err)

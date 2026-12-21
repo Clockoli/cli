@@ -522,3 +522,23 @@ func ReadCodexCommittedPage(ctx context.Context, source LocalActivitySource, cur
 		return readClockoliJSONLSourceWithProofCodex(ctx, path, prev, onLine, b, maxTranscriptLineSize, ClockoliJSONLVerification{}, nil, true)
 	}, b, true)
 }
+
+// ReadCodexCommittedPrefix projects resources in one authenticated pass over
+// the same prefix as attribution. It never replays the prefix once per page.
+func ReadCodexCommittedPrefix(ctx context.Context, source LocalActivitySource, prefix *CommittedJSONL) (LocalActivityRead, error) {
+	if prefix == nil || prefix.path != source.Path {
+		return LocalActivityRead{}, ErrCommittedJSONLChanged
+	}
+	budget := defaultClockoliJSONLBudget()
+	// Unlike raw bytes, projected records are retained only to reconstruct
+	// source order. Cap them independently of journal size.
+	budget.Records = 250000
+	return readLocalCodexSourceWithReaderAndBudget(ctx, source, ClockoliJSONLCursor{},
+		func(ctx context.Context, _ string, _ ClockoliJSONLCursor, visit func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
+			err := prefix.Walk(ctx, true, func(off int64, raw []byte) error { return visit(off, false, raw) })
+			if err != nil {
+				return ClockoliJSONLReadResult{}, err
+			}
+			return ClockoliJSONLReadResult{Cursor: prefix.cursor}, nil
+		}, budget, true)
+}
