@@ -80,6 +80,11 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 			return nil, errors.New("native logical session unavailable")
 		}
 		e := d.Event{Agent: seg.Agent, Root: root, Session: root, Evidence: evidence, At: stamp.UnixMilli(), Text: seg.NativeText, Titles: nil}
+		if seg.Agent == "codex" || seg.Agent == "claude" {
+			// The verified JSONL byte offset is stable across appends and preserves
+			// native order when several instructions share one timestamp.
+			e.Ordinal = seg.Offset
+		}
 		if source.Title != "" {
 			e.Titles = []string{source.Title}
 		}
