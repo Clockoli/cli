@@ -1,8 +1,8 @@
 package clockoli
 
 import (
+	"bytes"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf16"
 )
 
 func TestBackgroundSystemdUnitUsesDirectTick(t *testing.T) {
@@ -83,7 +82,7 @@ func TestBackgroundSystemdUserJobRollbackAndDisable(t *testing.T) {
 }
 
 func TestBackgroundWindowsTaskRunsAsCurrentUser(t *testing.T) {
-	executable := filepath.Join(t.TempDir(), "an & app", "clockoli.exe")
+	executable := filepath.Join(t.TempDir(), "тест & app", "clockoli.exe")
 	job := backgroundJob{binary: executable, collect: 3 * time.Minute, match: 30 * time.Minute}
 	sid := "S-1-5-21-1-2-3-1234"
 	now := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
@@ -117,15 +116,12 @@ func TestBackgroundWindowsTaskRunsAsCurrentUser(t *testing.T) {
 	}
 
 	disabled := strings.ReplaceAll(body, "<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
-	utf16XML := func(value string) []byte {
-		words := utf16.Encode([]rune(strings.Replace(value, "UTF-8", "UTF-16", 1)))
-		raw := []byte{0xff, 0xfe}
-		for _, w := range words {
-			raw = binary.LittleEndian.AppendUint16(raw, w)
-		}
-		return raw
+	file := windowsTaskFile(body)
+	expected := strings.Replace(body, `encoding="UTF-8"`, `encoding="UTF-16"`, 1)
+	if !bytes.HasPrefix(file, []byte{0xff, 0xfe}) || string(windowsTaskOutput(file)) != expected {
+		t.Fatal("Task Scheduler XML is not UTF-16LE with its matching declaration")
 	}
-	if !windowsTaskEnabled(utf16XML(body)) || windowsTaskEnabled(utf16XML(disabled)) ||
+	if !windowsTaskEnabled(file) || windowsTaskEnabled(windowsTaskFile(disabled)) ||
 		windowsTaskEnabled([]byte("scheduler is unavailable")) {
 		t.Fatal("unexpected Windows task status")
 	}

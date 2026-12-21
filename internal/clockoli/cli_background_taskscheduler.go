@@ -51,7 +51,7 @@ func windowsAttribution(root string) (backgroundScheduler, error) {
 				return err
 			}
 			defer os.Remove(file.Name())
-			_, err = file.WriteString(body)
+			_, err = file.Write(windowsTaskFile(body))
 			if closeErr := file.Close(); err == nil {
 				err = closeErr
 			}
@@ -74,6 +74,19 @@ func windowsAttribution(root string) (backgroundScheduler, error) {
 			return nil
 		},
 	}, nil
+}
+
+// schtasks reads the task definition as UTF-16. Supplying a UTF-8
+// declaration with UTF-8 bytes makes its parser reject the definition.
+func windowsTaskFile(xml string) []byte {
+	xml = strings.Replace(xml, `encoding="UTF-8"`, `encoding="UTF-16"`, 1)
+	words := utf16.Encode([]rune(xml))
+	raw := make([]byte, 0, 2+2*len(words))
+	raw = append(raw, 0xff, 0xfe)
+	for _, word := range words {
+		raw = binary.LittleEndian.AppendUint16(raw, word)
+	}
+	return raw
 }
 
 func windowsTaskError(message string, raw []byte, err error) error {
