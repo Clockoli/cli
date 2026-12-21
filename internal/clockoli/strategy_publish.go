@@ -53,6 +53,12 @@ func failedPacketStatus(err error) string {
 }
 
 func replayD(dir string, p d.Packet, downstream bool) (semanticReceipt, []byte, map[string][]byte, error) {
+	return readSemanticReceipt(dir, d.Schema, func(request []byte) bool {
+		return bytes.Equal(request, p.Request()) || downstream && p.SameLayout(request)
+	})
+}
+
+func readSemanticReceipt(dir, schema string, requestMatches func([]byte) bool) (semanticReceipt, []byte, map[string][]byte, error) {
 	var rc semanticReceipt
 	if !privateDirectory(dir) {
 		return rc, nil, nil, badReceipt
@@ -77,7 +83,7 @@ func replayD(dir string, p d.Packet, downstream bool) (semanticReceipt, []byte, 
 		}
 		files[name] = b
 	}
-	if string(files["schema.json"]) != d.Schema || !bytes.Equal(files["request"], p.Request()) && (!downstream || !p.SameLayout(files["request"])) {
+	if string(files["schema.json"]) != schema || !requestMatches(files["request"]) {
 		return rc, nil, nil, badReceipt
 	}
 	actual, err := ap.StructuredEvents(files["events.jsonl"])
@@ -90,9 +96,12 @@ func replayD(dir string, p d.Packet, downstream bool) (semanticReceipt, []byte, 
 func equalCached(a, b *int64) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
 
 func liveD(ctx context.Context, runner ap.StructuredRunner, p d.Packet, model string) (semanticReceipt, []byte, map[string][]byte, error) {
+	return callSemanticPacket(ctx, runner, p.Request(), d.Schema, model)
+}
+
+func callSemanticPacket(ctx context.Context, runner ap.StructuredRunner, req []byte, schema, model string) (semanticReceipt, []byte, map[string][]byte, error) {
 	var rc semanticReceipt
-	req := p.Request()
-	result, err := runner.RunStructured(ctx, ap.BatchRequest{Prompt: req, Consent: true, Timeout: 2 * time.Minute}, []byte(d.Schema))
+	result, err := runner.RunStructured(ctx, ap.BatchRequest{Prompt: req, Consent: true, Timeout: 2 * time.Minute}, []byte(schema))
 	if err != nil {
 		if len(result.Events) != 0 {
 			files := map[string][]byte{"failed-events.jsonl": result.Events}
@@ -104,7 +113,13 @@ func liveD(ctx context.Context, runner ap.StructuredRunner, p d.Packet, model st
 		}
 		return rc, nil, nil, err
 	}
-	files := map[string][]byte{"request": req, "schema.json": []byte(d.Schema), "response": result.Response, "events.jsonl": result.Events}
+	rc, files, err := makeSemanticReceipt(req, schema, model, result)
+	return rc, result.Response, files, err
+}
+
+func makeSemanticReceipt(req []byte, schema, model string, result ap.StructuredResult) (semanticReceipt, map[string][]byte, error) {
+	var rc semanticReceipt
+	files := map[string][]byte{"request": req, "schema.json": []byte(schema), "response": result.Response, "events.jsonl": result.Events}
 	rc.Status = "validated"
 	rc.Model = model
 	rc.Checksums = map[string]string{}
@@ -114,8 +129,9 @@ func liveD(ctx context.Context, runner ap.StructuredRunner, p d.Packet, model st
 	rc.Usage.Input = result.Usage.InputTokens
 	rc.Usage.Output = result.Usage.OutputTokens
 	rc.Usage.Cached = result.Usage.CachedInputTokens
-	files["receipt.json"], err = json.Marshal(rc)
-	return rc, result.Response, files, err
+	receipt, err := json.Marshal(rc)
+	files["receipt.json"] = receipt
+	return rc, files, err
 }
 
 func (r *retrospective) publish(ctx context.Context, c strategyFlags, tr clockolitime.TransportSnapshot, plan d.Plan, seal string, from, end time.Time) error {

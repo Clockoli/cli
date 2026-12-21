@@ -187,6 +187,7 @@ type ReconciliationCandidateSet struct {
 type ReconciliationCaseSnapshot struct {
 	Version           int64  `json:"-"`
 	ContextID         string `json:"-"`
+	PacketContextID   string `json:"-"`
 	InstructionDigest string `json:"-"`
 	State             string `json:"-"`
 	Retired           bool   `json:"-"`

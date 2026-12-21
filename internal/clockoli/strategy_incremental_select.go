@@ -16,7 +16,16 @@ type strategyCaseSelection struct {
 	ContextIDs                      map[string]string
 	InstructionDigests              map[string]string
 	Versions                        map[string]int64
+	Prior                           map[string]activitystore.ReconciliationCaseSnapshot
+	RetryIDs                        map[string]string
 	New, Reviewed, Deferred, Reused int
+}
+
+func (s strategyCaseSelection) attemptID(evidence string) string {
+	if retry := s.RetryIDs[evidence]; retry != "" {
+		return retry
+	}
+	return s.ContextIDs[evidence]
 }
 
 // strategySelectCases is independent of packet Q/S numbering. The local
@@ -71,6 +80,8 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 	out.ContextIDs = map[string]string{}
 	out.InstructionDigests = map[string]string{}
 	out.Versions = map[string]int64{}
+	out.Prior = map[string]activitystore.ReconciliationCaseSnapshot{}
+	out.RetryIDs = map[string]string{}
 	type session struct{ agent, root string }
 	history := map[session][]d.Event{}
 	seen := map[string]bool{}
@@ -104,6 +115,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		}
 		if found {
 			out.Versions[e.Evidence] = prior.Version
+			out.Prior[e.Evidence] = prior
 		}
 		if e.At < windowStart {
 			continue // Preceding native turns contribute context, not new work.
@@ -122,10 +134,11 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		case prior.InstructionDigest != "" && prior.InstructionDigest != instructionID:
 			out.Selected[e.Evidence] = true
 			out.Reviewed++
+		case prior.State == d.TechnicalFailure:
+			// A receipt, rather than elapsed time alone, is needed to retry.
+			out.RetryIDs[e.Evidence] = store.ScopedID("strategy-d-technical-retry-v1", scope, model, e.Evidence, instructionID)
 		case prior.ContextID == contextID:
 			out.Reused++
-		case prior.State == "technical_failure":
-			out.Deferred++ // An uncertain attempt needs explicit recovery evidence.
 		case asOf-e.At >= reviewDelayMS:
 			out.Selected[e.Evidence] = true
 			out.Reviewed++

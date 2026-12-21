@@ -67,7 +67,7 @@ func TestStrategyAttemptRecoveryAvoidsRepeatedInference(t *testing.T) {
 	if err != nil || runner.calls != 1 || got[evidence].Owner != "T1" {
 		t.Fatalf("first call: %+v %d %v", got, runner.calls, err)
 	}
-	recovered, found, err := strategyRecoverCase(root, evidence, contextID, "synthetic-model")
+	recovered, found, err := strategyRecoverCase(root, evidence, contextID, "synthetic-model", nil)
 	if err != nil || !found || recovered.Owner != got[evidence].Owner || recovered.Invocation.ID != got[evidence].Invocation.ID || recovered.Invocation.InputTokens != got[evidence].Invocation.InputTokens {
 		t.Fatalf("durable receipt recovery: %+v %t %v", recovered, found, err)
 	}
@@ -85,7 +85,7 @@ func TestStrategyAttemptRecoveryAvoidsRepeatedInference(t *testing.T) {
 	if _, err := strategyRunPacket(context.Background(), failing, "synthetic-model", other, plan.Packets[0], plan.Events, selection); !errors.Is(err, ap.ErrFailed) {
 		t.Fatalf("failure: %v", err)
 	}
-	if _, found, err := strategyRecoverCase(other, evidence, contextID, "synthetic-model"); !found || err == nil {
+	if _, found, err := strategyRecoverCase(other, evidence, contextID, "synthetic-model", nil); !found || err == nil {
 		t.Fatalf("uncertain call was retried or forgotten: %t %v", found, err)
 	}
 	invalid, err := filepath.EvalSymlinks(t.TempDir())
@@ -96,7 +96,7 @@ func TestStrategyAttemptRecoveryAvoidsRepeatedInference(t *testing.T) {
 	if _, err := strategyRunPacket(context.Background(), bad, "synthetic-model", invalid, plan.Packets[0], plan.Events, selection); err == nil || bad.calls != 1 {
 		t.Fatalf("invalid response was accepted: %d %v", bad.calls, err)
 	}
-	base := filepath.Join(invalid, "strategy-d-attempts", strategyAttemptDirectoryKey("synthetic-model", sumD(plan.Packets[0].Request())))
+	base := filepath.Join(invalid, "strategy-d-attempts", strategyAttemptDirectoryKey("synthetic-model", sumD(plan.Packets[0].IncrementalRequest())))
 	for _, name := range []string{"failed-response", "failed-events.jsonl", "failed-usage.json", "failure.json"} {
 		if info, err := os.Stat(filepath.Join(base, name)); err != nil || !info.Mode().IsRegular() {
 			t.Fatalf("missing invalid-response provenance %s: %v", name, err)
@@ -176,5 +176,75 @@ func TestStrategyCommittedPrefixReplaysReceiptAfterInterruptedPublication(t *tes
 		if err != nil || got.Calls != 0 || got.Published != want || restarted.calls != 0 {
 			t.Fatalf("cycle %d: %+v %v", cycle, got, err)
 		}
+	}
+}
+
+func TestStrategyPartialPacketRetriesOnlyInvalidCaseOnce(t *testing.T) {
+	f := newManualStrategyFixture(t)
+	runner := &inertStrategyRunner{response: []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[{"first":"Q2","last":"Q2","owner":["T1","unrelated"]}]}]}`)}
+	run := func(at time.Time) strategyIncrementalSummary {
+		t.Helper()
+		got, err := strategyExecuteIncremental(f.ctx, f.store, f.scope, "inert", f.root, runner, f.events, f.records,
+			f.taskIDs, f.at.Add(-time.Hour), at, 2, 72*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	first := run(f.asOf)
+	if first.Calls != 1 || first.Published != 2 || first.Invalid != 1 {
+		t.Fatalf("initial partial publication: %+v", first)
+	}
+	for i, want := range []string{"assigned", d.TechnicalFailure} {
+		v, found, err := f.store.ReadReconciliationCaseSnapshot(f.ctx, f.scope, f.events[i].Evidence, "strategy-d", "inert", "session-d")
+		if err != nil || !found || v.State != want || v.Version != 1 {
+			t.Fatalf("case %d: %+v %t %v", i, v, found, err)
+		}
+	}
+	if got := run(f.asOf.Add(time.Minute)); got.Calls != 0 || got.Reused != 1 || got.Deferred != 1 {
+		t.Fatalf("early replay: %+v", got)
+	}
+	runner.response = []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[{"first":"Q1","last":"Q1","owner":["T99"]}]}]}`)
+	late := time.Now().UTC().Add(73 * time.Hour)
+	if got := run(late); got.Calls != 1 || got.Cases != 1 || got.Invalid != 1 || got.Published != 1 {
+		t.Fatalf("one isolated retry: %+v", got)
+	}
+	var packet d.Packet
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(string(runner.prompts[1]), d.IncrementalPrefix())), &packet); err != nil {
+		t.Fatal(err)
+	}
+	if len(packet.Sessions) != 1 || len(packet.Sessions[0].Evaluate) != 1 || packet.Sessions[0].Evaluate[0].Text != f.events[1].Text ||
+		len(packet.Sessions[0].Context) != 1 {
+		t.Fatal("retry omitted context or re-evaluated a verified instruction")
+	}
+	for range 3 {
+		late = late.Add(time.Hour)
+		if got := run(late); got.Calls != 0 || got.Published != 0 || got.Reused != 1 || got.Deferred != 1 {
+			t.Fatalf("retry was repeated or re-applied: %+v", got)
+		}
+	}
+}
+
+func TestStrategyInvalidReviewPreservesEarlierValidAssignments(t *testing.T) {
+	f := newManualStrategyFixture(t)
+	runner := &inertStrategyRunner{}
+	got, err := f.run("inert", runner)
+	if err != nil || got.Published != 2 {
+		t.Fatalf("initial assignments: %+v %v", got, err)
+	}
+	f.records[0].Description = "Updated genuine catalog context"
+	f.asOf = f.asOf.Add(73 * time.Hour)
+	runner.response = []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[{"first":"Q1","last":"Q1","owner":["T99"]}]}]}`)
+	got, err = f.run("inert", runner)
+	if err != nil || got.Invalid != 1 || got.Published != 1 {
+		t.Fatalf("partial reconsideration: %+v %v", got, err)
+	}
+	v, found, err := f.store.ReadReconciliationCaseSnapshot(f.ctx, f.scope, f.events[0].Evidence, "strategy-d", "inert", "session-d")
+	if err != nil || !found || v.State != "assigned" || v.Version != 1 {
+		t.Fatalf("technical failure replaced verified assignment: %+v %t %v", v, found, err)
+	}
+	got, err = f.run("inert", runner)
+	if err != nil || got.Calls != 0 || got.Published != 0 {
+		t.Fatalf("same failed review was repeated: %+v %v", got, err)
 	}
 }

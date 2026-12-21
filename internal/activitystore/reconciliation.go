@@ -80,6 +80,7 @@ type ReconciliationPublication struct {
 type ReconciliationCaseSnapshot struct {
 	Version           int64  `json:"-"`
 	ContextID         string `json:"-"`
+	PacketContextID   string `json:"-"`
 	InstructionDigest string `json:"-"`
 	State             string `json:"-"`
 	Retired           bool   `json:"-"`
@@ -119,6 +120,7 @@ func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evi
 		caseContext = packetContext
 	}
 	v.ContextID = caseContext
+	v.PacketContextID = packetContext
 	if err != nil || !digest(v.ContextID) || v.InstructionDigest != "" && !digest(v.InstructionDigest) || !oneOf(v.State, "legacy_unknown", "assigned", "unrelated", "unresolved", "awaiting_task", "technical_failure") {
 		return ReconciliationCaseSnapshot{}, false, errors.New("activitystore: reconciliation case read failed")
 	}

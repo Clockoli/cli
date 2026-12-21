@@ -79,8 +79,13 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 	deferred += extra
 	d.Cases, d.Published, d.Withheld = result.Cases, result.Published, result.Withheld
 	d.Calls, d.Deferred = &result.Calls, &deferred
-	d.Partial = d.Partial || report.State != "complete" || deferred > 0 || result.Withheld > 0 || err != nil
-	d.Groups = map[string]dailyMatch{"session": {State: "complete", Cases: result.Cases, Calls: d.Calls, Published: result.Published, Deferred: d.Deferred, Withheld: result.Withheld}}
+	d.Partial = d.Partial || report.State != "complete" || deferred > 0 || result.Withheld > 0 || result.Invalid > 0 || err != nil
+	d.Groups = map[string]dailyMatch{"session": {State: "complete", Cases: result.Cases, Calls: d.Calls, Published: result.Published, Deferred: d.Deferred, Withheld: result.Withheld, Invalid: result.Invalid}}
+	if result.Invalid > 0 {
+		group := d.Groups["session"]
+		group.State, group.Reason = "partial", "invalid_provider_cases"
+		d.Groups["session"] = group
+	}
 	if err != nil {
 		group := d.Groups["session"]
 		group.State, group.Reason = "partial", "semantic_pass_failed"
@@ -132,8 +137,13 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 func strategyManualMatch(ctx context.Context, transport clockolitime.TransportSnapshot, root string, report collectionReport, selected map[string]bool, deferred int, generic *genericPass, _ activityWindow, model string, runner ap.StructuredRunner, out, diag io.Writer) int {
 	result, extra, err := strategyAutomaticPassWithGeneric(ctx, transport, root, report, selected, generic, time.Now().UTC(), 2, 72*time.Hour, model, runner)
 	deferred += extra
-	partial := report.State != "complete" || deferred > 0 || result.Withheld > 0 || err != nil
-	groups := map[string]dailyMatch{"session": {State: "complete", Cases: result.Cases, Calls: &result.Calls, Published: result.Published, Deferred: &deferred, Withheld: result.Withheld}}
+	partial := report.State != "complete" || deferred > 0 || result.Withheld > 0 || result.Invalid > 0 || err != nil
+	groups := map[string]dailyMatch{"session": {State: "complete", Cases: result.Cases, Calls: &result.Calls, Published: result.Published, Deferred: &deferred, Withheld: result.Withheld, Invalid: result.Invalid}}
+	if result.Invalid > 0 {
+		group := groups["session"]
+		group.State, group.Reason = "partial", "invalid_provider_cases"
+		groups["session"] = group
+	}
 	if err != nil {
 		group := groups["session"]
 		group.State, group.Reason = "partial", "semantic_pass_failed"

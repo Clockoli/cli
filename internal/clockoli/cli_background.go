@@ -348,6 +348,7 @@ type dailyMatch struct {
 	Reason    string `json:"reason,omitempty"`
 	Cases     int    `json:"provider_cases"`
 	Withheld  int    `json:"withheld,omitempty"`
+	Invalid   int    `json:"invalid_provider_cases,omitempty"`
 	Calls     *int   `json:"provider_calls"`
 	Published int    `json:"published_decisions"`
 	Deferred  *int   `json:"deferred_sources,omitempty"`

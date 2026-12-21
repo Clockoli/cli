@@ -14,8 +14,15 @@ import (
 // strategyIncrementalResult is one validated native case and its original
 // invocation. The packet may later be regrouped without losing this result.
 type strategyIncrementalResult struct {
-	Invocation activitystore.AttributionInvocation
-	Owner      string
+	Invocation  activitystore.AttributionInvocation
+	Owner       string
+	AttemptID   string
+	CaseContext string
+	StartedMS   int64
+}
+
+func hasVerifiedSemanticCase(prior activitystore.ReconciliationCaseSnapshot) bool {
+	return !prior.Retired && (prior.State == "assigned" || prior.State == "unrelated" || prior.State == "unresolved")
 }
 
 // strategyPublishIncremental replaces individual native cases atomically. It
@@ -104,8 +111,12 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 			return 0, activitystore.ErrConflict
 		}
 		state, owner := "assigned", owners[q]
-		if withheld[q] {
-			state = "technical_failure"
+		if withheld[q] || owner == d.TechnicalFailure {
+			state = d.TechnicalFailure
+			if hasVerifiedSemanticCase(selection.Prior[e.Evidence]) {
+				// A failed review cannot withdraw earlier valid work.
+				continue
+			}
 		} else if len(plan.Keys) == 0 {
 			state = "awaiting_task"
 		} else if owner == "unrelated" || owner == "unresolved" {
@@ -151,6 +162,9 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 			}
 		}
 		sets = append(sets, set)
+	}
+	if len(sets) == 0 {
+		return 0, nil
 	}
 	published, err := store.PublishReconciliationCandidateSetsPreservingManual(ctx, sets)
 	if err != nil {

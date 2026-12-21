@@ -168,7 +168,7 @@ func TestStrategyIncrementalSessionSwitchReturnAndUnrelated(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runner := &inertStrategyRunner{response: []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[["Q2","Q2","T2"],["Q3","Q3","unrelated"]]}]}`)}
+	runner := &inertStrategyRunner{response: []byte(`{"sessions":[{"id":"S1","primary":"T1","exceptions":[{"first":"Q2","last":"Q2","owner":["T2"]},{"first":"Q3","last":"Q3","owner":"unrelated"}]}]}`)}
 	first, err := strategyExecuteIncremental(ctx, store, scopeID, "synthetic-model", root, runner, events, records, taskIDs, at.Add(-time.Hour), at.Add(5*time.Minute), 2, 72*time.Hour)
 	if err != nil || first.Calls != 1 || first.Published != 4 {
 		t.Fatalf("session switch: %+v %v", first, err)

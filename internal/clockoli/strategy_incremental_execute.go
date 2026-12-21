@@ -13,7 +13,7 @@ import (
 type strategyIncrementalSummary struct {
 	New, Reviewed, Reused, Deferred  int
 	Cases, Packets, Calls, Published int
-	Awaiting, Withheld               int
+	Awaiting, Withheld, Invalid      int
 }
 
 type strategyCountingRunner struct {
@@ -35,6 +35,14 @@ func strategySelectionSubset(all strategyCaseSelection, chosen map[string]bool) 
 // unchanged. A validated but unpublished packet is replayed per case first;
 // uncertain attempts are held back without delaying independent fresh work.
 func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store, scope, model, root string, runner ap.StructuredRunner, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf time.Time, depth int, reviewDelay time.Duration, verify ...func() error) (strategyIncrementalSummary, error) {
+	selection, err := strategySelectCases(ctx, store, scope, model, events, records, windowStart.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+	if err != nil {
+		return strategyIncrementalSummary{}, err
+	}
+	return strategyExecuteSelection(ctx, store, scope, model, root, runner, events, records, taskIDs, windowStart, asOf, depth, reviewDelay, selection, verify...)
+}
+
+func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, scope, model, root string, runner ap.StructuredRunner, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf time.Time, depth int, reviewDelay time.Duration, selection strategyCaseSelection, verify ...func() error) (strategyIncrementalSummary, error) {
 	var summary strategyIncrementalSummary
 	check := func() error {
 		for _, f := range verify {
@@ -44,20 +52,20 @@ func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store,
 		}
 		return nil
 	}
-	selection, err := strategySelectCases(ctx, store, scope, model, events, records, windowStart.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
-	if err != nil {
-		return summary, err
-	}
 	summary.New, summary.Reviewed, summary.Reused, summary.Deferred = selection.New, selection.Reviewed, selection.Reused, selection.Deferred
-	if len(selection.Selected) == 0 {
+	if len(selection.Selected) == 0 && len(selection.RetryIDs) == 0 {
 		return summary, nil
 	}
 	recovered, pending := map[string]bool{}, map[string]bool{}
 	owned := map[string]strategyIncrementalResult{}
+	cache := map[string]strategyRecoveredPacket{}
 	for evidence := range selection.Selected {
-		result, found, e := strategyRecoverCase(root, evidence, selection.ContextIDs[evidence], model)
+		result, found, e := strategyRecoverCase(root, evidence, selection.ContextIDs[evidence], model, cache)
 		switch {
 		case found && e != nil:
+			summary.Deferred++
+		case found && result.Owner == d.TechnicalFailure && hasVerifiedSemanticCase(selection.Prior[evidence]):
+			// The failed review is already accounted for by its saved receipt.
 			summary.Deferred++
 		case found:
 			recovered[evidence] = true
@@ -66,6 +74,30 @@ func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store,
 			return summary, e
 		default:
 			pending[evidence] = true
+		}
+	}
+	// Only a known, receipted technical decision can be tried once more.
+	// The reservation key survives context/catalog changes and process restarts
+	// for the same instruction. An uncertain retry can never be resubmitted.
+	for evidence, retryID := range selection.RetryIDs {
+		prior := selection.Prior[evidence]
+		retry, found, e := strategyRecoverCase(root, evidence, retryID, model, cache)
+		switch {
+		case found && e == nil && retry.CaseContext == selection.ContextIDs[evidence] && retry.Invocation.ContextID != prior.PacketContextID:
+			recovered[evidence] = true
+			owned[evidence] = retry
+		case found || e != nil:
+			summary.Deferred++
+		default:
+			first, known, err := strategyRecoverCase(root, evidence, prior.ContextID, model, cache)
+			if err != nil || !known || first.Owner != d.TechnicalFailure ||
+				first.Invocation.ContextID != prior.PacketContextID ||
+				asOf.Before(time.UnixMilli(first.StartedMS).Add(reviewDelay)) {
+				summary.Deferred++
+				continue
+			}
+			pending[evidence] = true
+			summary.Reviewed++
 		}
 	}
 	if len(recovered) > 0 {
@@ -85,6 +117,7 @@ func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store,
 			return summary, e
 		}
 		summary.Published += published
+		summary.Invalid += strategyInvalidResults(owned)
 	}
 	if len(pending) == 0 {
 		return summary, nil
@@ -118,7 +151,7 @@ func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store,
 		fresh, e := strategyRunPacket(ctx, counted, model, root, packet, plan.Events, selection)
 		summary.Calls = counted.calls
 		if e != nil {
-			return summary, e
+			return summary, e // Previously received packets replay on the next wake.
 		}
 		for evidence, result := range fresh {
 			results[evidence] = result
@@ -132,5 +165,16 @@ func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store,
 		return summary, err
 	}
 	summary.Published += published
+	summary.Invalid += strategyInvalidResults(results)
 	return summary, nil
+}
+
+func strategyInvalidResults(results map[string]strategyIncrementalResult) int {
+	n := 0
+	for _, result := range results {
+		if result.Owner == d.TechnicalFailure {
+			n++
+		}
+	}
+	return n
 }

@@ -3,11 +3,13 @@ package clockoli
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,10 +19,14 @@ import (
 	d "github.com/Clockoli/cli/internal/strategyd"
 )
 
-type strategyAttemptCase struct{ Evidence, Context string }
+type strategyAttemptCase struct {
+	Evidence, Context string
+	CaseContext       string `json:",omitempty"`
+}
 type strategyAttemptMarker struct {
 	RequestSHA string `json:"request_sha256"`
 	StartedMS  int64  `json:"started_ms"`
+	Directory  string `json:"directory,omitempty"`
 }
 
 func strategyAttemptDirectoryKey(model, requestSHA string) string {
@@ -68,72 +74,151 @@ func strategyWriteOnce(path string, raw []byte) error {
 	return err
 }
 
+type strategyRecoveredPacket struct {
+	results map[string]strategyIncrementalResult
+	err     error
+}
+
 // strategyRecoverCase validates the original packet and usage receipt before
-// returning a per-instruction result. A submitted but unreceipted invocation
-// remains blocked: its actual token consumption is unknown.
-func strategyRecoverCase(root, evidence, caseContext, model string) (strategyIncrementalResult, bool, error) {
+// returning a per-instruction result. Submitted attempts without a verified
+// receipt stay blocked. The pass shares a cache across cases in the same packet.
+func strategyRecoverCase(root, evidence, attemptID, model string, cache map[string]strategyRecoveredPacket) (strategyIncrementalResult, bool, error) {
 	var out strategyIncrementalResult
 	base, err := strategyAttemptRoot(root)
 	if err != nil {
 		return out, false, err
 	}
-	markerPath := filepath.Join(base, caseContext+".json")
-	info, err := os.Lstat(markerPath)
+	markerRaw, err := readStrategyAttemptFile(filepath.Join(base, attemptID+".json"), 512)
 	if errors.Is(err, os.ErrNotExist) {
 		return out, false, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(markerPath, info) != 0600 || info.Size() > 512 {
-		return out, true, errors.New("unsafe semantic attempt marker")
-	}
-	raw, err := os.ReadFile(markerPath)
 	var marker strategyAttemptMarker
-	if err != nil || !ap.UniqueJSON(raw) || json.Unmarshal(raw, &marker) != nil || len(marker.RequestSHA) != 64 || marker.StartedMS <= 0 {
+	if err != nil || !ap.UniqueJSON(markerRaw) || json.Unmarshal(markerRaw, &marker) != nil ||
+		!strategyAttemptDigest(marker.RequestSHA) || marker.StartedMS <= 0 ||
+		marker.Directory != "" && !strategyAttemptDigest(marker.Directory) {
 		return out, true, errors.New("invalid semantic attempt marker")
 	}
-	dir := filepath.Join(base, strategyAttemptDirectoryKey(model, marker.RequestSHA))
-	if !privateDirectory(dir) {
-		return out, true, errors.New("semantic attempt directory unavailable")
+	key := marker.Directory
+	if key == "" {
+		key = strategyAttemptDirectoryKey(model, marker.RequestSHA)
 	}
-	request, err := os.ReadFile(filepath.Join(dir, "request"))
-	if err != nil || sumD(request) != marker.RequestSHA {
-		return out, true, errors.New("semantic attempt request unavailable")
-	}
-	data, ok := bytes.CutPrefix(request, []byte(d.Prefix()))
-	var packet d.Packet
-	if !ok || !ap.UniqueJSON(data) || json.Unmarshal(data, &packet) != nil {
-		return out, true, errors.New("invalid semantic attempt request")
-	}
-	rc, response, _, err := replayD(dir, packet, false)
-	if err != nil {
-		return out, true, errors.New("semantic attempt outcome uncertain")
-	}
-	owners, err := packet.Validate(response)
-	if err != nil {
-		return out, true, err
-	}
-	caseRaw, err := os.ReadFile(filepath.Join(dir, "cases.json"))
-	var cases map[string]strategyAttemptCase
-	if err != nil || rc.Checksums["cases.json"] != sumD(caseRaw) || !ap.UniqueJSON(caseRaw) || json.Unmarshal(caseRaw, &cases) != nil {
-		return out, true, errors.New("invalid semantic attempt map")
-	}
-	for q, c := range cases {
-		if c.Evidence == evidence && c.Context == caseContext {
-			if owners[q] == "" || rc.Model != model {
-				return out, true, errors.New("semantic attempt identity changed")
-			}
-			out.Owner = owners[q]
-			out.Invocation = activitystore.AttributionInvocation{ID: strategyInvocationID(model, rc.Checksums["request"], rc.Checksums["events.jsonl"]), ContextID: rc.Checksums["request"], ModelID: model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}
-			return out, true, nil
+	cacheKey := key + ":" + marker.RequestSHA
+	cached, ok := cache[cacheKey]
+	if !ok {
+		cached.results, cached.err = readStrategyPacket(filepath.Join(base, key), model, marker.RequestSHA)
+		if cache != nil {
+			cache[cacheKey] = cached
 		}
 	}
-	return out, true, errors.New("native case absent from semantic attempt")
+	if cached.err != nil {
+		return out, true, cached.err
+	}
+	out, ok = cached.results[evidence]
+	if !ok || attemptID != out.AttemptID {
+		return strategyIncrementalResult{}, true, errors.New("native case absent from semantic attempt")
+	}
+	out.StartedMS = marker.StartedMS
+	return out, true, nil
+}
+
+func strategyAttemptDigest(value string) bool {
+	_, err := hex.DecodeString(value)
+	return len(value) == 64 && err == nil && strings.ToLower(value) == value
+}
+
+func readStrategyAttemptFile(path string, limit int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() > limit {
+		return nil, errors.New("unsafe semantic attempt file")
+	}
+	return os.ReadFile(path)
+}
+
+func readStrategyPacket(dir, model, sha string) (map[string]strategyIncrementalResult, error) {
+	if !privateDirectory(dir) {
+		return nil, badReceipt
+	}
+	request, err := readStrategyAttemptFile(filepath.Join(dir, "request"), 8<<20)
+	if err != nil || sumD(request) != sha {
+		return nil, badReceipt
+	}
+	data, structured := bytes.CutPrefix(request, []byte(d.IncrementalPrefix()))
+	schema := d.IncrementalResponseSchema
+	if !structured {
+		var legacy bool
+		data, legacy = bytes.CutPrefix(request, []byte(d.Prefix()))
+		if !legacy {
+			return nil, badReceipt
+		}
+		schema = d.Schema
+	}
+	var packet d.Packet
+	if !ap.UniqueJSON(data) || json.Unmarshal(data, &packet) != nil {
+		return nil, badReceipt
+	}
+	rc, response, _, err := readSemanticReceipt(dir, schema, func(raw []byte) bool { return bytes.Equal(raw, request) })
+	if err != nil || rc.Model != model {
+		return nil, badReceipt
+	}
+	owners, err := packet.ValidateIncremental(response, structured)
+	if err != nil {
+		return nil, err
+	}
+	caseRaw, err := readStrategyAttemptFile(filepath.Join(dir, "cases.json"), 8<<20)
+	var cases map[string]strategyAttemptCase
+	if err != nil || rc.Checksums["cases.json"] != sumD(caseRaw) || !ap.UniqueJSON(caseRaw) || json.Unmarshal(caseRaw, &cases) != nil {
+		return nil, badReceipt
+	}
+	return strategyPacketResults(rc, owners, cases, filepath.Base(dir))
+}
+
+func strategyPacketResults(rc semanticReceipt, owners map[string]string, cases map[string]strategyAttemptCase, directory string) (map[string]strategyIncrementalResult, error) {
+	if len(cases) != len(owners) {
+		return nil, badReceipt
+	}
+	results := make(map[string]strategyIncrementalResult, len(cases))
+	invocation := activitystore.AttributionInvocation{ID: strategyInvocationID(rc.Model, rc.Checksums["request"], rc.Checksums["events.jsonl"]), ContextID: rc.Checksums["request"], ModelID: rc.Model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}
+	if directory != strategyAttemptDirectoryKey(rc.Model, rc.Checksums["request"]) {
+		invocation.ContextID = sumD([]byte(invocation.ContextID + "\x00" + directory))
+		invocation.ID = strategyInvocationID(rc.Model, invocation.ContextID, rc.Checksums["events.jsonl"])
+	}
+	for q, c := range cases {
+		if owners[q] == "" || !strategyAttemptDigest(c.Evidence) || !strategyAttemptDigest(c.Context) || results[c.Evidence].Owner != "" {
+			return nil, badReceipt
+		}
+		caseContext := c.CaseContext
+		if caseContext == "" {
+			caseContext = c.Context
+		} else if !strategyAttemptDigest(caseContext) {
+			return nil, badReceipt
+		}
+		results[c.Evidence] = strategyIncrementalResult{Owner: owners[q], Invocation: invocation, AttemptID: c.Context, CaseContext: caseContext}
+	}
+	return results, nil
+}
+
+func strategySealPacketResponse(dir string, rc semanticReceipt, files map[string][]byte, caseRaw []byte) error {
+	rc.Checksums["cases.json"] = sumD(caseRaw)
+	receipt, err := json.Marshal(rc)
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{"response", "events.jsonl"} {
+		if err := strategyWriteOnce(filepath.Join(dir, name), files[name]); err != nil {
+			return err
+		}
+	}
+	// Commit the receipt only after the unmodified response and stream.
+	return strategyWriteOnce(filepath.Join(dir, "receipt.json"), receipt)
 }
 
 // strategyRunPacket reserves every case before handing bytes to the provider.
 // The caller holds the ordinary sync lock. No automatic retry follows an
 // uncertain invocation, including a process crash after submission.
 func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, root string, packet d.Packet, events map[string]d.Event, selection strategyCaseSelection) (map[string]strategyIncrementalResult, error) {
-	result := map[string]strategyIncrementalResult{}
 	if !packet.SafeForTransmission() {
 		return nil, ap.ErrConsentRequired
 	}
@@ -141,14 +226,40 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 	if err != nil {
 		return nil, err
 	}
-	request := packet.Request()
+	request := packet.IncrementalRequest()
 	sha := sumD(request)
-	dir := filepath.Join(base, strategyAttemptDirectoryKey(model, sha))
+	cases := map[string]strategyAttemptCase{}
+	var retryIDs []string
+	for _, session := range packet.Sessions {
+		for _, turn := range session.Evaluate {
+			e := events[turn.ID]
+			attemptID := selection.attemptID(e.Evidence)
+			if e.Evidence == "" || attemptID == "" {
+				return nil, errors.New("semantic packet case unavailable")
+			}
+			cases[turn.ID] = strategyAttemptCase{Evidence: e.Evidence, Context: attemptID}
+			if attemptID != selection.ContextIDs[e.Evidence] {
+				cases[turn.ID] = strategyAttemptCase{Evidence: e.Evidence, Context: attemptID, CaseContext: selection.ContextIDs[e.Evidence]}
+				retryIDs = append(retryIDs, attemptID)
+			}
+		}
+	}
+	if len(cases) == 0 {
+		return nil, errors.New("empty semantic packet")
+	}
+	key := strategyAttemptDirectoryKey(model, sha)
+	marker := strategyAttemptMarker{RequestSHA: sha, StartedMS: time.Now().UnixMilli()}
+	if len(retryIDs) > 0 {
+		sort.Strings(retryIDs)
+		key = sumD([]byte(key + "\x00retry\x00" + strings.Join(retryIDs, "\x00")))
+		marker.Directory = key
+	}
+	dir := filepath.Join(base, key)
 	if err := privatefs.Mkdir(dir, 0700); err != nil {
 		return nil, errors.New("semantic packet already attempted")
 	}
 	if !privateDirectory(dir) {
-		return nil, errors.New("unsafe semantic packet directory")
+		return nil, errors.New("unsafe semantic attempt directory")
 	}
 	submitted := false
 	var reserved []string
@@ -161,29 +272,16 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		}
 		_ = os.RemoveAll(dir)
 	}()
-	cases := map[string]strategyAttemptCase{}
-	for _, session := range packet.Sessions {
-		for _, turn := range session.Evaluate {
-			e := events[turn.ID]
-			if e.Evidence == "" || selection.ContextIDs[e.Evidence] == "" {
-				return nil, errors.New("semantic packet case unavailable")
-			}
-			cases[turn.ID] = strategyAttemptCase{e.Evidence, selection.ContextIDs[e.Evidence]}
-		}
-	}
-	if len(cases) == 0 {
-		return nil, errors.New("empty semantic packet")
-	}
 	caseRaw, _ := json.Marshal(cases)
-	for name, body := range map[string][]byte{"request": request, "schema.json": []byte(d.Schema), "cases.json": caseRaw} {
+	for name, body := range map[string][]byte{"request": request, "schema.json": []byte(d.IncrementalResponseSchema), "cases.json": caseRaw} {
 		if err := strategyWriteOnce(filepath.Join(dir, name), body); err != nil {
 			return nil, err
 		}
 	}
-	marker, _ := json.Marshal(strategyAttemptMarker{sha, time.Now().UnixMilli()})
+	markerRaw, _ := json.Marshal(marker)
 	for _, c := range cases {
 		path := filepath.Join(base, c.Context+".json")
-		if err := strategyWriteOnce(path, marker); err != nil {
+		if err := strategyWriteOnce(path, markerRaw); err != nil {
 			return nil, errors.New("semantic case already attempted")
 		}
 		reserved = append(reserved, path)
@@ -192,7 +290,7 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		return nil, err
 	}
 	submitted = true
-	rc, response, files, err := liveD(ctx, runner, packet, model)
+	rc, response, files, err := callSemanticPacket(ctx, runner, request, d.IncrementalResponseSchema, model)
 	if err != nil {
 		for name, body := range files {
 			if strings.HasPrefix(name, "failed-") {
@@ -202,7 +300,7 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		_ = strategyWriteOnce(filepath.Join(dir, "failure.json"), []byte(fmt.Sprintf("%q\n", failedPacketStatus(err))))
 		return nil, err
 	}
-	owners, err := packet.Validate(response)
+	owners, err := packet.ValidateIncremental(response, true)
 	if err != nil {
 		// The provider may have completed and billed this invocation even
 		// though the answer cannot be applied. Preserve its native receipt;
@@ -217,18 +315,8 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		_ = strategyWriteOnce(filepath.Join(dir, "failure.json"), []byte("\"response_invalid\"\n"))
 		return nil, err
 	}
-	rc.Checksums["cases.json"] = sumD(caseRaw)
-	files["receipt.json"], err = json.Marshal(rc)
-	if err != nil {
+	if err := strategySealPacketResponse(dir, rc, files, caseRaw); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"response", "events.jsonl", "receipt.json"} {
-		if err := strategyWriteOnce(filepath.Join(dir, name), files[name]); err != nil {
-			return nil, err
-		}
-	}
-	for q, c := range cases {
-		result[c.Evidence] = strategyIncrementalResult{Owner: owners[q], Invocation: activitystore.AttributionInvocation{ID: strategyInvocationID(model, rc.Checksums["request"], rc.Checksums["events.jsonl"]), ContextID: rc.Checksums["request"], ModelID: model, PromptVersion: "session-d", InputTokens: rc.Usage.Input, OutputTokens: rc.Usage.Output}}
-	}
-	return result, nil
+	return strategyPacketResults(rc, owners, cases, filepath.Base(dir))
 }
