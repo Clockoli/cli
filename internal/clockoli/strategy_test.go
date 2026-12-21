@@ -52,7 +52,7 @@ func TestStrategyDPrivateRetrospective(t *testing.T) {
 	put(filepath.Join(bridge, nonce+".complete.json"), append(marker, '\n'))
 	run := func(target string, extra ...string) int {
 		var log bytes.Buffer
-		code := Run(append([]string{"strategy-d", "--from", "2026-08-26", "--to", "2026-08-27", "--snapshot", in, "--out", filepath.Join(root, target)}, extra...), &log, &log)
+		code := Run(append([]string{"attribution", "replay", "--from", "2026-08-26", "--to", "2026-08-27", "--snapshot", in, "--out", filepath.Join(root, target)}, extra...), &log, &log)
 		t.Log(log.String())
 		return code
 	}

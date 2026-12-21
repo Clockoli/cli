@@ -15,10 +15,10 @@ import (
 	"regexp"
 
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
+	ap "github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
@@ -156,17 +156,18 @@ func runAttributionSync(args []string, out, diag io.Writer) int {
 	return runSyncPass(args, out, diag, nil)
 }
 func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
+	return runSyncPassWithProvider(args, out, diag, d, strategyBackgroundRunner)
+}
+func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, provider func() (string, ap.StructuredRunner, error)) (result int) {
 	flags := flag.NewFlagSet("attribution sync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	consent := flags.Bool("consent-history", false, "allow collection of Codex, Claude, Hermes and OpenCode history and inference with the authenticated Codex CLI")
 	hermesOnly := flags.Bool("hermes-only", false, "restrict this matching pass to collected Hermes activity")
 	session := flags.String("codex-session", "", "only match one discovered native Codex session")
 	codexOnly := flags.Bool("codex-only", false, "attribute only verified Codex sources; report other agent histories as deferred")
-	backfill := flags.String("backfill", "", "reserved inclusive UTC activity date range YYYY-MM-DD..YYYY-MM-DD (not yet available)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only [--codex-session UUID] | --hermes-only] [--backfill YYYY-MM-DD..YYYY-MM-DD]")
-		fmt.Fprintln(out, "Consent: collect Codex, Claude Code, Hermes and OpenCode histories and analyze bounded context with the authenticated Codex CLI. Local experimental host-read and privacy limitations apply.")
-		fmt.Fprintln(out, "Historical --backfill is not yet available; a valid range returns partial without collecting it.")
+		fmt.Fprintln(out, "Usage: clockoli attribution sync [--consent-history] [--codex-only [--codex-session UUID] | --hermes-only]")
+		fmt.Fprintln(out, "Consent: collect Codex, Claude Code, Hermes and OpenCode histories and match activity to tasks with the authenticated Codex CLI.")
 		return 0
 	} else if err != nil || flags.NArg() != 0 || *hermesOnly && *codexOnly {
 		fmt.Fprintln(diag, "Invalid attribution sync arguments")
@@ -181,24 +182,6 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	if badSelector {
 		fmt.Fprintln(diag, "Expected --codex-only and a native session UUID")
 		return 2
-	}
-	var backfillDates []string
-	backfillRequested := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "backfill" {
-			backfillRequested = true
-		}
-	})
-	if backfillRequested {
-		backfillDates = strings.Split(*backfill, "..")
-		if len(backfillDates) != 2 {
-			fmt.Fprintln(diag, "Invalid UTC backfill date range")
-			return 2
-		}
-		if _, err := automaticActivityWindow("", time.Now(), backfillDates[0], backfillDates[1]); err != nil {
-			fmt.Fprintln(diag, "Invalid UTC backfill date range")
-			return 2
-		}
 	}
 	path, err := attributionConsentPath()
 	if err != nil {
@@ -220,36 +203,29 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	defer lock.Close()
 	matchNow := true
 	wait := attributionBridgeWait
-	var previousCollection int64
-	var changed map[string]bool
 	if d != nil {
 		if d.read() != nil {
 			fmt.Fprintln(diag, "Invalid background state")
 			return 1
 		}
-		engine := "mvp"
-		if d.strategyD {
-			engine = "strategy-d"
-		}
-		if (d.Engine != "" && d.Engine != engine) || (d.Engine == "" && d.strategyD) {
+		if d.Engine != "strategy-d" {
 			d.Matching = 0
 			d.Retry = true
 			d.Groups = nil
 		}
-		d.Engine = engine
+		d.Engine = "strategy-d"
 		now := time.Now()
 		matchNow = d.due(now)
-		previousCollection = d.Collection
 		d.Direct = false
 		// A pending nonce survives the timeout. Recheck the same handshake on
 		// each wake without adding another three minutes to collection cadence.
 		if d.Phase == "waiting" && d.Retry && d.Finished > 0 {
 			wait = min(wait, 20*time.Second)
 		}
-		operation = &syncOperation{Started: now.UnixMilli(), responsive: d.interval <= 5*time.Minute}
-		if operation.responsive {
-			wait = min(wait, 65*time.Second)
-		}
+		// Session matching follows the configured semantic cadence. A newly
+		// collected source is published below, but must not turn a collection
+		// wake into an unscheduled model invocation.
+		operation = &syncOperation{Started: now.UnixMilli()}
 		if d.CompletionSince == 0 {
 			d.CompletionSince = d.Matching
 		}
@@ -257,23 +233,17 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		// Collection-only wakes must not repeat a previous pass's charges.
 		d.Cases, d.Published, d.Withheld = 0, 0, 0
 		d.Calls, d.Deferred, d.Groups = new(int), nil, nil
-		if matchNow && !operation.responsive {
+		if matchNow {
 			d.ScheduledMatch = d.Started
 		}
 		d.Finished = 0
 		d.Retry = matchNow
 		d.stage("collecting")
-		// Overlap a known-due challenge with collection. It grants no
-		// authority and its failure must never stop local ingestion.
-		if operation.responsive && matchNow && (len(d.Pending) > 0 || d.maintenanceDue() || d.Reason == "bridge_pending") {
-			clockolitime.PrefetchBridgeRequest()
-		}
 		defer func() {
 			if d.Phase == "collecting" || d.Phase == "matching" {
 				d.Phase = "failed"
 				d.Partial = true
 			}
-			d.catchUpBusyWake(operation, time.Now(), diag)
 			d.Finished = time.Now().UnixMilli()
 			operation.Finished = d.Finished
 			if e := operation.save(d.root); e != nil {
@@ -291,11 +261,6 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 	}
 	if d != nil && !d.ResponsesReady {
 		d.ResponsesReady = refreshLinkedResponses(context.Background())
-	}
-	if len(backfillDates) != 0 {
-		// Until every selected reader can reconcile this bounded native range,
-		// never silently substitute the ordinary full-history collector.
-		return attributionResult(out, diag, attributionSyncReport("partial", "backfill_collector_unavailable"), 1)
 	}
 	window, err := automaticActivityWindow(filepath.Dir(path), time.Now(), "", "")
 	if err != nil {
@@ -324,40 +289,8 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		d.Collection = time.Now().UnixMilli()
 		operation.Collected = d.Collection
 		d.Partial = d.Partial || report.State != "complete"
-		if operation.responsive {
-			changed = d.recordChanges(report.Harnesses, priorSources)
-			if generic != nil && generic.grant.Provider == "codex" {
-				if generic.stats.Sources != generic.stats.Unchanged {
-					d.Pending["generic"] = true
-					changed["generic"] = true
-				}
-			} else {
-				delete(d.Pending, "generic")
-			}
-			for name := range d.Buffered {
-				if d.Pending[name] {
-					changed[name] = true
-				}
-			}
-			d.Buffered = nil
-			operation.completions(filepath.Join(d.root, "activity.sqlite"), previousCollection)
-			if operation.Fresh > 0 {
-				changed["codex"] = true
-				d.Pending["codex"] = true
-			}
-			// Retry interrupted work promptly, without advancing the model
-			// deadline or using the provider on a deterministic-only wake.
-			matchNow, d.Direct = d.planFast(matchNow, changed)
-			operation.Direct = d.Direct
-			if matchNow && !d.Direct {
-				d.ScheduledMatch = d.Started
-			}
-			d.Retry = matchNow
-		}
 		if !matchNow {
-			if d.strategyD {
-				strategyPublishAfterCollection(d, report, priorSources)
-			}
+			strategyPublishAfterCollection(d, report, priorSources)
 			d.Phase = "collected"
 			_, err = out.Write(collected.Bytes())
 			if err != nil {
@@ -409,150 +342,20 @@ func runSyncPass(args []string, out, diag io.Writer, d *dailyRun) (result int) {
 		}
 		return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_unavailable"), 1)
 	}
-	if d != nil && d.strategyD {
-		model, runner, e := strategyBackgroundRunner()
-		if e != nil {
-			d.Reason = "semantic_model_unavailable"
-			return 1
-		}
-		semanticCtx, stop := context.WithTimeout(context.Background(), 15*time.Minute)
-		defer stop()
+	if operation != nil {
+		operation.Bridge = time.Now().UnixMilli()
+	}
+	model, runner, providerErr := provider()
+	if providerErr != nil {
+		return attributionResult(out, diag, attributionSyncReport("partial", "semantic_model_unavailable"), 1)
+	}
+	semanticCtx, stop := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer stop()
+	if d != nil {
 		return strategyBackgroundMatch(semanticCtx, d, transport, d.root, report, selected, deferred, generic, window, model, runner, out, diag)
 	}
-	scopeFlags, scopeErr := automaticSyncScope(transport)
-	if scopeErr != nil {
-		return attributionResult(out, diag, attributionSyncReport("partial", "time_scope_ambiguous"), 1)
-	}
-	if generic != nil && !generic.authorized(scopeFlags.prepare) {
-		generic = nil
-	}
-	if d != nil {
-		if generic != nil {
-			selected["generic"] = true
-		}
-		repo := transport.Repository
-		if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
-			d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
-		}
-		operation.Bridge = time.Now().UnixMilli()
-		if !d.Direct || len(operation.fresh) == 0 && !d.Recent {
-			operation.completions(filepath.Join(d.root, "activity.sqlite"), d.CompletionSince)
-		}
-		if operation.responsive {
-			signature := catalogSignature(transport)
-			maintenance := d.maintenanceDue() || signature == "" || signature != d.Catalog
-			if !maintenance || d.Direct {
-				d.Partial = true
-				for agent := range selected {
-					if !d.Pending[agent] || d.Direct && len(changed) > 0 && !changed[agent] && !(agent == "codex" && d.Recent) {
-						delete(selected, agent)
-					}
-				}
-			}
-			if !d.Direct && maintenance {
-				d.Catalog = signature
-				d.Maintenance = d.Started
-			}
-		}
-		d.Reason = ""
-		d.stage("matching")
-		ok := d.runGroups(selected, deferred, func(agent string) (dailyMatch, int) {
-			var buf bytes.Buffer
-			if agent == "generic" {
-				rc := generic.match(transport, window, &buf, diag)
-				var pass dailyMatch
-				if json.Unmarshal(buf.Bytes(), &pass) != nil {
-					return dailyMatch{State: "partial", Reason: "generic_preparation_incomplete"}, 1
-				}
-				return pass, rc
-			}
-			catchUpAppends(context.Background(), agent, window, &report)
-			// Pass the ordinary automatic selector a complete harness. Never
-			// narrow to a session, a particular task, or a diagnostic inventory.
-			rc := runAutomaticAttributionSyncSelected(transport, path, report, map[string]bool{agent: true}, 0, &buf, diag)
-			var pass dailyMatch
-			if json.Unmarshal(buf.Bytes(), &pass) != nil {
-				return dailyMatch{State: "failed", Reason: "invalid_report"}, 1
-			}
-			// Publish verified fresh Codex work before independent historical
-			// groups. The final projection still runs, even if this one fails.
-			if (operation.Fresh > 0 || operation.responsive) && pass.Published > 0 && len(selected) > 1 && (rc == 0 || pass.Reason == "sources_deferred_retryable") {
-				at := time.Now()
-				if _, _, e := publishCalendarAt(transport, at, true); e == nil {
-					d.Publication = at.UnixMilli()
-					d.Partial = true
-					operation.EarlyPublication = time.Now().UnixMilli()
-				}
-			}
-			return pass, rc
-		})
-		_ = json.NewEncoder(out).Encode(d.Groups)
-		if !ok {
-			return 1
-		}
-		expected := 4
-		if selected["generic"] {
-			expected++
-		}
-		d.Partial = d.Partial || report.State != "complete" || !d.ResponsesReady || d.Direct || len(selected) < expected
-		now := time.Now()
-		if !d.Direct {
-			d.Matching = now.UnixMilli()
-		}
-		// Never replace a historical export just because an interrupted pass
-		// has not revalidated its sources yet.
-		_, limited, exportErr := publishCalendarAt(transport, now, d.Partial)
-		d.Partial = d.Partial || limited
-		if exportErr != nil {
-			if d.Reason == "" {
-				d.Reason = "export_unavailable"
-			}
-			d.Phase = "partial"
-			d.Partial = true
-			return 1
-		}
-		d.Publication = now.UnixMilli()
-		operation.Published = time.Now().UnixMilli()
-		// A source that changed before admission or lost its queue slot gets
-		// another opportunity on the next collection wake, not a full interval later.
-		d.Retry = operation.Missed > 0 || d.Groups["codex"].Reason == "source_selection_changed"
-		if operation.responsive {
-			if !d.Direct {
-				for name, g := range d.Groups {
-					if g.State == "complete" || g.Reason == "sources_deferred_retryable" {
-						if name != "codex" || !d.Retry && !operation.moreRecent {
-							delete(d.Pending, name)
-						}
-					}
-				}
-			}
-			if selected["codex"] && (!d.Direct || len(operation.fresh) == 0) {
-				d.Recent = operation.moreRecent
-			}
-			if d.Retry || operation.moreRecent || d.Recent {
-				d.Pending["codex"] = true
-			}
-		}
-		if !d.Retry && !d.Direct {
-			d.CompletionSince = d.Started
-		}
-		d.Phase = "ready"
-		if d.Partial {
-			d.Phase = "partial"
-		}
-		return 0
-	}
-	code = runAutomaticAttributionSyncSelected(transport, path, report, selected, deferred, out, diag, *session)
-	if generic != nil && generic.match(transport, window, io.Discard, diag) != 0 {
-		fmt.Fprintln(diag, "Authorized generic matching incomplete")
-		code = 1
-	}
-	// A partial pass can still contain verified tasks. Export only the current
-	// publications, independently of discovery coverage and inference success.
-	if _, err := publishTaskCalendar(transport); err != nil {
-		fmt.Fprintln(diag, "Local task calendar unavailable")
-	}
-	return code
+	return strategyManualMatch(semanticCtx, transport, filepath.Dir(path), report, selected, deferred, generic, window, model, runner, out, diag)
+
 }
 
 func automaticPersistentMissingSources(ctx context.Context, root string) (int, error) {

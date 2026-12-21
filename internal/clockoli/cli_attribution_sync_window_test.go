@@ -59,36 +59,26 @@ func TestAutomaticScopeUsesActivityWindowNotTaskDate(t *testing.T) {
 	}
 }
 
-func TestSyncBackfillRequiresRangeAndFailsClosedWithoutScopedCollectors(t *testing.T) {
+func TestSyncRejectsUnavailableBackfillOption(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	var out, diag bytes.Buffer
-	if code := Run([]string{"attribution", "sync", "--help"}, &out, &diag); code != 0 || !bytes.Contains(out.Bytes(), []byte("backfill is not yet available")) {
-		t.Fatalf("backfill help promised unavailable operation: %d %q", code, out.String())
+	if code := Run([]string{"attribution", "sync", "--help"}, &out, &diag); code != 0 || bytes.Contains(out.Bytes(), []byte("backfill")) {
+		t.Fatalf("help exposed retired option: %d %q", code, out.String())
 	}
 	out.Reset()
-	if code := Run([]string{"attribution", "sync", "--backfill", "2026-01-01"}, &out, &diag); code != 2 {
-		t.Fatalf("single-date range: %d", code)
-	}
-	out.Reset()
-	diag.Reset()
-	if code := Run([]string{"attribution", "sync", "--backfill", "2026-01-01..2026-01-02"}, &out, &diag); code != 0 || !bytes.Contains(out.Bytes(), []byte("consent_required")) {
-		t.Fatalf("backfill bypassed consent: %d %q", code, out.String())
-	}
-	out.Reset()
-	diag.Reset()
-	if code := Run([]string{"attribution", "sync", "--consent-history", "--backfill", "2026-01-01..2026-01-02"}, &out, &diag); code != 1 || !bytes.Contains(out.Bytes(), []byte("backfill_collector_unavailable")) {
-		t.Fatalf("backfill silently ran full collector: %d %q", code, out.String())
+	if code := Run([]string{"attribution", "sync", "--backfill", "2026-01-01..2026-01-02"}, &out, &diag); code != 2 {
+		t.Fatalf("retired option accepted: %d %q", code, out.String())
 	}
 	consent, err := attributionConsentPath()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(consent), activityWindowFile)); !os.IsNotExist(err) {
-		t.Fatalf("backfill changed initial scope: %v", err)
+		t.Fatalf("invalid command changed initial scope: %v", err)
 	}
 }
 

@@ -18,17 +18,21 @@ import (
 // It creates no alternate activity database and never scans a source absent
 // from complete collector cursors. The scheduler retains the outer sync lock.
 func strategyAutomaticPass(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner) (strategyIncrementalSummary, int, error) {
+	return strategyAutomaticPassWithGeneric(ctx, transport, root, collected, selected, nil, asOf, depth, reviewDelay, model, runner)
+}
+
+func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, generic *genericPass, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner) (strategyIncrementalSummary, int, error) {
 	var summary strategyIncrementalSummary
 	if transport.Snapshot.Completeness != clockolitime.Complete || len(transport.Actors) != 1 || transport.Repository.ID <= 0 || transport.Repository.Branch == "" || transport.Repository.StorageLogin == "" {
-		return summary, 0, errors.New("unverified Strategy D time scope")
+		return summary, 0, errors.New("unverified task time scope")
 	}
 	actor := transport.Actors[0]
 	if actor.Name != transport.Repository.StorageLogin || actor.Kind == "" || actor.ID == "" {
-		return summary, 0, errors.New("ambiguous Strategy D actor")
+		return summary, 0, errors.New("ambiguous task actor")
 	}
 	for _, r := range transport.Snapshot.Records {
 		if r.ActorKind != actor.Kind || r.ActorID != actor.ID || r.StartUTC.IsZero() || r.EndUTC.Before(r.StartUTC) {
-			return summary, 0, errors.New("invalid Strategy D time record")
+			return summary, 0, errors.New("invalid task time record")
 		}
 	}
 	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
@@ -62,6 +66,14 @@ func strategyAutomaticPass(ctx context.Context, transport clockolitime.Transport
 	events, deferred, err := strategyAutomaticNative(ctx, store, root, collected, selected, start, asOf.UTC())
 	if err != nil {
 		return summary, deferred, err
+	}
+	if generic != nil && generic.authorized(p) {
+		more, extra, e := strategyGenericEvents(ctx, store, generic, start, asOf.UTC())
+		deferred += extra
+		if e != nil {
+			return summary, deferred, e
+		}
+		events = append(events, more...)
 	}
 	summary, err = strategyExecuteIncremental(ctx, store, scopeID, model, root, runner, events, records, tasks, start, asOf.UTC(), depth, reviewDelay)
 	return summary, deferred, err

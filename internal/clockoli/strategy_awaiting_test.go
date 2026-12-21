@@ -69,7 +69,7 @@ func TestStrategyDAwaitingTaskThenLaterAssignment(t *testing.T) {
 	run := func(name string, extra ...string) string {
 		t.Helper()
 		var out, diag bytes.Buffer
-		args := append([]string{"strategy-d", "--from", "2026-08-26", "--to", "2026-08-27", "--snapshot", in, "--out", filepath.Join(root, name)}, extra...)
+		args := append([]string{"attribution", "replay", "--from", "2026-08-26", "--to", "2026-08-27", "--snapshot", in, "--out", filepath.Join(root, name)}, extra...)
 		if code := Run(args, &out, &diag); code != 0 {
 			t.Fatalf("%s failed: %d %s", name, code, diag.String())
 		}

@@ -118,6 +118,9 @@ func runAttribution(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Attribution requires a subcommand")
 		return 2
 	}
+	if args[1] == "replay" {
+		return runAttributionReplay(args[2:], stdout, stderr)
+	}
 	if args[1] == "run" {
 		return runAttributionRun(args[2:], stdout, stderr)
 	}

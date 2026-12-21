@@ -21,12 +21,12 @@ import (
 
 type strategyFlags struct {
 	input, out, zone, from, to, replay, model, exe, approve string
-	full, bounded, downstream, ack                          bool
+	full, downstream, ack                                   bool
 }
 
-func runStrategyD(args []string, out, diag io.Writer) int {
+func runAttributionReplay(args []string, out, diag io.Writer) int {
 	var c strategyFlags
-	f := flag.NewFlagSet("strategy-d", flag.ContinueOnError)
+	f := flag.NewFlagSet("attribution replay", flag.ContinueOnError)
 	f.SetOutput(diag)
 	f.StringVar(&c.input, "snapshot", "", "private native snapshot")
 	f.StringVar(&c.out, "out", "", "new private output directory")
@@ -35,7 +35,6 @@ func runStrategyD(args []string, out, diag io.Writer) int {
 	f.StringVar(&c.to, "to", "", "exclusive end date")
 	f.StringVar(&c.replay, "replay", "", "offline receipt directory")
 	f.BoolVar(&c.full, "full-session-context", false, "include full available conversation context")
-	f.BoolVar(&c.bounded, "bounded-context", false, "three-day context (default)")
 	f.BoolVar(&c.downstream, "downstream-only", false, "reuse verified ownership for matching turn IDs and times despite changed text")
 	f.StringVar(&c.model, "codex-model", "", "explicit live model")
 	f.StringVar(&c.exe, "codex-executable", "", "explicit live executable")
@@ -49,7 +48,7 @@ func runStrategyD(args []string, out, diag io.Writer) int {
 		return 2
 	}
 	if err := c.run(context.Background(), out); err != nil {
-		fmt.Fprintln(diag, "strategy-d", err)
+		fmt.Fprintln(diag, "attribution replay", err)
 		return 1
 	}
 	return 0
@@ -116,9 +115,6 @@ func (c strategyFlags) run(ctx context.Context, w io.Writer) error {
 	// The reporting period limits evaluated turns. The frozen independent
 	// evaluation uses three days of preceding context; the existing full
 	// session option permits a separately reviewed wider ancestry.
-	if c.bounded && c.full {
-		return errors.New("conflicting context options")
-	}
 	contextLo := start.AddDate(0, 0, -3).UTC()
 	if c.full {
 		contextLo = time.Unix(0, 0).UTC()

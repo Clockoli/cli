@@ -407,11 +407,22 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 		var out, diag bytes.Buffer
-		arguments := []string{"attribution", "sync"}
-		if codexOnly {
-			arguments = append(arguments, "--codex-only")
+		// These fixtures exercise compatibility of the historical MVP ledger
+		// and provider protocol. Ordinary sync now uses session matching, so
+		// invoke the retained legacy diagnostic path explicitly here.
+		var collected bytes.Buffer
+		if code := runPersistentCollect([]string{"collect"}, &collected, &diag); code != 0 {
+			t.Fatalf("legacy fixture collection: %d %s", code, diag.String())
 		}
-		code := Run(arguments, &out, &diag)
+		var inventory collectionReport
+		if err := json.Unmarshal(collected.Bytes(), &inventory); err != nil {
+			t.Fatal(err)
+		}
+		selected, deferred, err := automaticSyncSelectionForAgents(inventory, codexOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := runAutomaticAttributionSyncSelected(transport, consent, inventory, selected, deferred, &out, &diag)
 		if indexedHermes {
 			if code != 0 || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, 1-pass)) {
 				t.Fatalf("indexed Hermes pass=%d code=%d %s %s", pass, code, out.String(), diag.String())
@@ -583,7 +594,24 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 				t.Fatal(err)
 			}
 			var out, diag bytes.Buffer
-			code := Run([]string{"attribution", "sync"}, &out, &diag)
+			var collected bytes.Buffer
+			if code := runPersistentCollect([]string{"collect"}, &collected, &diag); code != 0 {
+				t.Fatalf("legacy missing-source collection: %d", code)
+			}
+			var inventory collectionReport
+			if err := json.Unmarshal(collected.Bytes(), &inventory); err != nil {
+				t.Fatal(err)
+			}
+			selected, deferred, err := automaticSyncSelection(inventory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if missing, err := automaticPersistentMissingSources(context.Background(), filepath.Dir(consent)); err != nil {
+				t.Fatal(err)
+			} else if missing > deferred {
+				deferred = missing
+			}
+			code := runAutomaticAttributionSyncSelected(transport, consent, inventory, selected, deferred, &out, &diag)
 			if code != 1 || !strings.Contains(out.String(), `"state":"partial"`) || !strings.Contains(out.String(), `"deferred_sources":1`) {
 				t.Fatalf("persistent missing pass=%d code=%d output=%q diag=%q", pass, code, out.String(), diag.String())
 			}
@@ -779,7 +807,19 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 		var out, diag bytes.Buffer
-		if code := Run([]string{"attribution", "sync"}, &out, &diag); code == 0 || !strings.Contains(out.String(), `"state":"partial"`) {
+		var collected bytes.Buffer
+		if code := runPersistentCollect([]string{"collect"}, &collected, &diag); code != 0 {
+			t.Fatalf("legacy partial-source collection: %d", code)
+		}
+		var inventory collectionReport
+		if err := json.Unmarshal(collected.Bytes(), &inventory); err != nil {
+			t.Fatal(err)
+		}
+		selected, deferred, err := automaticSyncSelection(inventory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := runAutomaticAttributionSyncSelected(transport, consent, inventory, selected, deferred, &out, &diag); code == 0 || !strings.Contains(out.String(), `"state":"partial"`) {
 			t.Fatalf("failed Claude must be partial: code=%d out=%q diag=%q", code, out.String(), diag.String())
 		}
 		if data, err := os.ReadFile(calls); err != nil || string(data) != "x" {

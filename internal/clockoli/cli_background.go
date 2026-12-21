@@ -27,7 +27,7 @@ import (
 )
 
 const dailyLabel = "com.clockoli.attribution"
-const defaults = "Usage: clockoli attribution background enable [--collect-every 1m] [--match-every 3m] [--strategy-d --context-depth 2 --review-after 72h] | disable | status"
+const defaults = "Usage: clockoli attribution background enable [--collect-every 3m] [--match-every 30m] [--context-depth 2] [--review-after 72h] | disable | status"
 
 // Only timestamps, a closed set of states and scope travel through the
 // calendar folder. Never write errors, command lines or native identities.
@@ -69,7 +69,6 @@ type dailyRun struct {
 	PublishPending  bool                  `json:"publish_pending,omitempty"`
 	root            string
 	interval        time.Duration
-	strategyD       bool
 	contextDepth    int
 	reviewAfter     time.Duration
 }
@@ -215,29 +214,30 @@ func runBackground(args []string, out, diag io.Writer) int {
 	}
 	flags := flag.NewFlagSet("background", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	collect := flags.Duration("collect-every", time.Minute, "")
-	match := flags.Duration("match-every", 3*time.Minute, "")
-	strategyD := flags.Bool("strategy-d", false, "")
+	collect := flags.Duration("collect-every", 3*time.Minute, "")
+	match := flags.Duration("match-every", 30*time.Minute, "")
 	depth := flags.Int("context-depth", 2, "")
 	review := flags.Duration("review-after", 72*time.Hour, "")
-	if flags.Parse(args[1:]) != nil {
+	arguments := args[1:]
+	// Existing launchd jobs can still carry the former opt-in argument. A
+	// timer wake accepts it once as a compatibility marker; new jobs never
+	// emit it, and interactive commands do not expose an algorithm selector.
+	if args[0] == "tick" {
+		clean := make([]string, 0, len(arguments))
+		for _, arg := range arguments {
+			if arg == "--strategy-d" || arg == "--strategy-d=true" {
+				fmt.Fprintln(diag, "Legacy background job detected; disable and enable it when convenient to update its launchd arguments")
+				continue
+			}
+			clean = append(clean, arg)
+		}
+		arguments = clean
+	}
+	if flags.Parse(arguments) != nil {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
-	if *strategyD {
-		collectSet, matchSet := false, false
-		flags.Visit(func(f *flag.Flag) {
-			collectSet = collectSet || f.Name == "collect-every"
-			matchSet = matchSet || f.Name == "match-every"
-		})
-		if !collectSet {
-			*collect = 3 * time.Minute
-		}
-		if !matchSet {
-			*match = 30 * time.Minute
-		}
-	}
-	if flags.NArg() != 0 || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") || *depth < 0 || *depth > 1000 || *review < time.Hour || *review > 30*24*time.Hour || !*strategyD && (*depth != 2 || *review != 72*time.Hour) {
+	if flags.NArg() != 0 || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") || *depth < 0 || *depth > 1000 || *review < time.Hour || *review > 30*24*time.Hour {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
@@ -252,7 +252,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 	}
 	file := filepath.Join(home, "Library", "LaunchAgents", dailyLabel+".plist")
 	domain := "gui/" + strconv.Itoa(os.Getuid())
-	r := dailyRun{root: root, interval: *match, strategyD: *strategyD, contextDepth: *depth, reviewAfter: *review}
+	r := dailyRun{root: root, interval: *match, contextDepth: *depth, reviewAfter: *review}
 	switch args[0] {
 	case "status":
 		if r.read() != nil {
@@ -314,8 +314,11 @@ func runBackground(args []string, out, diag io.Writer) int {
 		}
 		path := strings.Join([]string{filepath.Dir(provider), "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, ":")
 		var extra []string
-		if *strategyD {
-			extra = []string{"--strategy-d", "--context-depth", strconv.Itoa(*depth), "--review-after", review.String()}
+		if *depth != 2 {
+			extra = append(extra, "--context-depth", strconv.Itoa(*depth))
+		}
+		if *review != 72*time.Hour {
+			extra = append(extra, "--review-after", review.String())
 		}
 		body := backgroundPlist(binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, *collect, *match, extra...)
 		if privatefs.MkdirAll(filepath.Dir(file), 0700) != nil {

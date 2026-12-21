@@ -68,7 +68,7 @@ func TestStrategyAutomaticCollectedClaudeAndRestartWithoutRepeatedCall(t *testin
 	report := collectionReport{State: "complete", Harnesses: []collectionHarness{{Harness: "claude", State: "complete", Sources: 1}}}
 	runner := &inertStrategyRunner{}
 	selected := map[string]bool{"claude": true}
-	d := &dailyRun{root: root, strategyD: true, contextDepth: 2, reviewAfter: 72 * time.Hour}
+	d := &dailyRun{root: root, contextDepth: 2, reviewAfter: 72 * time.Hour}
 	var output bytes.Buffer
 	if code := strategyBackgroundMatch(ctx, d, transport, root, report, selected, 0, nil, activityWindow{Start: at.Add(-24 * time.Hour), End: at.Add(24 * time.Hour)}, "synthetic-model", runner, &output, &output); code != 0 || d.Calls == nil || *d.Calls != 1 || d.Published != 1 || runner.calls != 1 {
 		t.Fatalf("automatic first pass: code=%d calls=%v published=%d runner=%d output=%s", code, d.Calls, d.Published, runner.calls, output.String())
@@ -124,7 +124,7 @@ func TestStrategyAutomaticCollectedClaudeAndRestartWithoutRepeatedCall(t *testin
 	if err != nil || !bytes.Contains(calendar, []byte(`"tokens":20`)) || !bytes.Contains(calendar, []byte(`"duration":180000`)) {
 		t.Fatalf("new native resources missing from calendar: %v %s", err, calendar)
 	}
-	restarted := &dailyRun{root: root, strategyD: true, contextDepth: 2, reviewAfter: 72 * time.Hour}
+	restarted := &dailyRun{root: root, contextDepth: 2, reviewAfter: 72 * time.Hour}
 	if err := restarted.read(); err != nil || restarted.Engine != "strategy-d" {
 		t.Fatalf("restart state: %+v %v", restarted, err)
 	}
@@ -186,14 +186,14 @@ func TestStrategyAutomaticCollectedClaudeAndRestartWithoutRepeatedCall(t *testin
 	}
 }
 
-func TestStrategyBackgroundConfigurationIsOptIn(t *testing.T) {
-	old := backgroundPlist("/private/clockoli", "", "/bin", time.Minute, 3*time.Minute)
-	if strings.Contains(old, "--strategy-d") {
-		t.Fatal("MVP schedule switched without opt-in")
+func TestBackgroundConfigurationUsesSessionMatchingByDefault(t *testing.T) {
+	ordinary := backgroundPlist("/private/clockoli", "", "/bin", 3*time.Minute, 30*time.Minute)
+	if strings.Contains(ordinary, "--strategy-d") || !strings.Contains(ordinary, "<integer>180</integer>") || !strings.Contains(ordinary, "30m0s") {
+		t.Fatal("ordinary schedule contains an algorithm selector or wrong interval")
 	}
-	newMode := backgroundPlist("/private/clockoli", "", "/bin", 3*time.Minute, 30*time.Minute, "--strategy-d", "--context-depth", "5", "--review-after", "72h0m0s")
-	for _, expected := range []string{"--strategy-d", "--context-depth", "72h0m0s", "<integer>180</integer>", "30m0s"} {
-		if !strings.Contains(newMode, expected) {
+	advanced := backgroundPlist("/private/clockoli", "", "/bin", 3*time.Minute, 30*time.Minute, "--context-depth", "5", "--review-after", "96h0m0s")
+	for _, expected := range []string{"--context-depth", "96h0m0s", "<integer>180</integer>", "30m0s"} {
+		if !strings.Contains(advanced, expected) {
 			t.Fatalf("missing scheduler configuration %s", expected)
 		}
 	}
