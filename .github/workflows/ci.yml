@@ -49,6 +49,20 @@ jobs:
         run: |
           ./${{ matrix.binary }} version
           ./${{ matrix.binary }} --help
+      - name: Start and stop the Linux user timer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uid="$(id -u)"
+          sudo systemctl start "user@${uid}.service"
+          export XDG_RUNTIME_DIR="/run/user/${uid}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          systemctl --user show-environment >/dev/null
+          python3 scripts/test_background_scheduler_ci.py "${{ matrix.binary }}"
+      - name: Start and stop the Windows scheduled task
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/test_background_scheduler_ci.py "${{ matrix.binary }}"
       - name: Verify native target notices and compiled dependency graph
         shell: bash
         run: |

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
@@ -169,12 +170,20 @@ func strategyManualMatch(ctx context.Context, transport clockolitime.TransportSn
 	return 0
 }
 
+func automaticCodexExecutable() (string, error) {
+	if runtime.GOOS == "windows" {
+		// The existing read-only provider requires a native executable.
+		return exec.LookPath("codex.exe")
+	}
+	return exec.LookPath("codex")
+}
+
 func strategyBackgroundRunner() (string, ap.StructuredRunner, error) {
 	model, err := automaticCodexModel()
 	if err != nil {
 		return "", nil, err
 	}
-	executable, err := exec.LookPath("codex")
+	executable, err := automaticCodexExecutable()
 	if err != nil || !filepath.IsAbs(executable) {
 		return model, nil, nil
 	}

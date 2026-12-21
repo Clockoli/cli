@@ -1,22 +1,15 @@
 package clockoli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
 	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
-	"os/exec"
-	pathpkg "path"
 	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
@@ -26,7 +19,6 @@ import (
 	"github.com/gofrs/flock"
 )
 
-const dailyLabel = "com.clockoli.attribution"
 const defaults = "Usage: clockoli attribution background enable [--collect-every 3m] [--match-every 30m] [--context-depth 2] [--review-after 72h] | disable | status"
 
 // Only timestamps, a closed set of states and scope travel through the
@@ -178,34 +170,6 @@ func (d *dailyRun) stage(phase string) {
 	_ = d.persist()
 }
 
-func backgroundPlist(binary, bridge, path string, collect, match time.Duration, extra ...string) string {
-	esc := func(v string) string { var b bytes.Buffer; _ = xml.EscapeText(&b, []byte(v)); return b.String() }
-	env := ""
-	if bridge != "" {
-		env = "<key>CLOCKOLI_BRIDGE_DIR</key><string>" + esc(bridge) + "</string>"
-	}
-	var args strings.Builder
-	for _, entry := range extra {
-		args.WriteString("<string>" + esc(entry) + "</string>\n")
-	}
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>Label</key><string>%s</string>
-<key>WorkingDirectory</key><string>%s</string>
-<key>ProgramArguments</key><array>
-<string>%s</string><string>attribution</string><string>background</string><string>tick</string>
-<string>--match-every</string><string>%s</string>
-%s
-</array>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>%s</string>%s</dict>
-<key>RunAtLoad</key><true/>
-<key>StartInterval</key><integer>%d</integer>
-<key>ProcessType</key><string>Background</string>
-<key>Umask</key><integer>63</integer>
-</dict></plist>
-`, dailyLabel, esc(pathpkg.Dir(binary)), esc(binary), match, args.String(), esc(path), env, int(collect.Seconds()))
-}
-
 func runBackground(args []string, out, diag io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(diag, defaults)
@@ -217,6 +181,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 	match := flags.Duration("match-every", 30*time.Minute, "")
 	depth := flags.Int("context-depth", 2, "")
 	review := flags.Duration("review-after", 72*time.Hour, "")
+	scheduledEnv := flags.String("scheduled-env", "", "")
 	arguments := args[1:]
 	// Existing launchd jobs can still carry the former opt-in argument. A
 	// timer wake accepts it once as a compatibility marker; new jobs never
@@ -236,49 +201,58 @@ func runBackground(args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
-	if flags.NArg() != 0 || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") || *depth < 0 || *depth > 1000 || *review < time.Hour || *review > 30*24*time.Hour {
+	if flags.NArg() != 0 || (*scheduledEnv != "" && args[0] != "tick") || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") || *depth < 0 || *depth > 1000 || *review < time.Hour || *review > 30*24*time.Hour {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
-	consent, e := attributionConsentPath()
-	if e != nil {
+	if *scheduledEnv != "" {
+		restore, err := applyScheduledEnvironment(*scheduledEnv)
+		if err != nil {
+			fmt.Fprintln(diag, "Invalid background environment")
+			return 2
+		}
+		defer restore()
+	}
+	consent, err := attributionConsentPath()
+	if err != nil {
 		return 1
 	}
 	root := filepath.Dir(consent)
-	home, e := os.UserHomeDir()
-	if e != nil {
+	r := dailyRun{root: root, interval: *match, contextDepth: *depth, reviewAfter: *review}
+	if args[0] == "tick" {
+		// Timer invocations never create or upgrade consent.
+		if !attributionRunHasConsent() {
+			fmt.Fprintln(diag, "History and inference consent required")
+			return 1
+		}
+		return runSyncPass(nil, out, diag, &r)
+	}
+	scheduler, err := localBackgroundScheduler(root)
+	if err != nil {
+		fmt.Fprintln(diag, err)
 		return 1
 	}
-	file := filepath.Join(home, "Library", "LaunchAgents", dailyLabel+".plist")
-	domain := "gui/" + strconv.Itoa(os.Getuid())
-	r := dailyRun{root: root, interval: *match, contextDepth: *depth, reviewAfter: *review}
 	switch args[0] {
 	case "status":
 		if r.read() != nil {
 			fmt.Fprintln(diag, "Background status unavailable")
 			return 1
 		}
-		_, e := os.Stat(file)
+		installed, loaded := scheduler.status()
 		returnCode := 0
-		loaded := runtime.GOOS == "darwin" && exec.Command("/bin/launchctl", "print", domain+"/"+dailyLabel).Run() == nil
-		if json.NewEncoder(out).Encode(map[string]any{"installed": e == nil, "loaded": loaded, "last": r, "operations_today": readOperations(root, time.Now())}) != nil {
+		if json.NewEncoder(out).Encode(map[string]any{"installed": installed, "loaded": loaded, "last": r, "operations_today": readOperations(root, time.Now())}) != nil {
 			returnCode = 1
 		}
 		return returnCode
 	case "disable":
-		if runtime.GOOS != "darwin" {
-			return 2
-		}
-		l, e := lockSync(root)
-		if e != nil {
+		l, err := lockSync(root)
+		if err != nil {
 			fmt.Fprintln(diag, "Sync busy, retry after it finishes")
 			return 1
 		}
 		defer l.Close()
-		if exec.Command("/bin/launchctl", "print", domain+"/"+dailyLabel).Run() == nil && exec.Command("/bin/launchctl", "bootout", domain+"/"+dailyLabel).Run() != nil {
-			return 1
-		}
-		if e = os.Remove(file); e != nil && !os.IsNotExist(e) {
+		if err := scheduler.disable(); err != nil {
+			fmt.Fprintln(diag, err)
 			return 1
 		}
 		if r.read() == nil {
@@ -286,18 +260,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 		}
 		fmt.Fprintln(out, "Background attribution disabled")
 		return 0
-	case "tick":
-		// Timer invocations never create or upgrade consent.
-		if !attributionRunHasConsent() {
-			fmt.Fprintln(diag, "History and inference consent required")
-			return 1
-		}
-		return runSyncPass(nil, out, diag, &r)
 	case "enable":
-		if runtime.GOOS != "darwin" {
-			fmt.Fprintln(diag, "Login installation requires macOS")
-			return 2
-		}
 		if !attributionRunHasConsent() {
 			fmt.Fprintln(diag, "Run clockoli attribution sync --consent-history first")
 			return 1
@@ -306,15 +269,14 @@ func runBackground(args []string, out, diag io.Writer) int {
 		if e != nil || !filepath.IsAbs(binary) {
 			return 1
 		}
-		provider, e := exec.LookPath("codex")
+		provider, e := automaticCodexExecutable()
 		if e != nil || !filepath.IsAbs(provider) {
 			fmt.Fprintln(diag, "Codex CLI unavailable")
 			return 1
 		}
-		path := strings.Join([]string{filepath.Dir(provider), "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, ":")
 		var extra []string
 		if *depth != 2 {
-			extra = append(extra, "--context-depth", strconv.Itoa(*depth))
+			extra = append(extra, "--context-depth", fmt.Sprint(*depth))
 		}
 		if *review != 72*time.Hour {
 			extra = append(extra, "--review-after", review.String())
@@ -322,19 +284,9 @@ func runBackground(args []string, out, diag io.Writer) int {
 		if !ensureInteractiveBridge(diag) {
 			return 1
 		}
-		body := backgroundPlist(binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, *collect, *match, extra...)
-		if privatefs.MkdirAll(filepath.Dir(file), 0700) != nil {
-			return 1
-		}
-		f, e := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			fmt.Fprintln(diag, "Cannot create login agent. Disable the existing job before changing its schedule.")
-			return 1
-		}
-		_, e = f.WriteString(body)
-		if closeErr := f.Close(); e != nil || closeErr != nil || exec.Command("/bin/launchctl", "bootstrap", domain, file).Run() != nil {
-			_ = os.Remove(file)
-			fmt.Fprintln(diag, "Login agent installation failed")
+		job := backgroundJob{binary: binary, provider: provider, collect: *collect, match: *match, extra: extra}
+		if err := scheduler.enable(job); err != nil {
+			fmt.Fprintln(diag, err)
 			return 1
 		}
 		fmt.Fprintf(out, "Background attribution enabled. Collection %s, matching %s.\n", *collect, *match)

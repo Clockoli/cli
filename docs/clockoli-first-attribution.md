@@ -401,7 +401,7 @@ The UI clips time per local day and counts tokens on completion. Only the
 owner-readable local projection is replaced. Files with no current links
 contain no work. The extension requires the same destination and actor.
 
-## Daily operation on macOS
+## Daily operation
 
 First grant history and authenticated Codex inference consent with
 `clockoli attribution sync --consent-history`. On the first interactive sync,
@@ -412,10 +412,12 @@ Clockoli CLI bridge. Use `clockoli attribution bridge setup [ABSOLUTE_BRIDGE_PAT
 to change the saved path or set it noninteractively. `CLOCKOLI_BRIDGE_DIR`
 continues to override the saved choice. Enable a per-user login job with
 `clockoli attribution background enable`. This uses the installed executable
-and Codex on the current PATH. It does not store credentials. The job runs
-at login, collects every three minutes and runs the session matcher every
-30 minutes when due. An unchanged case uses its saved decision and consumes
-no new inference tokens. Collection-only wakes can publish newly measured
+and Codex on the current PATH. It does not store credentials. On macOS the job
+uses launchd, on Linux a running systemd user session, and on Windows Task
+Scheduler in the current user's logged-in session. Windows uses the native
+`codex.exe` on PATH. The job collects every three minutes and runs the session
+matcher every 30 minutes when due. An unchanged case uses its saved decision
+and consumes no new inference tokens. Collection-only wakes can publish newly measured
 resources without reclassifying the instruction. A busy job never overlaps
 the next wake. Manual sync and the job use the same session matching path.
 No CLI access to the time repository is needed.
@@ -465,8 +467,9 @@ A missing call count means the result is uncertain. A completed browser
 reply older than 15 minutes requires a new challenge before matching.
 Calendar freshness is independent of that input check.
 
-The login job starts in the CLI executable directory so the provider's
-isolated temporary workspace remains outside the launch directory. After
+The scheduled job uses the installed CLI and the user's ordinary local data
+directories. Linux and Windows carry the configured agent and bridge path
+overrides into the scheduled process. After
 the browser responds, a bounded second check catches JSONL appends during
 the wait. A transcript that changes again during preparation or publication
 can still defer. Pending provider receipts must remain in place.
