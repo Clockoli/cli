@@ -15,6 +15,7 @@ import (
 
 	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/clockolitime"
+	"github.com/Clockoli/cli/internal/privatefs"
 	d "github.com/Clockoli/cli/internal/strategyd"
 )
 
@@ -81,7 +82,7 @@ func snapshotDigest(root string) (string, error) {
 func privateDirectory(path string) bool {
 	info, err := os.Stat(path)
 	resolved, e := filepath.EvalSymlinks(path)
-	return filepath.IsAbs(path) && err == nil && e == nil && resolved == path && info.IsDir() && info.Mode().Perm()&0077 == 0
+	return filepath.IsAbs(path) && err == nil && e == nil && resolved == path && info.IsDir() && privatefs.Perm(path, info)&0077 == 0
 }
 
 func saveD(dir, name string, v any) error {
