@@ -1,5 +1,7 @@
 # Clockoli-first activity attribution
 
+The phase reports below preserve historical implementation notes. The current ordinary setup and schedule are described in [Daily operation on macOS](#daily-operation-on-macos); ordinary sync and background matching now use the same session matcher.
+
 **MVP status:** Local attribution MVP with bounded Codex structured-metadata enrichment. Its original v10 database schema stores a minimal Clockoli time projection, pending reconciliation ranges, per-entry keyed issue evidence and generation-scoped source evidence, observation candidates, one effective observation assignment, and durable manual confirmations/rejections. The combined database upgrades this schema while retaining the MVP operations. `import`, `enrich`, `match`, `candidates`, `explain`, `decide`, and `report` are explicit local CLI operations. Temporal overlap alone never confirms an issue. There is no automatic high-confidence assignment, turn-level attribution, issue-token allocation, remote issue read, GitHub authentication/synchronization, recursive project discovery, LLM call, or background daemon.
 
 ## Phase4A integrated experiment (separate from MVP commands)
@@ -388,8 +390,8 @@ the provider. Refresh the local calendar separately.
 
 An authorized sync refreshes a private task-work.v1.json in the configured
 bridge after the matching pass. Run `clockoli attribution calendar` to
-refresh only that file from the latest complete local generation (at most
-24 hours old) and the saved ledger. It does not request new history,
+refresh only that file from the latest authorized complete local generation
+and the saved ledger. It does not request new history,
 inference or remote access. The JSON contains the destination, login,
 generation time, seven local calendar dates through now, linked task URLs,
 titles, completed human intervals and measured work. Request numbers and
@@ -406,20 +408,12 @@ First grant history and authenticated Codex inference consent with
 private bridge folder in the extension. Enable a per-user login job with
 `clockoli attribution background enable`. This uses the installed executable
 and Codex on the current PATH. It does not store credentials. The job runs
-at login and wakes every minute. Each wake collects all four histories.
-With the default three-minute matching interval, new evidence can trigger a
-direct-only pass before the next model batch. These passes neither invoke
-the provider nor complete semantic progress. The job publishes completed
-groups promptly, skips idle matching and checks for catalog changes or
-deferred work every fifteen minutes. A busy job never overlaps the next wake.
-Background matching uses one current browser proof across agent groups.
-The previous local catalog digest can avoid processing unchanged groups.
-A digest cannot establish continued authorization. A due check can queue the
-next challenge while collecting. No CLI access to the time repository is needed.
-A bare GitHub Actions run or job link in a Codex turn requires an adjacent
-verified PR and a unique matching pull request in the run metadata. This
-optional lookup uses read-only gh API calls under the same GitHub login.
-Missing or ambiguous evidence gives no deterministic association.
+at login, collects every three minutes and runs the session matcher every
+30 minutes when due. An unchanged case uses its saved decision and consumes
+no new inference tokens. Collection-only wakes can publish newly measured
+resources without reclassifying the instruction. A busy job never overlaps
+the next wake. Manual sync and the job use the same session matching path.
+No CLI access to the time repository is needed.
 Unavailable Chrome leaves the request pending. Bring Chrome back and restore
 folder access if requested. The next wake can resume the request. An OS file
 lock excludes concurrent sync passes. Partial means coverage can be incomplete.
@@ -428,7 +422,9 @@ Use `clockoli attribution background status` for last stage timestamps (Unix
 milliseconds), provider calls and deferrals, or open the AI status in Activity.
 Use `clockoli attribution background disable` between passes to stop scheduling.
 To change cadence, disable and re-enable with e.g. `--collect-every 3m
---match-every 15m`. The job requires a logged-in user and a persistent local
+--match-every 15m`. Old launchd jobs keep their prior schedule until they are
+disabled and enabled again; a legacy algorithm argument on a timer tick is
+accepted with a migration warning. The job requires a logged-in user and a persistent local
 bridge folder. Reconnect it if a temporary location is cleared after reboot.
 A delay does not expire the saved calendar. Revoking folder access or changing
 the account, repository or branch still removes it from the view.

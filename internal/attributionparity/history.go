@@ -12,12 +12,16 @@ import (
 // Tasks contains prior verified decisions by activity alias, never expected
 // answers. Groups maps selected native sources to unbranched conversations.
 type ContinuationContext struct {
-	DirectOnly bool
-	Actions    map[string]string
-	ConfirmRun func(runURL, taskURL string) string
-	Tasks      map[string]string
-	Contextual map[string]bool
-	Groups     map[string]string
+	Veto            string
+	Active          bool
+	catalog         map[string]taskInfo
+	GenericPrevious map[string]string // contiguous native human inputs from a granted generic source
+	DirectOnly      bool
+	Actions         map[string]string
+	ConfirmRun      func(runURL, taskURL string) string
+	Tasks           map[string]string
+	Contextual      map[string]bool
+	Groups          map[string]string
 }
 
 var changeSubject = regexp.MustCompile(`(?i)\b(?:switch(?:ing)? (?:to|projects?)|unrelated (?:work|task|project)|(?:new|different|another) (?:issue|task|project|repo)\b|personal (?:project|repo)|instead work on)\b|переключ|друг(?:ой|ую) (?:задач|проект)|новая задача`)
@@ -26,7 +30,7 @@ var timedFeedback = regexp.MustCompile(`(?i)\d+\s*(?:min(?:ute)?s?|hours?|second
 var progressQuestion = regexp.MustCompile(`(?i)\b(?:ETA|status|progress)\b|сколько ждать`)
 var followUp = regexp.MustCompile(`(?i)^(?:please\s+)?(?:continue(?: with (?:the )?(?:work|implementation|fixes))?[.!]?$|resume[.!]?$|proceed[.!]?$|keep going|fix (?:the )?(?:remaining|these|those|it)|optimi[zs]e (?:the )?(?:implementation|it|this)|(?:re)?run (?:the )?(?:tests|checks)|install (?:it|the result)|status|progress|what.s left|give me (?:an? )?(?:update|report))\b|^(?:продолж|исправь остав|дай отч[её]т|покажи статус|запусти тест|установи результат)|\bETA\b`)
 var privateAside = regexp.MustCompile(`(?i)\b(?:personal (?:side )?(?:account|project|repo)|in parallel (?:with|since)|in my free time)\b`)
-var feedback = regexp.MustCompile(`(?i)\b(?:your (?:latest |last )?(?:response|report|implementation|changes)|previous (?:result|step|report)|the remaining (?:problem|issue|work)|this (?:implementation|feature|task)|same (?:task|issue)|nothing (?:shows|visible))\b|(?:этой задач|эта задач|этот проект|эту задач|ничего не вижу|всё ещё|все еще|дал тебе|используй мою)`)
+var feedback = regexp.MustCompile(`(?i)\b(?:your (?:latest |last )?(?:response|report|implementation|changes)|previous (?:result|step|report)|the remaining (?:problem|issue|work)|this (?:implementation|feature|task)|same (?:task|issue))\b|(?:этой задач|эта задач|этот проект|эту задач|всё ещё|все еще)`)
 var wrapperOnly = regexp.MustCompile(`(?i)^(?:# Files mentioned by the user:|<send_user_message_question_reply>|\[INTERNAL|Continue from the compressed conversation context above\. This marker exists because no human user turn|You've reached the maximum number of tool-calling iterations allowed\.)`)
 
 func directText(r activity) string {

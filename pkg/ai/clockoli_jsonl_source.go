@@ -91,7 +91,7 @@ func readClockoliJSONLSourceWithProofCodex(ctx context.Context, path string, pre
 		(previous.Offset > 0 && previous.PrefixSHA256 == "") {
 		return result, errors.New("invalid JSONL source arguments")
 	}
-	fh, err := os.Open(path)
+	fh, err := openClockoliSource(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return result, os.ErrNotExist

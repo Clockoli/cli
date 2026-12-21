@@ -18,6 +18,7 @@ func TestEnrichUsesCollectedSourcesWithoutReparsingUsage(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	codexHome := filepath.Join(root, "codex")
 	t.Setenv("CODEX_HOME", codexHome)
 	path := filepath.Join(codexHome, "sessions", "2026", "11", "29", "synthetic.jsonl")

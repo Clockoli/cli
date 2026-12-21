@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ type collectionHarness struct {
 // State describes this invocation's selected harnesses; Summary describes all
 // persisted sources, including harnesses that were not selected this run.
 type collectionReport struct {
+	Generic   *collectionHarness     `json:"generic,omitempty"`
 	State     string                 `json:"state"`
 	Harnesses []collectionHarness    `json:"harnesses"`
 	Summary   *activitystore.Summary `json:"summary,omitempty"`
@@ -38,6 +40,12 @@ type collectionReport struct {
 // Collection is separate from the ephemeral scan command. Unsupported formats
 // remain explicit instead of silently reporting a complete all-agent result.
 func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
+	var configured *genericPass
+	return collectPass(args, stdout, stderr, &configured)
+}
+
+// A nil output suppresses extra discovery for restricted sync commands.
+func collectPass(args []string, stdout, stderr io.Writer, configured **genericPass) int {
 	flags := flag.NewFlagSet("collect", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("db", "", "local activity database")
@@ -106,6 +114,17 @@ func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 	opts := activitystore.Options{DBPath: *path}
 	if *path != "" {
 		opts.ConfigDir = filepath.Dir(*path)
+	}
+	if configured != nil && *path == "" && *harness == "all" {
+		consent, e := attributionConsentPath()
+		if e == nil {
+			*configured, e = collectConfigured(ctx, filepath.Dir(consent))
+		}
+		if e != nil {
+			report.Generic = &collectionHarness{Harness: "generic", State: "partial", ErrorCode: "unavailable"}
+		} else if g := *configured; g != nil {
+			report.Generic = &collectionHarness{Harness: "generic", State: "complete", Sources: g.stats.Sources, Observations: g.stats.Observations, UsageEvents: g.stats.Usage}
+		}
 	}
 	if sourceCount == 0 {
 		store, openErr := activitystore.OpenExistingWritable(ctx, opts)
@@ -275,7 +294,7 @@ func reconcileCollectedSources(ctx context.Context, store *activitystore.Store, 
 	if errors.Is(err, os.ErrNotExist) {
 		return activitycollect.ReconcileMissing(ctx, store, harness, discovered)
 	}
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || privatefs.Perm(root, info) != 0700 {
 		return activitycollect.ReconcileOutcome{}, errors.New("unsafe private seal directory")
 	}
 	entries, err := os.ReadDir(root)
@@ -308,7 +327,7 @@ func reconcileCollectedSources(ctx context.Context, store *activitystore.Store, 
 			continue
 		}
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() <= 0 || info.Size() > automaticHermesMaxBytes {
+		if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() <= 0 || info.Size() > automaticHermesMaxBytes {
 			return activitycollect.ReconcileOutcome{}, errors.New("unsafe stored Hermes seal")
 		}
 		actual, err := sealedHermesDigest(path)
@@ -321,6 +340,13 @@ func reconcileCollectedSources(ctx context.Context, store *activitystore.Store, 
 }
 
 func writeCollectionReport(report collectionReport, stdout, stderr io.Writer) int {
+	if report.Generic != nil {
+		if report.Generic.State == "partial" {
+			report.State = "partial"
+		} else if report.State == "unavailable" && report.Generic.Sources > 0 {
+			report.State = "partial"
+		}
+	}
 	if err := json.NewEncoder(stdout).Encode(report); err != nil {
 		fmt.Fprintln(stderr, "Unable to write collection report")
 		return 1

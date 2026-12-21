@@ -19,6 +19,8 @@ jobs:
             binary: clockoli
           - os: windows-latest
             binary: clockoli.exe
+            # Keep per-test timing to distinguish waits from storage overhead.
+            test_args: '-v'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -39,7 +41,7 @@ jobs:
       - name: Verify opened SQLite file identity and cross-process WAL
         run: go test modernc.org/sqlite -run '^Test(OpeningWindowABA|SameBytesDifferentInode|OSIdentityEquivalence|RejectMemoryDatabase|CrossProcessWAL|RejectNonLockingDefaultVFS)$' -count=1 -timeout 120s
       - name: Test Clockoli and reused parsers
-        run: go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock ./internal/activitysegment ./internal/attribution ./internal/attributionprovider ./internal/clockolitime ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat
+        run: go test ./internal/clockoli ./internal/activitystore ./internal/activitycollect ./internal/processlock ./internal/activitysegment ./internal/attribution ./internal/attributionprovider ./internal/clockolitime ./pkg/ai ./pkg/ini ./pkg/project ./pkg/heartbeat ${{ matrix.test_args }}
       - name: Build Clockoli
         run: go build -trimpath -o ${{ matrix.binary }} .
       - name: Smoke test CLI

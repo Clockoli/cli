@@ -23,7 +23,9 @@ func TestCollectHermesKeepsVerifiedSealButMarksMissingRealSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))

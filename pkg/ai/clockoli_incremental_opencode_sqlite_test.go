@@ -305,11 +305,18 @@ func TestOpenCodeSQLiteRejectsOpeningWindowReplacement(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				deferRestore := false
 				afterOpen := func() {
 					if !restore || blocked {
 						return
 					}
 					if err := os.Rename(source.Path, replacement); err != nil {
+						// SQLite denies a second move while B is open on Windows.
+						// Still require the identity rejection below, then restore A.
+						if windowsLockedRename(t, err) {
+							deferRestore = true
+							return
+						}
 						t.Fatal(err)
 					}
 					if err := os.Rename(detached, source.Path); err != nil {
@@ -317,6 +324,17 @@ func TestOpenCodeSQLiteRejectsOpeningWindowReplacement(t *testing.T) {
 					}
 				}
 				read, err := readLocalOpenCodeSQLiteWithOpeningHooks(context.Background(), source, beforeOpen, afterOpen, nil, nil)
+				if deferRestore {
+					if e := os.Rename(source.Path, replacement); e != nil {
+						t.Fatal(e)
+					}
+					if e := os.Rename(detached, source.Path); e != nil {
+						t.Fatal(e)
+					}
+					if info, e := os.Stat(source.Path); e != nil || !os.SameFile(info, original) {
+						t.Fatal("original file not restored")
+					}
+				}
 				if blocked {
 					atPath, statErr := os.Stat(source.Path)
 					if err != nil || statErr != nil || !os.SameFile(original, atPath) || !read.Reset || read.Partial || read.Cursor.Offset != 0 || read.Cursor.SourceSize == 0 || read.Cursor.SourceID == "" || len(read.Records) != 1 || read.Records[0].NativeKey != "first" {

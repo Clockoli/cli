@@ -87,8 +87,8 @@ func TestBatchRejectsBeforeExecutable(t *testing.T) {
 }
 
 func TestBatchSyntheticSubprocessOneCallExactStdin(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS subprocess adapter")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires the Unix shell fixture")
 	}
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "fake-codex")

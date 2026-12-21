@@ -23,6 +23,11 @@ func TestAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false)
 }
 
+func TestAutomaticActiveCatalogReplay(t *testing.T) {
+	t.Setenv("CLOCKOLI_ATTRIBUTION_STRATEGY", "G")
+	t.Setenv("CLOCKOLI_ACTIVE_EXCLUDE", "")
+	TestAutomaticSyncGeneralLexicalPrivacyAndReplay(t)
+}
 func TestAutomaticSyncGeneralLexicalPrivacyAndReplay(t *testing.T) {
 	testAutomaticSyncBridgeFakeCodexAndReplay(t, false, false, false, false, false, false, false, false, false, false, false, false, true)
 }
@@ -101,7 +106,9 @@ func testAutomaticSyncBridgeFakeCodexAndReplay(t *testing.T, withHermes, missing
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
 	if withHermes && (withOpenCode || partialHermes) {
@@ -320,7 +327,12 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 	bridge := filepath.Join(configBase, "clockoli", "bridge")
 	nonce := "0123456789abcdef0123456789abcdef"
 	gen := filepath.Join(bridge, nonce)
-	if err := os.MkdirAll(filepath.Join(gen, "times", "2026-08"), 0700); err != nil {
+	monthName := "2026-08"
+	at := recent.Truncate(24 * time.Hour).Add(-12 * time.Hour)
+	if lexicalOnly && automaticAlgorithm() == activePolicy {
+		monthName = at.Format("2006-01")
+	}
+	if err := os.MkdirAll(filepath.Join(gen, "times", monthName), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(gen, ".clockoli"), 0700); err != nil {
@@ -342,6 +354,14 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 		data, err := os.ReadFile(filepath.Join(export, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if lexicalOnly && automaticAlgorithm() == activePolicy && strings.HasPrefix(rel, "times/") {
+
+			rel = "times/" + at.Format("2006-01") + "/tester.jsonl"
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(gen, rel)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			data = []byte(strings.NewReplacer("2026-08-26T08:15:00.000Z", at.Format("2006-01-02T15:04:05.000Z"), "2026-08-26T09:42:00.000Z", at.Add(87*time.Minute).Format("2006-01-02T15:04:05.000Z"), "2026-08-26", at.Format("2006-01-02"), "Europe/Berlin", "UTC").Replace(string(data)))
 		}
 		if err := os.WriteFile(filepath.Join(gen, filepath.FromSlash(rel)), data, 0600); err != nil {
 			t.Fatal(err)
@@ -387,11 +407,22 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 		var out, diag bytes.Buffer
-		arguments := []string{"attribution", "sync"}
-		if codexOnly {
-			arguments = append(arguments, "--codex-only")
+		// These fixtures exercise compatibility of the historical MVP ledger
+		// and provider protocol. Ordinary sync now uses session matching, so
+		// invoke the retained legacy diagnostic path explicitly here.
+		var collected bytes.Buffer
+		if code := runPersistentCollect([]string{"collect"}, &collected, &diag); code != 0 {
+			t.Fatalf("legacy fixture collection: %d %s", code, diag.String())
 		}
-		code := Run(arguments, &out, &diag)
+		var inventory collectionReport
+		if err := json.Unmarshal(collected.Bytes(), &inventory); err != nil {
+			t.Fatal(err)
+		}
+		selected, deferred, err := automaticSyncSelectionForAgents(inventory, codexOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := runAutomaticAttributionSyncSelected(transport, consent, inventory, selected, deferred, &out, &diag)
 		if indexedHermes {
 			if code != 0 || !strings.Contains(out.String(), fmt.Sprintf(`"provider_calls":%d`, 1-pass)) {
 				t.Fatalf("indexed Hermes pass=%d code=%d %s %s", pass, code, out.String(), diag.String())
@@ -563,7 +594,24 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 				t.Fatal(err)
 			}
 			var out, diag bytes.Buffer
-			code := Run([]string{"attribution", "sync"}, &out, &diag)
+			var collected bytes.Buffer
+			if code := runPersistentCollect([]string{"collect"}, &collected, &diag); code != 0 {
+				t.Fatalf("legacy missing-source collection: %d", code)
+			}
+			var inventory collectionReport
+			if err := json.Unmarshal(collected.Bytes(), &inventory); err != nil {
+				t.Fatal(err)
+			}
+			selected, deferred, err := automaticSyncSelection(inventory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if missing, err := automaticPersistentMissingSources(context.Background(), filepath.Dir(consent)); err != nil {
+				t.Fatal(err)
+			} else if missing > deferred {
+				deferred = missing
+			}
+			code := runAutomaticAttributionSyncSelected(transport, consent, inventory, selected, deferred, &out, &diag)
 			if code != 1 || !strings.Contains(out.String(), `"state":"partial"`) || !strings.Contains(out.String(), `"deferred_sources":1`) {
 				t.Fatalf("persistent missing pass=%d code=%d output=%q diag=%q", pass, code, out.String(), diag.String())
 			}
@@ -759,7 +807,19 @@ python3 -c 'import json,sys; data=sys.stdin.read().split("SUPPLIED JSON DATA:\n"
 			t.Fatal(err)
 		}
 		var out, diag bytes.Buffer
-		if code := Run([]string{"attribution", "sync"}, &out, &diag); code == 0 || !strings.Contains(out.String(), `"state":"partial"`) {
+		var collected bytes.Buffer
+		if code := runPersistentCollect([]string{"collect"}, &collected, &diag); code != 0 {
+			t.Fatalf("legacy partial-source collection: %d", code)
+		}
+		var inventory collectionReport
+		if err := json.Unmarshal(collected.Bytes(), &inventory); err != nil {
+			t.Fatal(err)
+		}
+		selected, deferred, err := automaticSyncSelection(inventory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := runAutomaticAttributionSyncSelected(transport, consent, inventory, selected, deferred, &out, &diag); code == 0 || !strings.Contains(out.String(), `"state":"partial"`) {
 			t.Fatalf("failed Claude must be partial: code=%d out=%q diag=%q", code, out.String(), diag.String())
 		}
 		if data, err := os.ReadFile(calls); err != nil || string(data) != "x" {

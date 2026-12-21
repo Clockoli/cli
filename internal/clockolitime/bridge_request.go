@@ -6,10 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
+
 	"time"
 )
 
@@ -32,7 +33,7 @@ func bridgeRetryableStatus(root *os.Root, nonce string) error {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() < 1 || info.Size() > 256 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(filepath.Join(root.Name(), name), info) != 0600 || info.Size() < 1 || info.Size() > 256 {
 		return errBridgeRequest
 	}
 	body, err := io.ReadAll(io.LimitReader(f, 257))
@@ -79,7 +80,7 @@ func bridgePrivateChild(parent *os.Root, name string) (*os.Root, error) {
 		return nil, errBridgeRequest
 	}
 	info, err := child.Stat(".")
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || privatefs.Perm(child.Name(), info) != 0700 {
 		child.Close()
 		return nil, errBridgeRequest
 	}
@@ -91,7 +92,7 @@ func bridgeSyncDir(root *os.Root) error {
 		return errBridgeRequest
 	}
 	defer f.Close()
-	if err := f.Sync(); err != nil {
+	if err := privatefs.SyncDirectory(f); err != nil {
 		return errBridgeRequest
 	}
 	return nil
@@ -103,7 +104,7 @@ func bridgeReadRequest(root *os.Root) (string, os.FileInfo, error) {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 128 || info.Size() < 1 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(filepath.Join(root.Name(), "request.json"), info) != 0600 || info.Size() > 128 || info.Size() < 1 {
 		return "", nil, errBridgeRequest
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 129))
@@ -164,7 +165,7 @@ func awaitBridgeTransport(ctx context.Context, configDir string, interval time.D
 	if err := ctx.Err(); err != nil {
 		return TransportSnapshot{}, err
 	}
-	if runtime.GOOS == "windows" || configDir == "" || interval <= 0 {
+	if configDir == "" || interval <= 0 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
 	// Anchor every descent to directory handles; reject symlinked ancestors as
@@ -195,7 +196,7 @@ func awaitBridgeTransport(ctx context.Context, configDir string, interval time.D
 // The caller supplies the canonical path: a symlinked ancestor (including
 // macOS /tmp) is rejected by authorizedRoot rather than silently followed.
 func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, interval time.Duration) (TransportSnapshot, error) {
-	if ctx == nil || ctx.Err() != nil || runtime.GOOS == "windows" || !filepath.IsAbs(bridgePath) || filepath.Clean(bridgePath) != bridgePath || filepath.Base(bridgePath) != "bridge" || interval <= 0 {
+	if ctx == nil || ctx.Err() != nil || !filepath.IsAbs(bridgePath) || filepath.Clean(bridgePath) != bridgePath || filepath.Base(bridgePath) != "bridge" || interval <= 0 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
 	return withExplicitBridge(bridgePath, func(bridge *os.Root) (TransportSnapshot, error) {
@@ -208,7 +209,7 @@ func awaitBridgeTransportDirectory(ctx context.Context, bridgePath string, inter
 // nonce, scope and integrity checks, and is the only consumer of the reply.
 func PrefetchBridgeRequest() {
 	path := os.Getenv("CLOCKOLI_BRIDGE_DIR")
-	if runtime.GOOS == "windows" || !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != "bridge" {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != "bridge" {
 		return
 	}
 	_, _ = withExplicitBridge(path, func(b *os.Root) (TransportSnapshot, error) {
@@ -224,7 +225,7 @@ func withExplicitBridge(bridgePath string, fn func(*os.Root) (TransportSnapshot,
 	}
 	defer parent.Close()
 	info, err := parent.Stat(".")
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || privatefs.Perm(parent.Name(), info) != 0700 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
 	bridge, err := checkedChild(parent, "bridge", "")
@@ -233,7 +234,7 @@ func withExplicitBridge(bridgePath string, fn func(*os.Root) (TransportSnapshot,
 	}
 	defer bridge.Close()
 	info, err = bridge.Stat(".")
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || privatefs.Perm(bridge.Name(), info) != 0700 {
 		return TransportSnapshot{}, errBridgeRequest
 	}
 	return fn(bridge)

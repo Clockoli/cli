@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/Clockoli/cli/internal/chatgptimport"
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
@@ -154,6 +155,7 @@ type ReconciliationDecision struct {
 	SourceCursor                                                   CursorState `json:"-"`
 	Category                                                       string      `json:"category"`
 	Outcome                                                        string      `json:"outcome"`
+	SemanticState                                                  string      `json:"semantic_state,omitempty"`
 	InvocationID                                                   string      `json:"-"`
 	InvocationContextID                                            string      `json:"-"`
 	OverrideContextID, OverrideChoiceID                            string      `json:"-"`
@@ -173,11 +175,30 @@ type ReconciliationTimeEntry struct {
 type ReconciliationCandidateSet struct {
 	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
 	ExpectedVersion                                               int64                    `json:"-"`
-	CandidateSetID, ContextID, SourceID                           string                   `json:"-"`
+	CandidateSetID, ContextID, CaseContextID, SourceID            string                   `json:"-"`
+	InstructionDigest                                             string                   `json:"-"`
 	SourceCursor                                                  CursorState              `json:"-"`
 	ScopeRevision                                                 int64                    `json:"-"`
+	SemanticState                                                 string                   `json:"-"`
+	Activate                                                      bool                     `json:"-"`
+	ActiveFromAlgorithm, ActiveFromModel, ActiveFromPrompt        string                   `json:"-"`
 	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
+type ReconciliationCaseSnapshot struct {
+	Version           int64  `json:"-"`
+	ContextID         string `json:"-"`
+	InstructionDigest string `json:"-"`
+	State             string `json:"-"`
+	Retired           bool   `json:"-"`
+}
+type ReconciliationActiveEngine struct {
+	Algorithm, Model, Prompt string `json:"-"`
+}
+
+func (*Store) ReadReconciliationActiveEngine(context.Context, string, string) (ReconciliationActiveEngine, bool, error) {
+	return ReconciliationActiveEngine{}, false, errUnsupported
+}
+
 type ReconciliationCursor struct {
 	ScopeID       string `json:"-"`
 	ScopeRevision int64  `json:"-"`
@@ -209,8 +230,17 @@ func (*Store) PublishReconciliationCandidateSet(context.Context, ReconciliationC
 func (*Store) PublishReconciliationCandidateSets(context.Context, []ReconciliationCandidateSet) error {
 	return errUnsupported
 }
+func (*Store) PublishReconciliationCandidateSetsPreservingManual(context.Context, []ReconciliationCandidateSet) (int, error) {
+	return 0, errUnsupported
+}
+func (*Store) ReconciliationManualProtected(context.Context, string, string) (bool, error) {
+	return false, errUnsupported
+}
 func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
 	return 0, errUnsupported
+}
+func (*Store) ReadReconciliationCaseSnapshot(context.Context, string, string, string, string, string) (ReconciliationCaseSnapshot, bool, error) {
+	return ReconciliationCaseSnapshot{}, false, errUnsupported
 }
 
 type ReconciliationPublication struct {
@@ -432,6 +462,7 @@ func (*Store) NeedsWindowProofs(context.Context, string, int64, int64) (bool, er
 	return false, errUnsupported
 }
 func (*Store) ApplyVerifiedCodexAppend(context.Context, Batch) error { return errUnsupported }
+func (*Store) ApplyVerifiedJSONLAppend(context.Context, Batch) error { return errUnsupported }
 func (*Store) ReadOriginalInvocation(context.Context, AttributionBatch) (AttributionBatch, bool, error) {
 	return AttributionBatch{}, false, errUnsupported
 }
@@ -443,4 +474,31 @@ func (*Store) ReplayOwner(context.Context, ReconciliationCandidateSet) (int64, s
 }
 func (*Store) EnrichClaudeOutput(context.Context, string, CursorState, []UsageEvent) error {
 	return errUnsupported
+}
+
+type ChatGPTImportResult struct{ Added, Updated, Repeated, Skipped, Unsupported, UnknownTime, Branches int }
+type ChatGPTStoredMessage struct {
+	Evidence, Conversation, Role, Text, Title string
+	TimestampMS, Ordinal                      int64
+	TimeKnown, Selected                       bool
+}
+type ChatGPTLinkReport struct {
+	Evidence                  string `json:"evidence"`
+	Task                      string `json:"task"`
+	Title                     string `json:"title,omitempty"`
+	State                     string `json:"state"`
+	ExecutionMS, NativeTokens *int64
+}
+
+func (*Store) ImportChatGPTConversation(context.Context, string, chatgptimport.Conversation, bool) (ChatGPTImportResult, error) {
+	return ChatGPTImportResult{}, errUnsupported
+}
+func (*Store) ChatGPTMessages(context.Context, string) ([]ChatGPTStoredMessage, error) {
+	return nil, errUnsupported
+}
+func (*Store) ChatGPTMessagesWindow(context.Context, string, int64, int64) ([]ChatGPTStoredMessage, int, error) {
+	return nil, 0, errUnsupported
+}
+func (*Store) ChatGPTLinks(context.Context, string, string) ([]ChatGPTLinkReport, error) {
+	return nil, errUnsupported
 }

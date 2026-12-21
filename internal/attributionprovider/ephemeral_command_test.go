@@ -10,7 +10,7 @@ import (
 
 func TestInferenceCommandModelSelection(t *testing.T) {
 	for _, tc := range []struct {
-		name, model string
+		name, model   string
 		wantModelFlag bool
 	}{
 		{"cli default", CodexCLIDefaultModel, false},

@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Clockoli/cli/internal/attributionprivacy"
 )
 
 const instructionBudget = 6144
@@ -13,8 +15,8 @@ var (
 	personalWork    = regexp.MustCompile(`(?i)\b(?:(?:personal (?:side )?|my (?:own )?(?:side|private|hobby) |private (?:side )?)(?:project|account|repo(?:sitory)?|store|app)|in my free time)\b|личн(?:ый|ого|ом) проект`)
 	sensitiveClause = regexp.MustCompile(`(?i)\b(?:personal (?:note|account|project|repo|work)|unrelated personal|private (?:aside|note)|in parallel (?:with|since)|in my free time|authorization\s*:|context:\s*selection|pasted text contains the user)\b|(?:BEGIN [A-Z ]*PRIVATE KEY)`)
 	opaqueValue     = regexp.MustCompile(`[^\s]{300,}`)
-	supporting      = regexp.MustCompile(`(?i)\b(?:examples?|for instance|such as|illustration|reference only|as (?:a )?reference|supporting material|validation (?:target|case|demonstrates?|only|ground truth)|(?:validation|attribution|review|result) (?:is |was |has been )?(?:accepted|verified|completed|confirmed)|(?:already|previously) validated|(?:do not|don't|never) (?:hardcode|tune|optimi[sz]e|use|work on|change|modify)|test (?:fixture|case|input)|ground truth only)\b|например|для примера|образец`)
-	quotation       = regexp.MustCompile(`(?i)\b(?:submitted|sent|gave) (?:the following|this) (?:genuine |actual )?(?:prompt|instruction|request)|\b(?:validation ground truth only|quoted request|sample input)\b`)
+	supporting      = regexp.MustCompile(`(?i)\b(?:examples?|for instance|such as|illustration|reference only|as (?:a )?reference|supporting material|validation (?:target|case|only)|(?:validation|review|result) (?:is |was |has been )?(?:accepted|verified|completed|confirmed)|(?:already|previously) validated|(?:do not|don't|never) (?:use|work on|change|modify)|test (?:fixture|case|input)|ground truth only)\b|например|для примера|образец`)
+	quotation       = regexp.MustCompile(`(?i)\b(?:submitted|sent|gave) (?:the following|this) (?:genuine |actual )?(?:prompt|instruction|request)|\b(?:quoted request|sample input)\b`)
 	realSwitch      = regexp.MustCompile(`(?i)\b(?:switch(?:ing)? to|instead work on|start work on|new task|change projects?)\b|переключ`)
 )
 
@@ -81,8 +83,11 @@ func workCandidate(r activity, task map[string]any, offer map[string]any) bool {
 		}
 		// An explicit owner/repository in a work directive is project context.
 		// A URL, bare project token or a quoted example does not qualify.
-		project := path[0] + "/" + strings.TrimSuffix(path[1], "-issues")
-		for _, s := range wireClause.Split(strings.ToLower(scrubGeneral(text)), -1) {
+		project := path[0] + "/" + path[1]
+		// Keep the existing exact directive check local. Outbound redaction
+		// cannot be used to parse a qualified name once all slugs are hidden.
+		local := wireEmail.ReplaceAllString(wireLink.ReplaceAllString(localPath.ReplaceAllString(recognizableSecret.ReplaceAllString(attributionprivacy.RedactPassword(text), " "), " "), " "), " ")
+		for _, s := range wireClause.Split(strings.ToLower(local), -1) {
 			if !refClause.MatchString(s) || supporting.MatchString(s) || quotation.MatchString(text) {
 				continue
 			}
@@ -98,7 +103,7 @@ func workCandidate(r activity, task map[string]any, offer map[string]any) bool {
 		return false
 	}
 	full := path[1]
-	base := strings.TrimSuffix(full, "-issues")
+
 	if strings.Contains(repo, "/") {
 		owner, name, _ := strings.Cut(repo, "/")
 		if owner != path[0] {
@@ -106,7 +111,7 @@ func workCandidate(r activity, task map[string]any, offer map[string]any) bool {
 		}
 		repo = name
 	}
-	if repo != full && repo != base && repo != "manticore-"+base && !(verified && len(base) >= 4 && strings.HasSuffix(repo, "-"+base)) {
+	if repo != full {
 		return false
 	}
 	if verified || offer["evidence"] == "adjacent_instruction" || offer["evidence"] == "reference_mention" && !supportingRef(text, raw) {
@@ -280,4 +285,10 @@ func referencedTasks(row activity, tasks map[string]any) map[string]bool {
 		}
 	}
 	return found
+}
+
+// SafeLocalInput reuses the preflight policy before a generic request can
+// become conversation context. Full candidate-dependent admission still runs.
+func SafeLocalInput(text string) bool {
+	return !personalWork.MatchString(text) && !generatedContext.MatchString(text) && !generalMachine.MatchString(text) && !sensitiveClause.MatchString(text) && !attributionprivacy.HasPassword(text)
 }

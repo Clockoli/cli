@@ -12,6 +12,7 @@ import (
 func TestAutomaticWindowedCollectUsesLiveHermesWithoutSeal(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("HERMES_HOME", filepath.Join(home, "hermes"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "no-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "no-claude"))
@@ -30,7 +31,7 @@ func TestAutomaticWindowedCollectUsesLiveHermesWithoutSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, diag bytes.Buffer
-	code := runPersistentCollect([]string{"collect", "--db", filepath.Join(root, "activity.sqlite"), "--harness", "hermes", "--activity-start-utc", now.Add(-7*24*time.Hour).Format(time.RFC3339), "--activity-end-utc", now.Add(time.Hour).Format(time.RFC3339)}, &out, &diag)
+	code := runPersistentCollect([]string{"collect", "--db", filepath.Join(root, "activity.sqlite"), "--harness", "hermes", "--activity-start-utc", now.Add(-7 * 24 * time.Hour).Format(time.RFC3339), "--activity-end-utc", now.Add(time.Hour).Format(time.RFC3339)}, &out, &diag)
 	var report collectionReport
 	if code != 0 || json.Unmarshal(out.Bytes(), &report) != nil || len(report.Harnesses) != 1 || report.Harnesses[0].Sources != 1 || report.Harnesses[0].State != "complete" && report.Harnesses[0].State != "partial" || report.Harnesses[0].State == "complete" && report.Harnesses[0].Observations == 0 || report.Harnesses[0].State == "partial" && report.Harnesses[0].Observations != 0 {
 		t.Fatalf("windowed collector must either publish verified rows or defer: code=%d state=%q diagnostics=%q", code, report.State, diag.String())

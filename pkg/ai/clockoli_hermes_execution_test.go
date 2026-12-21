@@ -335,6 +335,87 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	if v := read(parts); v == nil || v.ClosedMS != 9000 || len(v.Evidence) != 2 || v.Usage.Model != "gpt-6-sol" || v.Usage.Counters != [5]int64{6, 10, 3, 9, 4} {
 		t.Fatalf("closed usage %+v", v)
 	}
+	exec("SAVEPOINT legacy")
+	exec("ALTER TABLE sessions ADD COLUMN source TEXT")
+	exec("UPDATE sessions SET created_source=NULL,source='cli',parent_session_id=NULL WHERE id='s'")
+	exec("UPDATE messages SET role='user',finish_reason=NULL WHERE id=2")
+	exec("INSERT INTO messages VALUES(5,'s',4.5,'assistant','stop',NULL,0,0)")
+	links["s"][2] = "previous"
+	parts[0].End = 4500
+	if read(parts) == nil {
+		t.Fatal("closed legacy root not recovered")
+	}
+	exec("UPDATE sessions SET source='subagent' WHERE id='s'")
+	if read(parts) != nil {
+		t.Fatal("child accepted as legacy root")
+	}
+	exec("UPDATE sessions SET source='cli',parent_session_id='p' WHERE id='s'")
+	if read(parts) != nil {
+		t.Fatal("legacy child accepted as root")
+	}
+	exec("ROLLBACK TO legacy")
+	delete(links["s"], 2)
+	parts[0].End = 4000
+	exec("SAVEPOINT steering")
+	exec("INSERT INTO messages VALUES(5,'s',8.5,'user',NULL,'steer',0,0)")
+	if read(parts) != nil {
+		t.Fatal("unverified steering admitted")
+	}
+	links["s"][5] = "steered"
+	if v := read(parts); v == nil || len(v.Evidence) != 3 || v.Evidence[2] != "steered" {
+		t.Fatal("verified dependency without a separate interval lost")
+	}
+	exec("SAVEPOINT immediate")
+	exec("INSERT INTO messages VALUES(7,'s',8.7,'assistant','stop',NULL,0,0);UPDATE sessions SET api_call_count=3 WHERE id='s';UPDATE session_model_usage SET api_call_count=3 WHERE task=''")
+	if v := read(parts); v == nil || len(v.Evidence) != 3 {
+		t.Fatal("terminal answer after a verified steer needs no synthetic time")
+	}
+	exec("INSERT INTO messages VALUES(6,'s',8.6,'assistant',NULL,'hidden',0,0)")
+	if read(parts) != nil {
+		t.Fatal("crossed an interruption")
+	}
+	exec("ROLLBACK TO immediate; RELEASE immediate")
+	exec("INSERT INTO messages VALUES(6,'p',2.5,'user',NULL,'steer',0,0)")
+	if read(parts) != nil {
+		t.Fatal("skipped unverified predecessor")
+	}
+	links["p"][6] = "redirect"
+	if v := read(parts); v == nil || len(v.Evidence) != 4 {
+		t.Fatal("missing compression dependency")
+	}
+	delete(links["p"], 6)
+	delete(links["s"], 5)
+	exec("ROLLBACK TO steering; RELEASE steering")
+	exec("SAVEPOINT charged")
+	exec("UPDATE messages SET finish_reason='incomplete' WHERE id=2; INSERT INTO messages VALUES(9,'s',6,'assistant',NULL,'hidden',0,0)")
+	if read(parts) == nil {
+		t.Fatal("incomplete response with a verified counter was dropped")
+	}
+	exec("UPDATE sessions SET api_call_count=3 WHERE id='s';UPDATE session_model_usage SET api_call_count=3 WHERE task=''")
+	if read(parts) != nil {
+		t.Fatal("unobserved API call was silently charged")
+	}
+	exec("ROLLBACK TO charged; RELEASE charged")
+	exec("SAVEPOINT snapshot")
+	exec("ALTER TABLE session_model_usage ADD COLUMN first_seen REAL; ALTER TABLE session_model_usage ADD COLUMN last_seen REAL;UPDATE session_model_usage SET first_seen=4,last_seen=8.05;UPDATE sessions SET ended_at=NULL WHERE id='s'; UPDATE messages SET finish_reason='stop' WHERE id=4")
+	if v := read(parts); v == nil || v.SnapshotMS != 8050 || v.ClosedMS != 0 {
+		t.Fatalf("invalid provisional evidence %+v", v)
+	}
+	exec("INSERT INTO messages VALUES(8,'s',9,'user',NULL,NULL,0,0)")
+	if read(parts) != nil {
+		t.Fatal("a growing session kept a stale snapshot")
+	}
+	exec("ROLLBACK TO snapshot; RELEASE snapshot")
+	exec("SAVEPOINT restored")
+	exec("INSERT INTO messages VALUES(8,'s',3,'assistant','tool_calls',NULL,1,0)")
+	if read(parts) == nil {
+		t.Fatal("synthetic resume marker changed the main API count")
+	}
+	exec("UPDATE messages SET timestamp=6 WHERE id=8")
+	if read(parts) != nil {
+		t.Fatal("unverified summary counted as handoff")
+	}
+	exec("ROLLBACK TO restored; RELEASE restored")
 	if read(parts[1:]) != nil {
 		t.Fatal("missing inherited execution")
 	}
@@ -356,5 +437,183 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 			t.Errorf("unsafe after %s", change)
 		}
 		exec("ROLLBACK TO changed;RELEASE changed")
+	}
+}
+
+func TestNativeCompressionIdentity(t *testing.T) {
+	db, _ := hermesPageTestDB(t,
+		"CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, parent_session_id TEXT, created_source TEXT,end_reason TEXT)",
+		"CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,message_uid TEXT,timestamp REAL,display_kind TEXT,_compressed_summary INTEGER,content TEXT)",
+		"INSERT INTO sessions VALUES ('a',100,NULL,'tui','compression'),('b',120,'a','tui','compression'),('c',140,'b','tui',NULL),('worker',111,'a','subagent',NULL)",
+		"INSERT INTO messages VALUES (1,'a','user','u',110,NULL,0,'same'),(2,'b','user','u',110,NULL,0,'same'),(3,'c','user','u',110,NULL,0,'same'),(4,'c','user','v',150,NULL,0,'same'),(5,'worker','user','w',112,NULL,0,'same')")
+	check := func(id int64, sid, uid string, ts, want int64) {
+		t.Helper()
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		m, ok, err := hermesOriginal(context.Background(), tx, LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: sid, MessageUID: uid, Timestamp: time.Unix(ts, 0)}})
+		if err != nil || ok != (want != 0) || ok && m.ID != want {
+			t.Fatal(id, m.ID, ok, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		check(2, "b", "u", 110, 1)
+		check(3, "c", "u", 110, 1)
+		check(4, "c", "v", 150, 4)
+		check(5, "worker", "w", 112, 5)
+	}
+	if _, err := db.Exec("UPDATE messages SET message_uid='replaced' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	check(3, "c", "u", 110, 0)
+}
+
+func TestAssistantCompressionBoundary(t *testing.T) {
+	db, _ := hermesPageTestDB(t,
+		"CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,message_uid TEXT,timestamp REAL,display_kind TEXT,_compressed_summary INTEGER,content TEXT,tool_name TEXT,tool_call_id TEXT)",
+		"INSERT INTO messages VALUES (1,'a','user','u',110,NULL,0,'start',NULL,NULL),(2,'a','tool','step',118,NULL,0,'','read','call'),(3,'b','assistant','summary',120.01,NULL,1,'',NULL,NULL),(4,'b','tool','step',118,NULL,0,'','read','call')")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1, SessionID: "a", Timestamp: time.Unix(110, 0)}}
+	check := func(want bool) {
+		t.Helper()
+		next, ok, e := hermesToolHandoff(context.Background(), tx, m, "b", 120, time.Unix(150, 0), nil)
+		if e != nil || ok != want || ok && next.ID != 3 {
+			t.Fatal(ok, next.ID, e)
+		}
+	}
+	check(true)
+	if _, err = tx.Exec("UPDATE messages SET tool_call_id='different' WHERE id=4"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestHermesLifecycleAndInterruptedWork(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	tx, e := db.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	exec := func(q string) {
+		t.Helper()
+		if _, e := tx.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,role,timestamp,finish_reason,display_kind,content,tool_name,tool_call_id,message_uid,compacted DEFAULT 0,_compressed_summary DEFAULT 0);
+ INSERT INTO messages(id,session_id,role,timestamp,finish_reason,display_kind,content,tool_name,tool_call_id,message_uid) VALUES
+ (1,'s','user',100,NULL,NULL,'request',NULL,NULL,'u'),
+ (2,'s','assistant',103,NULL,'failed_turn','',NULL,NULL,'a'),
+ (3,'w','user',104,NULL,NULL,'job',NULL,NULL,'x'),
+ (4,'w','assistant',108,'stop',NULL,'',NULL,NULL,'y')`)
+	ctx := context.Background()
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: 1, SessionID: "s", Timestamp: time.Unix(100, 0)}}
+	parts := func() []HermesInterval {
+		v, e := hermesParent(ctx, tx, m, time.Unix(200, 0), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return v
+	}
+	if len(parts()) != 0 {
+		t.Fatal("failed input gained execution")
+	}
+	if n := hermesWorkerLifecycle(ctx, tx, "w", 104, 108.25); n == nil || *n != 4250 {
+		t.Fatal("worker lifecycle")
+	}
+	if hermesWorkerLifecycle(ctx, tx, "w", 104, 125) != nil {
+		t.Fatal("idle lifetime charged")
+	}
+	exec("UPDATE messages SET tool_name='ask_user' WHERE id=4")
+	if hermesWorkerLifecycle(ctx, tx, "w", 104, 108.25) != nil {
+		t.Fatal("human wait charged")
+	}
+	exec(`UPDATE messages SET role='tool',tool_name='terminal',tool_call_id='call',display_kind=NULL,content='{"session_id":"proc_demo","exit_code":0,"notify_on_complete":true}' WHERE id=2;
+ INSERT INTO messages(id,session_id,role,timestamp,finish_reason,display_kind,content,message_uid) VALUES
+ (5,'s','assistant',105,'stop',NULL,'','b'),(6,'s','user',130,NULL,'process_complete','[IMPORTANT: Background process proc_demo completed normally','n'),
+ (7,'s','assistant',132,'stop',NULL,'','z'),(8,'s','user',100,NULL,NULL,'request','u')`)
+	if v := parts(); len(v) != 2 || v[0].End != 105000 || v[1].Start != 130000 || v[1].End != 132000 {
+		t.Fatal(v)
+	}
+	exec("UPDATE messages SET content='[IMPORTANT: Background process proc_other completed normally' WHERE id=6")
+	if len(parts()) != 1 {
+		t.Fatal("foreign completion reopened execution")
+	}
+	exec("UPDATE messages SET message_uid='other' WHERE id=8")
+	if len(parts()) != 0 {
+		t.Fatal("distinct request suppressed")
+	}
+}
+
+func TestHermesRepeatedSteeringOwnership(t *testing.T) {
+	db, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	tx, e := db.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	_, e = tx.Exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id DEFAULT 'x',timestamp,role,display_kind,finish_reason,tool_name,tool_call_id,content,_compressed_summary DEFAULT 0,message_uid);
+ INSERT INTO messages(id,timestamp,role,display_kind,finish_reason,tool_name,tool_call_id,content) VALUES
+ (1,10,'user',NULL,NULL,NULL,NULL,'launch'),
+ (2,11,'tool',NULL,NULL,'terminal','a','{"status":"yielded_to_background","exit_code":null,"notify_on_complete":true,"session_id":"proc_demo"}'),
+ (3,12,'user','steer',NULL,NULL,NULL,'change'),
+ (4,15,'assistant',NULL,'tool_calls',NULL,NULL,''),
+ (5,16,'tool',NULL,NULL,'read','b',''),
+ (6,18,'user','steer',NULL,NULL,NULL,'again'),
+ (7,20,'assistant',NULL,'stop',NULL,NULL,''),
+ (8,22,'user','process_complete',NULL,NULL,NULL,'[IMPORTANT: Background process proc_demo ended]'),
+ (9,24,'assistant',NULL,'stop',NULL,NULL,'')`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	end := time.Unix(30, 0)
+	read := func(id, ts int64) []HermesInterval {
+		m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{ID: id, SessionID: "x", Timestamp: time.Unix(ts, 0)}, DisplayKind: sql.NullString{String: "steer", Valid: true}}
+		parts, err := hermesParent(ctx, tx, m, end, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parts
+	}
+	if v := read(3, 12); len(v) != 1 || v[0].Start != 15000 || v[0].End != 16000 || !v[0].Partial {
+		t.Fatal(v)
+	}
+	if v := read(6, 18); len(v) > 0 {
+		t.Fatal("invented interval", v)
+	}
+	var parts []HermesInterval
+	check := func() {
+		if err := steeredProcessReceipts(ctx, tx, "x", "x", 1, 3, "first", "second", nil, end, &parts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	check()
+	if len(parts) != 1 || parts[0].Evidence != "first" || parts[0].Start != 22000 || parts[0].End != 24000 {
+		t.Fatal(parts)
+	}
+	parts = nil
+	if _, e = tx.Exec("UPDATE messages SET content='{}' WHERE id=2"); e != nil {
+		t.Fatal(e)
+	}
+	check()
+	if len(parts) != 0 {
+		t.Fatal("unproved launch", parts)
 	}
 }

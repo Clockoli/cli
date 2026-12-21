@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 
 	"io"
 	"os"
@@ -102,17 +103,24 @@ func incrementalBatchMatches(p *attributionRunPublication, index incrementalInde
 func incrementalIndexDir(root string) string { return filepath.Join(root, ".incremental-index-v1") }
 
 func incrementalPrivateDir(path string) error {
-	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+	if err := privatefs.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
 		return err
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() || privatefs.Perm(path, info)&0077 != 0 {
 		return errors.New("unsafe incremental cache directory")
 	}
 	return nil
 }
 
 func incrementalSource(p *attributionRunPublication, inventory map[string]attributionsource.Entry, hermes, sourceID string) (string, int64, string, error) {
+	if p.generic != nil {
+		src, ok := p.generic.sources[sourceID]
+		if !ok {
+			return "", 0, "", activitystore.ErrConflict
+		}
+		return src.Path, src.Cursor.SourceSize, src.Cursor.Fingerprint, nil
+	}
 	for _, e := range inventory {
 		path, typ := e.SourcePath, "jsonl"
 		if e.Agent == "hermes" {
@@ -434,7 +442,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 	}
 	dir := incrementalIndexDir(root)
 	if info, e := os.Lstat(dir); e == nil {
-		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if !info.IsDir() || privatefs.Perm(dir, info)&0077 != 0 {
 			return nil, errors.New("unsafe incremental cache directory")
 		}
 	} else if !os.IsNotExist(e) {
@@ -528,7 +536,7 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 			if !ok {
 				continue
 			}
-			if info, err := os.Lstat(old.Workspace); err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			if info, err := os.Lstat(old.Workspace); err != nil || !info.IsDir() || privatefs.Perm(old.Workspace, info)&0077 != 0 {
 				continue
 			}
 			seal, err := runPrivateJSON(filepath.Join(old.Workspace, "complete.json"))
@@ -637,7 +645,11 @@ func incrementalReuse(root string, p *attributionRunPublication, prepared Attrib
 				if err != nil || size != ev.Cursor.SourceSize || digest != p.sourceHashes[ev.SourceID] || path != entry.SourcePath {
 					continue
 				}
-				if ev.SourceID == hermesID && p.live != nil {
+				if p.generic != nil {
+					if ev.Cursor.SourceIdentity != entry.SourceIdentity || digest != entry.SourceSHA && (filepath.Ext(path) != ".jsonl" || !incrementalSourceContentStableBudget(path, entry, ev.Cursor, size, false, &prefixBudget, proofs)) {
+						continue
+					}
+				} else if ev.SourceID == hermesID && p.live != nil {
 					if !verifiedHermes[c.ID] && (replay != nil || ev.Cursor.SourceIdentity != entry.SourceIdentity) {
 						continue
 					}

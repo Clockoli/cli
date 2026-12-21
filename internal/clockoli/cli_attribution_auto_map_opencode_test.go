@@ -61,6 +61,9 @@ func TestAutomaticSourceMapOpenCodeLegacyMixedAndMissingTextFailClosed(t *testin
 	if got, err = automaticAttributionSourceMap(context.Background(), ""); err == nil || got != nil {
 		t.Fatal("mixed JSON and SQLite accepted")
 	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err = os.Remove(filepath.Join(root, "opencode.db")); err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,62 @@
+OpenClaude	specialized	pkg/ai/openclaude.go	unchanged
+GrokBot	specialized	pkg/ai/grokbot.go	unchanged
+Claude	specialized	pkg/ai/claude.go	unchanged
+Codex	specialized	pkg/ai/codex.go	unchanged
+DeepSeek	specialized	pkg/ai/deepseek.go	unchanged
+CodeBuddyCode	specialized	pkg/ai/codebuddy_code.go	unchanged
+GrokBuild	specialized	pkg/ai/grok_build.go	unchanged
+Amp	specialized	pkg/ai/amp.go	unchanged
+Continue	specialized	pkg/ai/continue.go	unchanged
+Cody	specialized	pkg/ai/cody.go	unchanged
+RooCode	specialized	pkg/ai/roo.go	unchanged
+OpenCode	specialized	pkg/ai/opencode.go	unchanged
+Copilot	specialized	pkg/ai/copilot.go	unchanged
+Cursor	specialized	pkg/ai/cursor.go	unchanged
+Windsurf	specialized	pkg/ai/windsurf.go	unchanged
+Qoder	specialized	pkg/ai/qoder.go	unchanged
+Kiro	specialized	pkg/ai/kiro.go	unchanged
+Cline	specialized	pkg/ai/cline.go	unchanged
+Gemini	specialized	pkg/ai/gemini.go	unchanged
+QwenCode	specialized	pkg/ai/qwen_code.go	unchanged
+Pi	specialized	pkg/ai/pi.go	unchanged
+Goose	specialized	pkg/ai/goose.go	unchanged
+ClineCLI	generic	pkg/ai/cline_cli.go	unchanged
+Codebuff	generic	pkg/ai/codebuff.go	unchanged
+CodeWhale	generic	pkg/ai/codewhale.go	unchanged
+Crush	generic	pkg/ai/crush.go	unchanged
+CursorAgent	generic	pkg/ai/cursor_agent.go	unchanged
+Devin	generic	pkg/ai/devin.go	unchanged
+Droid	generic	pkg/ai/droid.go	unchanged
+Forge	generic	pkg/ai/forge.go	unchanged
+Hermes	specialized	pkg/ai/hermes.go	unchanged
+IBMBob	generic	pkg/ai/ibm_bob.go	unchanged
+KiloCode	generic	pkg/ai/kilo_code.go	unchanged
+Kimi	generic	pkg/ai/kimi.go	unchanged
+KimiCode	generic	pkg/ai/kimi_code.go	unchanged
+LingTaiTUI	generic	pkg/ai/lingtai_tui.go	unchanged
+MistralVibe	generic	pkg/ai/mistral_vibe.go	unchanged
+Mux	generic	pkg/ai/mux.go	unchanged
+OMP	generic	pkg/ai/omp.go	unchanged
+OpenClaw	specialized	pkg/ai/openclaw.go	unchanged
+OpenDesign	generic	pkg/ai/open_design.go	unchanged
+QuickDesk	generic	pkg/ai/quickdesk.go	unchanged
+Warp	generic	pkg/ai/warp.go	unchanged
+ZCode	generic	pkg/ai/zcode.go	unchanged
+Zed	generic	pkg/ai/zed.go	unchanged
+Zerostack	generic	pkg/ai/zerostack.go	unchanged
+registered 46, generic 22, specialized 24
+diff pkg/ai/ai.go
+diff pkg/ai/ai_internal_test.go
+diff pkg/ai/ai_test.go
+diff pkg/ai/checkpoints_internal_test.go
+diff pkg/ai/generic_json.go
+diff pkg/ai/generic_json_internal_test.go
+diff pkg/ai/generic_provider.go
+diff pkg/ai/generic_sqlite.go
+diff pkg/ai/generic_sqlite_stub.go
+diff pkg/ai/helpers_more_internal_test.go
+diff pkg/ai/sqlite.go
+diff pkg/ai/sqlite_cursor.go
+diff pkg/ai/sqlite_internal_test.go
+diff pkg/ai/sync_lock.go
+diff pkg/ai/zcode_internal_test.go

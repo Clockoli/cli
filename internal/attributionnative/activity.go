@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/internal/attributionsource"
 	"github.com/Clockoli/cli/pkg/ai"
 	"io"
 	"os"
@@ -22,14 +23,11 @@ import (
 
 	"github.com/Clockoli/cli/internal/attributionopencode"
 	_ "modernc.org/sqlite"
+
+	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
-func frozenCutoff() time.Time { return time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC) }
-
 func effectiveCutoff(s string) (time.Time, error) {
-	if s == "" {
-		return frozenCutoff(), nil
-	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return time.Time{}, fmt.Errorf("invalid UTC millisecond cutoff %q", s)
@@ -47,7 +45,6 @@ func corpusAlias(key []byte, event string) string {
 	mac.Write([]byte("E\x00" + event))
 	return "E" + hex.EncodeToString(mac.Sum(nil))[:20]
 }
-func iso(value any) string { return isoBefore(value, frozenCutoff()) }
 func isoBefore(value any, cutoff time.Time) string {
 	var t time.Time
 	var err error
@@ -100,9 +97,6 @@ func stringValue(v any) string {
 		return ""
 	}
 	return fmt.Sprint(v)
-}
-func codexBoundaries(path, sourceID string, idKey, aliasKey []byte) (map[string]boundary, string, map[string]int, error) {
-	return codexBoundariesBefore(path, sourceID, idKey, aliasKey, frozenCutoff())
 }
 func codexBoundariesBefore(path, sourceID string, idKey, aliasKey []byte, cutoff time.Time) (map[string]boundary, string, map[string]int, error) {
 	f, err := os.Open(path)
@@ -245,6 +239,7 @@ func codexBoundariesBefore(path, sourceID string, idKey, aliasKey []byte, cutoff
 // Config names the unchanged source artifacts and the create-once output. No
 // source discovery or live collector is performed by this package.
 type Config struct {
+	Generic                                                                                               map[string]attributionsource.GenericSegment
 	Corpus, SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
 	HermesLive                                                                                            bool
 }
@@ -443,6 +438,23 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 		return result, errors.New("selected Hermes state mismatch")
 	}
 	origin := map[string]string{}
+	verified := map[string]bool{}
+	verify := func(db hermesinput.Reader, id, sid string) error {
+		var lower float64
+		if cohortStart != "" {
+			stamp, _ := effectiveCutoff(c.CohortStartUTC)
+			lower = float64(stamp.UnixMilli()) / 1000
+		}
+		proof, e := hermesinput.Deliveries(ctx, db, id, lower, float64(cutoff.UnixMilli())/1000)
+		if e != nil {
+			return e
+		}
+		for row := range proof {
+			eid := "H" + keyed(idKey, "event", "hermes", sid, fmt.Sprintf("row:%d", row))
+			verified[corpusAlias(aliasKey, eid)] = true
+		}
+		return nil
+	}
 	if len(hermesNative) != 0 {
 		state, err := readOnly(c.HermesState, immutableState && !c.HermesLive)
 		if err != nil {
@@ -470,6 +482,11 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				}
 				if e != nil {
 					return result, e
+				}
+				if kind.String == "unknown" {
+					if e = verify(tx, id, hermesNative[id]); e != nil {
+						return result, e
+					}
 				}
 				if kind.Valid {
 					origin[hermesNative[id]] = kind.String
@@ -501,6 +518,15 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				err = stateRows.Err()
 			}
 			stateRows.Close()
+			if err == nil {
+				for id, sid := range hermesNative {
+					if origin[sid] == "unknown" {
+						if err = verify(state, id, sid); err != nil {
+							return result, err
+						}
+					}
+				}
+			}
 			if err != nil {
 				return result, err
 			}
@@ -567,7 +593,7 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				counts["hermes_subagent_excluded"]++
 				continue
 			}
-			if origin[sid] != "tui" && origin[sid] != "legacy_null" {
+			if origin[sid] != "tui" && origin[sid] != "legacy_null" && !(origin[sid] == "unknown" && verified[event]) {
 				counts["hermes_nonhuman_or_unverified_excluded"]++
 				continue
 			}
@@ -578,10 +604,22 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 				continue
 			}
 		}
-		if agent != "codex" && agent != "claude" && agent != "hermes" && agent != "opencode" {
-			continue
-		}
 		b, hasBoundary := native[event]
+		if agent != "codex" && agent != "claude" && agent != "hermes" && agent != "opencode" {
+			r, ok := c.Generic[event]
+			if !ok || r.Agent != agent || !r.Allowed() || r.Source != sid || r.Stamp() != utc {
+				return result, fmt.Errorf("unverified generic source")
+			}
+			b = boundary{Start: utc, Status: "user_message_boundary_only"}
+			if r.Turn != "" {
+				b.Turn = keyed(aliasKey, "generic-turn", r.Turn)
+			}
+			if r.End.After(r.Start) {
+				b.End = r.End.UTC().Format("2006-01-02T15:04:05.000Z")
+				b.Status = "completed"
+			}
+			hasBoundary = true
+		}
 		if agent == "opencode" && !hasBoundary {
 			return result, fmt.Errorf("OpenCode native user identity mismatch")
 		}
@@ -722,3 +760,6 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	success = true
 	return result, nil
 }
+
+// ActivityAlias follows the normal native activity identity mapping.
+func ActivityAlias(key []byte, event string) string { return "A" + keyed(key, "activity", event) }

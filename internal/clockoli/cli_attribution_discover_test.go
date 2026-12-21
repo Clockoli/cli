@@ -3,6 +3,7 @@ package clockoli
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +46,7 @@ func TestAttributionDiscoverPrivateNativeManifest(t *testing.T) {
 	if err != nil || canonicalErr != nil || json.Unmarshal(data, &paths) != nil || len(paths) != 1 || paths[0] != canonical {
 		t.Fatal("private native source manifest incomplete")
 	}
-	if info, err := os.Stat(manifest); err != nil || info.Mode().Perm() != 0600 {
+	if info, err := os.Stat(manifest); err != nil || privatefs.Perm(manifest, info) != 0600 {
 		t.Fatal("source manifest not owner-only")
 	}
 	out.Reset()

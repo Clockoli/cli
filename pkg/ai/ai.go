@@ -50,7 +50,6 @@ type ParserConfig struct {
 	FallbackUserAgent string
 	UserAgents        map[string]string
 	ProjectInfo       ProjectInfo
-	fullTranscript    bool // Local snapshots must include old sessions in large Claude logs.
 	checkpoint        *parserCheckpoint
 	sqliteAfter       time.Time // SQLite cursors use the global cutoff, not file discovery.
 }

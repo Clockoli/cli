@@ -11,6 +11,7 @@ import (
 	"time"
 )
 
+var storageSlug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}$`)
 var actionRunPath = regexp.MustCompile(`^https://github\.com/([a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99})/actions/runs/([1-9][0-9]{0,18})(/job/[1-9][0-9]{0,18})?/?$`)
 var gitObject = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
@@ -45,7 +46,14 @@ func actionProof(body []byte, repo, id, task string) string {
 
 // Only the scheduled path with an authenticated snapshot supplies this
 // callback. No token is accessed by Clockoli. No run data goes to inference.
-func githubRunLookup(ctx context.Context, login string) func(string, string) string {
+func githubRunLookup(ctx context.Context, login, destination string) func(string, string) string {
+	// The existing numeric bridge scope has no authenticated slug. Never
+	// guess from login, branch, task text or a run URL. No remote discovery.
+	storage, _, _ := strings.Cut(strings.TrimPrefix(destination, "github:"), ":")
+	if !strings.HasPrefix(destination, "github:") || !storageSlug.MatchString(storage) {
+		return nil
+	}
+
 	checked, authorized := false, false
 	remaining := 4
 	read := func(path string) []byte {
@@ -69,7 +77,7 @@ func githubRunLookup(ctx context.Context, login string) func(string, string) str
 	}
 	return func(run, pr string) string {
 		m := actionRunPath.FindStringSubmatch(run)
-		if m == nil || remaining <= 0 || strings.EqualFold(m[1], "manticoresoftware/clockoli-data") || !strings.HasPrefix(strings.ToLower(pr), "https://github.com/"+strings.ToLower(m[1])+"/pull/") {
+		if m == nil || remaining <= 0 || strings.EqualFold(m[1], storage) || !strings.HasPrefix(strings.ToLower(pr), "https://github.com/"+strings.ToLower(m[1])+"/pull/") {
 			return ""
 		}
 		if !checked {

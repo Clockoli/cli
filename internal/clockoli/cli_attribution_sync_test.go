@@ -3,11 +3,13 @@ package clockoli
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Clockoli/cli/internal/clockolitime"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -96,7 +98,9 @@ func TestAutomaticSyncCodexOnlyDefersOtherSources(t *testing.T) {
 func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
 	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
@@ -125,7 +129,9 @@ func TestAttributionSyncFirstRunRequiresConsentWithoutReadingHistory(t *testing.
 func TestAttributionSyncHistoryOnlyConsentDoesNotAuthorizeInference(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	consentPath, err := attributionConsentPath()
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +182,9 @@ func TestAttributionUserCommandsAppearInHelp(t *testing.T) {
 func TestAttributionSyncRejectsSymlinkedClockoliAncestor(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
 	t.Setenv("HERMES_HOME", filepath.Join(home, "absent-hermes"))
@@ -211,7 +219,9 @@ func TestAttributionSyncRejectsSymlinkedClockoliAncestor(t *testing.T) {
 func TestAttributionPreviewAndUsageNoArgumentDefaults(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	for _, command := range []string{"preview", "usage"} {
 		var out, diag bytes.Buffer
 		if code := Run([]string{"attribution", command}, &out, &diag); code != 0 {
@@ -227,9 +237,23 @@ func TestAttributionPreviewAndUsageNoArgumentDefaults(t *testing.T) {
 }
 
 func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testing.T) {
-	home := t.TempDir()
+	// No extension answers either request in this isolated profile. Use the
+	// missing-bridge fixture deadline while still exercising both handshakes.
+	previous := attributionBridgeWait
+	attributionBridgeWait = 100 * time.Millisecond
+	t.Cleanup(func() { attributionBridgeWait = previous })
+	t.Setenv("CLOCKOLI_BRIDGE_DIR", "")
+	if err := os.Unsetenv("CLOCKOLI_BRIDGE_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "absent-codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "absent-claude"))
@@ -256,17 +280,24 @@ func TestAttributionSyncConsentInitializesPrivateDefaultsAndReusesKeys(t *testin
 			Histories         []string `json:"histories"`
 			InferenceProvider string   `json:"inference_provider"`
 		}
-		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "partial" || report.InferenceProvider != "codex" || strings.Join(report.Histories, ",") != "codex,claude,hermes,opencode" {
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.State != "partial" || report.Reason != "time_snapshot_unavailable" || report.InferenceProvider != "codex" || strings.Join(report.Histories, ",") != "codex,claude,hermes,opencode" {
 			t.Fatalf("pass %d: report=%q err=%v", pass, out.String(), err)
+		}
+		base, err := os.UserConfigDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(filepath.Join(base, "clockoli", "bridge", "request.json")); err != nil {
+			t.Fatalf("pass %d: missing private bridge request: %v", pass, err)
 		}
 		for _, name := range []string{"history-inference-consent-v2.json", "identity.key", "alias.key", "activity.sqlite"} {
 			info, err := os.Lstat(filepath.Join(root, name))
-			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+			if err != nil || !info.Mode().IsRegular() || privatefs.Perm(filepath.Join(root, name), info) != 0600 {
 				t.Fatalf("pass %d: private %s unavailable", pass, name)
 			}
 		}
 		info, err := os.Lstat(filepath.Join(root, "cache"))
-		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		if err != nil || !info.IsDir() || privatefs.Perm(filepath.Join(root, "cache"), info) != 0700 {
 			t.Fatalf("pass %d: private cache unavailable", pass)
 		}
 		key, err := os.ReadFile(filepath.Join(root, "alias.key"))

@@ -35,7 +35,7 @@ func TestShortHTTPTaskURLDoesNotAssumeGitHubPath(t *testing.T) {
 	if err := os.WriteFile(graph, []byte(`{"nodes":[],"edges":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(Inputs{ActivityDB: activity, Manifest: manifest, Graph: graph}, filepath.Join(root, "output")); err != nil {
+	if err := Run(Inputs{CohortStartUTC: "2026-11-17T00:00:00Z", CutoffUTC: "2026-12-02T00:00:00Z", ActivityDB: activity, Manifest: manifest, Graph: graph}, filepath.Join(root, "output")); err != nil {
 		t.Fatalf("short HTTP task URL rejected: %v", err)
 	}
 }

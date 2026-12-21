@@ -356,7 +356,7 @@ func TestCodexTextRejectsChangedPathAndCopiedContinuation(t *testing.T) {
 		if writeErr := os.WriteFile(alternate, b, 0600); writeErr != nil {
 			return result, writeErr
 		}
-		if renameErr := os.Rename(alternate, p); renameErr != nil {
+		if renameErr := replacePinnedFixture(alternate, p); renameErr != nil {
 			return result, renameErr
 		}
 		return result, err

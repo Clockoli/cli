@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIdentityAndSanitization(t *testing.T) {
@@ -50,3 +51,5 @@ func TestRussianPasswordSource(t *testing.T) {
 		t.Fatal("password not safely removed at source")
 	}
 }
+
+func stamp(v any) string { return stampBefore(v, time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)) }

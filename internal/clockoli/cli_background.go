@@ -8,9 +8,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -25,7 +27,7 @@ import (
 )
 
 const dailyLabel = "com.clockoli.attribution"
-const defaults = "Usage: clockoli attribution background enable [--collect-every 1m] [--match-every 3m] | disable | status"
+const defaults = "Usage: clockoli attribution background enable [--collect-every 3m] [--match-every 30m] [--context-depth 2] [--review-after 72h] | disable | status"
 
 // Only timestamps, a closed set of states and scope travel through the
 // calendar folder. Never write errors, command lines or native identities.
@@ -41,6 +43,7 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
+	Engine          string          `json:"engine,omitempty"`
 	EvidenceVersion int             `json:"evidence_version,omitempty"`
 	Buffered        map[string]bool `json:"collected_while_busy,omitempty"`
 	Recent          bool            `json:"recent_peers,omitempty"`
@@ -63,8 +66,11 @@ type dailyRun struct {
 	CompletionSince int64                 `json:"completion_since_ms,omitempty"`
 	ScheduledMatch  int64                 `json:"match_started_ms,omitempty"`
 	Retry           bool                  `json:"retry"`
+	PublishPending  bool                  `json:"publish_pending,omitempty"`
 	root            string
 	interval        time.Duration
+	contextDepth    int
+	reviewAfter     time.Duration
 }
 
 // Upgrade existing linked turns once under the sync lock. Re-read only
@@ -126,7 +132,7 @@ func (d *dailyRun) read() error {
 	if os.IsNotExist(e) {
 		return nil
 	}
-	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
+	if e != nil || !info.Mode().IsRegular() || privatefs.Perm(p, info) != 0600 || info.Size() > 4096 {
 		return errors.New("invalid progress")
 	}
 	raw, e := os.ReadFile(p)
@@ -153,7 +159,7 @@ func (d *dailyRun) persist() error {
 	if e != nil {
 		return e
 	}
-	if e = os.Rename(f.Name(), filepath.Join(d.root, "background.json")); e != nil {
+	if e = privatefs.Replace(f.Name(), filepath.Join(d.root, "background.json")); e != nil {
 		return e
 	}
 	if d.Repo != 0 {
@@ -173,11 +179,15 @@ func (d *dailyRun) stage(phase string) {
 	_ = d.persist()
 }
 
-func backgroundPlist(binary, bridge, path string, collect, match time.Duration) string {
+func backgroundPlist(binary, bridge, path string, collect, match time.Duration, extra ...string) string {
 	esc := func(v string) string { var b bytes.Buffer; _ = xml.EscapeText(&b, []byte(v)); return b.String() }
 	env := ""
 	if bridge != "" {
 		env = "<key>CLOCKOLI_BRIDGE_DIR</key><string>" + esc(bridge) + "</string>"
+	}
+	var args strings.Builder
+	for _, entry := range extra {
+		args.WriteString("<string>" + esc(entry) + "</string>\n")
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -186,6 +196,7 @@ func backgroundPlist(binary, bridge, path string, collect, match time.Duration) 
 <key>ProgramArguments</key><array>
 <string>%s</string><string>attribution</string><string>background</string><string>tick</string>
 <string>--match-every</string><string>%s</string>
+%s
 </array>
 <key>EnvironmentVariables</key><dict><key>PATH</key><string>%s</string>%s</dict>
 <key>RunAtLoad</key><true/>
@@ -193,7 +204,7 @@ func backgroundPlist(binary, bridge, path string, collect, match time.Duration) 
 <key>ProcessType</key><string>Background</string>
 <key>Umask</key><integer>63</integer>
 </dict></plist>
-`, dailyLabel, esc(filepath.Dir(binary)), esc(binary), match, esc(path), env, int(collect.Seconds()))
+`, dailyLabel, esc(pathpkg.Dir(binary)), esc(binary), match, args.String(), esc(path), env, int(collect.Seconds()))
 }
 
 func runBackground(args []string, out, diag io.Writer) int {
@@ -203,9 +214,30 @@ func runBackground(args []string, out, diag io.Writer) int {
 	}
 	flags := flag.NewFlagSet("background", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	collect := flags.Duration("collect-every", time.Minute, "")
-	match := flags.Duration("match-every", 3*time.Minute, "")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") {
+	collect := flags.Duration("collect-every", 3*time.Minute, "")
+	match := flags.Duration("match-every", 30*time.Minute, "")
+	depth := flags.Int("context-depth", 2, "")
+	review := flags.Duration("review-after", 72*time.Hour, "")
+	arguments := args[1:]
+	// Existing launchd jobs can still carry the former opt-in argument. A
+	// timer wake accepts it once as a compatibility marker; new jobs never
+	// emit it, and interactive commands do not expose an algorithm selector.
+	if args[0] == "tick" {
+		clean := make([]string, 0, len(arguments))
+		for _, arg := range arguments {
+			if arg == "--strategy-d" || arg == "--strategy-d=true" {
+				fmt.Fprintln(diag, "Legacy background job detected; disable and enable it when convenient to update its launchd arguments")
+				continue
+			}
+			clean = append(clean, arg)
+		}
+		arguments = clean
+	}
+	if flags.Parse(arguments) != nil {
+		fmt.Fprintln(diag, defaults)
+		return 2
+	}
+	if flags.NArg() != 0 || *collect < time.Minute || *collect > time.Hour || *match < time.Minute || *match > 24*time.Hour || (*collect > *match && args[0] == "enable") || (flags.NFlag() > 0 && args[0] != "enable" && args[0] != "tick") || *depth < 0 || *depth > 1000 || *review < time.Hour || *review > 30*24*time.Hour {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
@@ -220,7 +252,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 	}
 	file := filepath.Join(home, "Library", "LaunchAgents", dailyLabel+".plist")
 	domain := "gui/" + strconv.Itoa(os.Getuid())
-	r := dailyRun{root: root, interval: *match}
+	r := dailyRun{root: root, interval: *match, contextDepth: *depth, reviewAfter: *review}
 	switch args[0] {
 	case "status":
 		if r.read() != nil {
@@ -281,8 +313,15 @@ func runBackground(args []string, out, diag io.Writer) int {
 			return 1
 		}
 		path := strings.Join([]string{filepath.Dir(provider), "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, ":")
-		body := backgroundPlist(binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, *collect, *match)
-		if os.MkdirAll(filepath.Dir(file), 0700) != nil {
+		var extra []string
+		if *depth != 2 {
+			extra = append(extra, "--context-depth", strconv.Itoa(*depth))
+		}
+		if *review != 72*time.Hour {
+			extra = append(extra, "--review-after", review.String())
+		}
+		body := backgroundPlist(binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, *collect, *match, extra...)
+		if privatefs.MkdirAll(filepath.Dir(file), 0700) != nil {
 			return 1
 		}
 		f, e := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -323,7 +362,7 @@ func (d *dailyRun) runGroups(selected map[string]bool, missing int, run func(str
 	d.Cases, d.Published, d.Withheld = 0, 0, 0
 	d.Partial = missing > 0
 	ok := false
-	for _, agent := range []string{"codex", "hermes", "claude", "opencode"} {
+	for _, agent := range []string{"codex", "hermes", "claude", "opencode", "generic"} {
 		if !selected[agent] {
 			continue
 		}

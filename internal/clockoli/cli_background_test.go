@@ -71,7 +71,7 @@ func TestBackgroundPlistIsExplicitAndEscaped(t *testing.T) {
 
 func TestBackgroundWaitsForChromeAndKeepsCollection(t *testing.T) {
 	home := t.TempDir()
-	for key, sub := range map[string]string{"HOME": "", "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data", "CODEX_HOME": "codex", "CLAUDE_CONFIG_DIR": "claude", "HERMES_HOME": "hermes", "OPENCODE_HOME": "opencode", "CLOCKOLI_BRIDGE_DIR": "absent/bridge"} {
+	for key, sub := range map[string]string{"HOME": "", "USERPROFILE": "", "APPDATA": "config", "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data", "CODEX_HOME": "codex", "CLAUDE_CONFIG_DIR": "claude", "HERMES_HOME": "hermes", "OPENCODE_HOME": "opencode", "CLOCKOLI_BRIDGE_DIR": "absent/bridge"} {
 		t.Setenv(key, filepath.Join(home, sub))
 	}
 	consent, _ := attributionConsentPath()
@@ -149,7 +149,9 @@ func TestBackgroundGroupsPartitionAllEligibleAgents(t *testing.T) {
 func TestDailyCatchUpAfterBrowserWait(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "claude"))
 	consent, _ := attributionConsentPath()

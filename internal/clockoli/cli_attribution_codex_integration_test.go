@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -78,7 +79,21 @@ func TestReconcileCodexSubprocessCacheAndUsage(t *testing.T) {
 	stdin := filepath.Join(private, "stdin")
 	exe := filepath.Join(private, "codex")
 	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncat > %q\nprintf '%%s\\n' '{\"type\":\"thread.started\"}' '{\"type\":\"turn.started\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"selections\\\":[],\\\"decision\\\":\\\"no_task\\\"}\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}'\n", invoked, stdin)
-	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
+	if runtime.GOOS == "windows" {
+		// Reuse this test binary as a native executable with an isolated stdin.
+		exe = filepath.Join(private, "synthetic-codex.exe")
+		current, e := os.Executable()
+		if e != nil {
+			t.Fatal(e)
+		}
+		data, e := os.ReadFile(current)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(exe, data, 0700); e != nil {
+			t.Fatal(e)
+		}
+	} else if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	allowlist := filepath.Join(private, "authorized.json")

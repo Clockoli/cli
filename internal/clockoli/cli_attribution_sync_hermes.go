@@ -7,11 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/Clockoli/cli/internal/activitycollect"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -77,12 +80,20 @@ func hermesInputPhysicalStamp(path string) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	for _, file := range state {
+	for i, file := range state {
 		if !file.exists {
 			fmt.Fprint(h, "absent;")
 			continue
 		}
 		fmt.Fprintf(h, "%d:%d;", file.info.Size(), file.info.ModTime().UnixNano())
+		if runtime.GOOS == "windows" {
+			v, ok := activitycollect.PhysicalFileVersion(path + [...]string{"", "-wal", "-journal"}[i])
+			if !ok {
+				return "", errAutomaticHermesSeal
+			}
+			fmt.Fprint(h, v)
+			continue
+		}
 		v := reflect.ValueOf(file.info.Sys())
 		if v.Kind() == reflect.Pointer && !v.IsNil() {
 			v = v.Elem()
@@ -135,7 +146,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 		return "", errAutomaticHermesSeal
 	}
 	dir, err := os.Lstat(root)
-	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0700 {
+	if err != nil || !dir.IsDir() || privatefs.Perm(root, dir) != 0700 {
 		return "", errAutomaticHermesSeal
 	}
 	temp, err := os.CreateTemp(root, ".hermes-snapshot-*")
@@ -153,7 +164,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	if err = os.Remove(tempPath); err != nil {
 		return "", errAutomaticHermesSeal
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}
+	u := url.URL{Scheme: "file", Path: sqliteURIPath(path), RawQuery: "mode=ro"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return "", errAutomaticHermesSeal
@@ -237,7 +248,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	if err = os.Chmod(tempPath, 0600); err != nil {
 		return "", errAutomaticHermesSeal
 	}
-	f, err := os.Open(tempPath)
+	f, err := os.OpenFile(tempPath, os.O_RDWR, 0)
 	if err != nil {
 		return "", errAutomaticHermesSeal
 	}
@@ -258,7 +269,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 	}
 	if err != nil { // Existing digest: revalidate content, ownership and sidecars.
 		existing, e := os.Lstat(destination)
-		if e != nil || !existing.Mode().IsRegular() || existing.Mode().Perm() != 0600 || existing.Size() != n || ai.CheckHermesSourceSealed(destination) != nil {
+		if e != nil || !existing.Mode().IsRegular() || privatefs.Perm(destination, existing) != 0600 || existing.Size() != n || ai.CheckHermesSourceSealed(destination) != nil {
 			return "", errAutomaticHermesSeal
 		}
 		r, e := os.Open(destination)
@@ -276,7 +287,7 @@ func automaticSealedHermesState(parent context.Context, root string, sources []a
 		if e != nil {
 			return "", errAutomaticHermesSeal
 		}
-		e = d.Sync()
+		e = privatefs.SyncDirectory(d)
 		_ = d.Close()
 		if e != nil {
 			_ = os.Remove(destination)

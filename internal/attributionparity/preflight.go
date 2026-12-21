@@ -16,10 +16,13 @@ var refClause = regexp.MustCompile(`(?i)\b(?:please|read|review|fix|implement|wo
 var related = regexp.MustCompile(`(?i)\b(?:depends? on|dependency|related|see also|compare|similar to|linked to|blocks?)\b|(?:зависит|связан|похож|сравни)`)
 var review = regexp.MustCompile(`(?i)\b(?:review|audit|evaluate|read|look at|check)\b|(?:почитай|посмотри|изучи|проверь|оцен[иь]|подтверди)`)
 var synthetic = regexp.MustCompile(`(?i)^\s*(?:\[IMPORTANT:|\[INTERNAL NOTIFICATION|\[ASYNC DELEGATION|\[CONTEXT COMPACTION|\[System:|#\s*AGENTS\.md instructions|Write a Git commit message for the supplied changes\.)`)
-var machine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:|\+\s+(?:export|token=|source=|set\s+-)|Waiting for the cluster test|\{\s*"(?:card|data|results)"\s*:)`)
-var generalMachine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\S+\s+\[?(?:DEBUG|INFO|WARN|ERROR|TRACE)\b|\+\s+(?:export|token=|source=|set\s+-)|Waiting for the cluster test|\{\s*"(?:card|data|results)"\s*:)`)
+var machine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:|\+\s+(?:export|token=|source=|set\s+-)|\{\s*"(?:card|data|results)"\s*:)`)
+var generalMachine = regexp.MustCompile(`(?i)^\s*(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\S+\s+\[?(?:DEBUG|INFO|WARN|ERROR|TRACE)\b|\+\s+(?:export|token=|source=|set\s+-)|\{\s*"(?:card|data|results)"\s*:)`)
 var localPath = regexp.MustCompile(`(?i)(?:file://)?/(?:Users|home|private|var|tmp|opt|root|Volumes)/(?:[^\s,;"<>\]\)]+)`)
-var privateRepo = regexp.MustCompile(`(?i)\bmanticoresoftware/clockoli-data\b`)
+
+// The sealed transport exposes a numeric storage ID, not its slug.
+// Do not disclose any unverified owner/repository pair in free text.
+var privateRepo = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+(?:/[a-z0-9_.-]+)*`)
 var recognizableSecret = regexp.MustCompile(`(?i)(?:\bauthorization:\s*bearer\s+|\b(?:api[_-]?key|access[_-]?token|secret|password|token)["']?\s*[:=]\s*)(?:"[^"]*"?|'[^']*'?|[^\s,;"<>]+)|\b(?:gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{16,})\b`)
 var wireLink = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
 var wireEmail = regexp.MustCompile(`(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
@@ -47,10 +50,10 @@ func russianContinuation(text string) bool {
 }
 
 func scrub(s string) string {
-	return localPath.ReplaceAllString(privateRepo.ReplaceAllString(s, "[private repository omitted]"), "[private_path omitted]")
+	return privateRepo.ReplaceAllString(localPath.ReplaceAllString(s, "[private_path omitted]"), "[private repository omitted]")
 }
 func scrubGeneral(s string) string {
-	s = attributionprivacy.RedactPassword(s)
+	s = wireLink.ReplaceAllString(attributionprivacy.RedactPassword(s), "[link omitted]")
 	return wireEmail.ReplaceAllString(wireLink.ReplaceAllString(recognizableSecret.ReplaceAllString(scrub(s), "[credential omitted]"), "[link omitted]"), "[email omitted]")
 }
 
@@ -255,7 +258,7 @@ func batchMetadata(catalog, relationships, cases []any, traceOffers ...map[strin
 	return tasks, edges
 }
 
-const GeneralLexicalPolicy = "general-lexical-v7"
+const GeneralLexicalPolicy = "general-lexical-v8"
 
 func preflight(db *sql.DB, retr map[string]any, graphPath string) (map[string]any, map[string]any, error) {
 	return preflightWithPolicy(db, retr, graphPath, "")
@@ -268,22 +271,15 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 	// Retrieval is cohort-bounded, but predecessor lookup must use the same
 	// bounds even when a reused activity index contains older session rows.
 	bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string)
-	_, start, e := cohortBound(bounds[0], frozenCohortStart)
+	_, start, e := cohortBound(bounds[0])
 	if e != nil {
 		return nil, nil, e
 	}
-	_, cutoff, e := cohortBound(bounds[1], frozenCutoff)
+	_, cutoff, e := cohortBound(bounds[1])
 	if e != nil {
 		return nil, nil, e
 	}
 	queryStart, queryCutoff := start.UTC().Format("2006-01-02T15:04:05.000Z"), cutoff.UTC().Format("2006-01-02T15:04:05.000Z")
-	// Retrieval keeps the frozen defaults literal for parity.
-	if bounds[0] == frozenCohortStart {
-		queryStart = frozenCohortStart
-	}
-	if bounds[1] == frozenCutoff {
-		queryCutoff = frozenCutoff
-	}
 	records, e := readActivities(db, true, queryStart, queryCutoff)
 	if e != nil {
 		return nil, nil, e
@@ -307,7 +303,7 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 		parts := strings.Split(url, "/")
 		project := ""
 		if len(parts) >= 5 {
-			project = strings.TrimSuffix(strings.ToLower(parts[4]), "-issues")
+			project = strings.ToLower(parts[4])
 		}
 		title := info["title"].(string)
 		for _, a := range info["offers"].(map[string][]string)["200"] {
@@ -391,7 +387,20 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			verifiedActionOffers(records, offers, tasks, history[0])
 		}
 		pruned["no_authorized_work_context"] += admitWork(records, offers, tasks, continuations)
+		if len(history) == 1 && len(history[0].GenericPrevious) > 0 {
+			genericAdjacent(history[0].GenericPrevious, records, offers, tasks, rankMaps, continuations)
+		}
 		boundGeneralOffers(offers)
+		if len(history) == 1 && history[0].Active {
+			var veto *regexp.Regexp
+			if history[0].Veto != "" {
+				veto, e = regexp.Compile(history[0].Veto)
+				if e != nil {
+					return nil, nil, fmt.Errorf("invalid active exclusion")
+				}
+			}
+			activeOffers(records, offers, tasks, continuations, history[0].catalog, start, cutoff, veto)
+		}
 		if len(history) == 1 && history[0].DirectOnly {
 			for alias, options := range offers {
 				for _, option := range options {
@@ -547,16 +556,17 @@ func preflightWithPolicy(db *sql.DB, retr map[string]any, graphPath, policy stri
 			}
 		}
 	}
-	trace := map[string]any{"version": 4, "deterministic": deterministic, "offers": offers, "privacy_gate_exclusions": pruned, "counts": counts, "policy": "Fixed Nov17-Dec2 activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"}
-	if bounds := retr["policy"].(map[string]any)["activity_cohort_utc"].([]string); bounds[0] != frozenCohortStart || bounds[1] != frozenCutoff {
-		trace["policy"] = "Caller-bounded activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"
-	}
+	trace := map[string]any{"version": 4, "deterministic": deterministic, "offers": offers, "privacy_gate_exclusions": pruned, "counts": counts, "policy": "Caller-bounded activity cohort; 200 retrieved candidates per task; exact instruction or task-relevant context; repository mismatch may pass with strong task evidence; synthetic/log-only content withheld; deterministic task pair omitted from model options"}
 	if policy == GeneralLexicalPolicy {
 		trace["policy"] = GeneralLexicalPolicy
 		trace["candidate_budget_per_activity"] = 4
 	}
 	catalog, relationships = batchMetadata(catalog, relationships, cases, offers)
-	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": instruction}, trace, nil
+	prompt := instruction
+	if len(history) == 1 && history[0].Active {
+		prompt += " Active project options are possibilities only. Decide each request independently. Earlier context does not imply task ownership. Abstain if uncertain."
+	}
+	return map[string]any{"version": 4, "task_catalog": catalog, "task_relationships": relationships, "cases": cases, "instruction": prompt}, trace, nil
 }
 
 // Keep deterministic references while bounding uncertain offers before the

@@ -15,6 +15,7 @@ func TestCollectAllReconcilesEmptyHarnessAlongsidePresentSource(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "absent-claude"))
 	hermesHome := filepath.Join(root, "hermes")
 	t.Setenv("HERMES_HOME", hermesHome)

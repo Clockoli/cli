@@ -2,7 +2,19 @@
 
 Local-first AI agent activity collector for Clockoli. GitHub remains the storage and synchronization backend; no Clockoli-hosted backend is required.
 
-The experimental [generic agent preview](docs/generic-agent-events.md) reads local agent events on demand. Use `go run . scan-generic --list` to list its parsers without scanning any histories.
+[WakaTime parser reuse and explicit source enrollment](docs/native-generic/phase5/README.md)
+
+## Ordinary local attribution
+
+Connect the private Clockoli bridge folder in the browser extension, then run:
+
+```sh
+clockoli attribution sync --consent-history
+clockoli attribution background enable
+clockoli attribution background status
+```
+
+The first command grants local history collection and inference consent and performs the same session-based matching used by the background job. By default, the job collects every 3 minutes and matches every 30 minutes when work is due. `clockoli attribution background disable` stops the job. An existing launchd job keeps its configured intervals until disabled and enabled again; old jobs with an algorithm flag continue to tick with a migration warning. Historical experiment replay is available through `clockoli attribution replay`. The installed CLI and scheduler are not changed merely by building this branch.
 
 ## Bootstrap
 

@@ -28,11 +28,16 @@ const (
 )
 
 type Record struct {
+	KnownMS                                              int64  `json:"-"`
+	WorkDescription                                      string `json:"-"`
 	ID, ActorKind, ActorID, TaskKind, TaskID, URL, Title string
 	Description                                          string `json:"-"` // Local matching context only; never exported.
 	StartUTC, EndUTC                                     time.Time
 	running                                              bool
 }
+
+func (r Record) IsRunning() bool { return r.running }
+
 type AttributionSnapshot struct {
 	Completeness Completeness
 	Records      []Record
@@ -369,7 +374,8 @@ func parseAttributionRecord(line []byte, month, user string) (Record, error) {
 	if e != nil || updated.Before(created) {
 		return Record{}, errors.New("invalid lifecycle")
 	}
-	return Record{ID: id, ActorKind: ak, ActorID: aid, TaskKind: tk, TaskID: tid, URL: taskURL, Title: title, Description: desc, StartUTC: start, EndUTC: end, running: state == "running"}, nil
+	workDescription, _ := item["description"].(string)
+	return Record{KnownMS: max(created.UnixMilli(), updated.UnixMilli(), end.UnixMilli()), WorkDescription: workDescription, ID: id, ActorKind: ak, ActorID: aid, TaskKind: tk, TaskID: tid, URL: taskURL, Title: title, Description: desc, StartUTC: start, EndUTC: end, running: state == "running"}, nil
 }
 
 // checkedChild opens a previously inspected directory from its parent's stable

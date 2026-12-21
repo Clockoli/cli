@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"net/url"
 	"os"
@@ -34,7 +35,7 @@ func readRequestIndex(ctx context.Context, root string) (requestIndex, error) {
 	if err := ai.CheckHermesSourceSealed(path); err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "immutable=1&mode=ro"}
+	u := url.URL{Scheme: "file", Path: sqliteURIPath(path), RawQuery: "immutable=1&mode=ro"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err
@@ -134,7 +135,7 @@ func readTaskProof(root string) (p taskProjectionProof) {
 	// in the header, before the large task list.
 	path := filepath.Join(root, "port", "batch", "retrieval-frozen-v2.json")
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info)&0077 != 0 {
 		return taskProjectionProof{}
 	}
 	f, err := os.Open(path)
@@ -193,7 +194,7 @@ type stableReplay struct {
 }
 
 func (p *attributionRunPublication) newReplay(ctx context.Context, prepared AttributionRunPrepared) *stableReplay {
-	if operation != nil && operation.Direct || !p.automatic || p.input.AlgorithmVersion != generalLexicalAlgorithmVersion || p.model == "synthetic-test" {
+	if operation != nil && operation.Direct || !p.automatic || (p.input.AlgorithmVersion != generalLexicalAlgorithmVersion && p.input.AlgorithmVersion != activePolicy) || p.model == "synthetic-test" {
 		return nil
 	}
 	current, err := readRequestIndex(ctx, prepared.Workspace)

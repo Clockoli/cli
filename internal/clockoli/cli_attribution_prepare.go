@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"net/url"
 	"os"
@@ -89,7 +90,7 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		return 2
 	}
 	parent, err := os.Lstat(filepath.Dir(*output))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+	if err != nil || !parent.IsDir() || privatefs.Perm(filepath.Dir(*output), parent)&0077 != 0 {
 		fmt.Fprintln(stderr, "Port-prepare requires an existing owner-only output parent")
 		return 2
 	}
@@ -136,7 +137,7 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 		current, err := sealedHermesDigest(*state)
 		return err == nil && current == initial
 	}
-	if err := os.Mkdir(*output, 0700); err != nil {
+	if err := privatefs.Mkdir(*output, 0700); err != nil {
 		fmt.Fprintln(stderr, "Unable to create private port output")
 		return 1
 	}
@@ -203,7 +204,7 @@ func runAttributionPortPrepareScoped(args []string, stdout, stderr io.Writer, au
 			fmt.Fprintln(stderr, "Invalid native activity cohort")
 			return 1
 		}
-		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: activity, RawQuery: "mode=ro"}).String())
+		db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: sqliteURIPath(activity), RawQuery: "mode=ro"}).String())
 		if err != nil {
 			return 1
 		}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,7 +66,7 @@ func TestAutomaticHermesSealsCommittedWALAndStableDigest(t *testing.T) {
 	assertSealed := func(path string, rows int) {
 		t.Helper()
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 {
 			t.Fatal("unsafe seal")
 		}
 		if err := ai.CheckHermesSourceSealed(path); err != nil {

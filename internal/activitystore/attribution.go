@@ -198,7 +198,7 @@ func (s *Store) ReplaceIndexedActivities(ctx context.Context, sourceID string, e
 	if _, err = tx.ExecContext(ctx, `DELETE FROM reconciliation_decisions AS d
         WHERE d.source_id=?1 AND NOT EXISTS(
           SELECT 1 FROM sources s JOIN codex_append_proofs proof ON proof.decision_id=d.id
-          WHERE ?2=0 AND s.source_id=d.source_id AND s.harness='codex' AND s.type='jsonl'
+          WHERE ?2=0 AND s.source_id=d.source_id AND s.harness IN ('codex','claude') AND s.type='jsonl'
           AND s.generation=d.source_generation AND s.source_identity=d.source_identity
           AND s.status='complete' AND s.offset=s.source_size AND s.offset>d.source_size
           AND proof.fingerprint=s.fingerprint AND proof.size=s.offset)`, sourceID, count); err != nil {

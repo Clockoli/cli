@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -117,6 +118,9 @@ func runAttribution(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Attribution requires a subcommand")
 		return 2
 	}
+	if args[1] == "replay" {
+		return runAttributionReplay(args[2:], stdout, stderr)
+	}
 	if args[1] == "run" {
 		return runAttributionRun(args[2:], stdout, stderr)
 	}
@@ -186,7 +190,7 @@ func runAttributionInit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	parent, err := os.Lstat(filepath.Dir(*db))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+	if err != nil || !parent.IsDir() || privatefs.Perm(filepath.Dir(*db), parent)&0077 != 0 {
 		fmt.Fprintln(stderr, "Init requires an existing owner-only directory")
 		return 2
 	}

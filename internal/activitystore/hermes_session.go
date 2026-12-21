@@ -11,21 +11,27 @@ import (
 // A proof references an existing physical session counter, never a copy.
 // Resolve every dependency against live, authorized links on each read.
 type HermesSessionProof struct {
-	Session  string
-	ClosedMS int64
-	Evidence []string
-	Proof    *HermesProof
+	SnapshotMS      int64
+	CompressionOnly bool
+	Session         string
+	ClosedMS        int64
+	Evidence        []string
+	Proof           *HermesProof
 }
 
 func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation int64, requests map[string]string, sessions []HermesSessionProof) error {
-	seen := map[string]bool{}
-	for _, sid := range requests {
-		if seen[sid] {
-			continue
+	// A compressed physical session may have no local observation. Refresh
+	// its proof when its real owner is reconciled in this generation.
+	if len(requests) > 0 {
+		keys, err := json.Marshal(requests)
+		if err != nil {
+			return err
 		}
-		seen[sid] = true
-		if _, e := tx.ExecContext(ctx, `DELETE FROM hermes_session_proofs WHERE usage_id IN
- (SELECT id FROM usage_events WHERE source_id=? AND session_id=?)`, id, sid); e != nil {
+		if _, e := tx.ExecContext(ctx, `WITH refreshed AS (SELECT key AS ev,value AS sid FROM json_each(?1))
+ DELETE FROM hermes_session_proofs WHERE usage_id IN (
+ SELECT u.id FROM usage_events u JOIN hermes_session_proofs p ON p.usage_id=u.id
+ WHERE u.source_id=?2 AND (u.session_id IN (SELECT sid FROM refreshed)
+ OR EXISTS(SELECT 1 FROM json_each(p.evidence) dep WHERE dep.value IN (SELECT ev FROM refreshed))))`, string(keys), id); e != nil {
 			return e
 		}
 	}
@@ -37,7 +43,27 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
 			}
 			local = local || requests[ev] == v.Session
 		}
-		if !local || v.ClosedMS <= 0 || v.Proof == nil {
+		deps, e := json.Marshal(v.Evidence)
+		if e != nil {
+			return e
+		}
+		if !local && v.CompressionOnly && len(v.Evidence) > 0 {
+			// Native chain proof plus a current parent span in this exact
+			// closed physical session. A timestamp alone cannot create a proof.
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM source_sessions s JOIN instruction_spans i ON s.source_id=i.source_id
+ WHERE s.source_id=? AND s.session_id=? AND s.status='completed' AND s.ended_ms=?
+ AND i.generation=? AND i.start_ms>=s.started_ms AND i.end_ms<=s.ended_ms
+ AND i.end_ms>i.start_ms AND i.usage_id IS NULL AND i.evidence_id IN (SELECT value FROM json_each(?)))`,
+				id, v.Session, v.ClosedMS, generation, string(deps)).Scan(&local); err != nil {
+				return err
+			}
+			// An absent span or native close withholds this counter only.
+			if !local {
+				continue
+			}
+		}
+		if !local || (v.ClosedMS <= 0) == (v.SnapshotMS <= 0) || v.Proof == nil {
 			return ErrConflict
 		}
 		usage, e := bindHermesUsage(ctx, tx, id, v.Session, v.Proof)
@@ -47,11 +73,7 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
 		if usage == "" {
 			continue
 		}
-		deps, e := json.Marshal(v.Evidence)
-		if e != nil {
-			return e
-		}
-		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs VALUES(?,?,?,?)", usage, generation, v.ClosedMS, string(deps)); e != nil {
+		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms) VALUES(?,?,?,?,nullif(?,0))", usage, generation, v.ClosedMS, string(deps), v.SnapshotMS); e != nil {
 			return e
 		}
 	}
@@ -67,8 +89,12 @@ const hermesOwners = `WITH linked AS (` + currentWorkLinks + ` AND s.harness='he
  AND i.evidence_id=a.evidence_id AND i.usage_id IS NOT NULL)
  FROM linked a`
 
-const hermesSessions = `SELECT u.id,u.session_id,p.closed_ms,p.evidence,u.input_tokens,u.cached_tokens,
- u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,'')
+const hermesSessions = `SELECT u.id,u.session_id,coalesce(p.snapshot_ms,p.closed_ms),p.snapshot_ms IS NOT NULL,p.evidence,u.input_tokens,u.cached_tokens,
+ u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,''),
+ EXISTS(SELECT 1 FROM source_sessions ss JOIN instruction_spans i ON ss.source_id=i.source_id
+ WHERE ss.source_id=u.source_id AND ss.session_id=u.session_id AND ss.status='completed' AND ss.ended_ms=p.closed_ms
+ AND i.generation=p.generation AND i.start_ms>=ss.started_ms AND i.end_ms<=ss.ended_ms
+ AND i.end_ms>i.start_ms AND i.usage_id IS NULL AND i.evidence_id IN (SELECT value FROM json_each(p.evidence)))
  FROM hermes_session_proofs p JOIN usage_events u ON u.id=p.usage_id
  JOIN sources s ON s.source_id=u.source_id AND s.generation=p.generation AND s.harness='hermes' AND s.status='complete'
  WHERE u.scope_kind='session' AND u.semantics='cumulative'
@@ -126,7 +152,8 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 		var usage, sid, raw, model string
 		var at int64
 		var in, read, write, output, reason sql.NullInt64
-		if e = rows.Scan(&usage, &sid, &at, &raw, &in, &read, &write, &output, &reason, &model); e != nil {
+		var resumed, snapshot bool
+		if e = rows.Scan(&usage, &sid, &at, &snapshot, &raw, &in, &read, &write, &output, &reason, &model, &resumed); e != nil {
 			return e
 		}
 		var deps []string
@@ -134,7 +161,7 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 			return e
 		}
 		var verified owner
-		local := false
+		local := resumed && len(deps) > 0
 		for _, ev := range deps {
 			o := owners[ev]
 			if o.task == "" || verified.task != "" && (verified.task != o.task || verified.scope != o.scope) {
@@ -148,7 +175,7 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 			continue
 		}
 		allocated[sid] = true
-		// The close belongs to exactly one half-open reporting window. A
+		// The native close or latest proven billing update belongs to exactly one half-open reporting window. A
 		// session has no request ordinal, operation, duration or display interval.
 		if at < lo || at >= hi {
 			continue
@@ -163,6 +190,9 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 			byAgent["hermes"] = accumulator(out.Agents["hermes"])
 		}
 		sample := &WorkSample{Basis: "hermes-session", Agent: "hermes", Scope: verified.scope, Tasks: []string{task}, At: at, End: at}
+		if snapshot {
+			sample.Basis = "hermes-session-snapshot"
+		}
 		tokens, err := tokenTotal("hermes", in, read, write, &output, reason, sql.NullInt64{})
 		if err != nil {
 			return err

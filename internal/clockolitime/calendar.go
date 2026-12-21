@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,7 @@ func calendarRoot(path string) (*os.Root, error) {
 	}
 	defer parent.Close()
 	info, err := parent.Stat(".")
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || privatefs.Perm(parent.Name(), info) != 0700 {
 		return nil, errBridgeRequest
 	}
 	dir, err := checkedChild(parent, "bridge", "")
@@ -30,7 +31,7 @@ func calendarRoot(path string) (*os.Root, error) {
 		return nil, errBridgeRequest
 	}
 	info, err = dir.Stat(".")
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || privatefs.Perm(dir.Name(), info) != 0700 {
 		dir.Close()
 		return nil, errBridgeRequest
 	}
@@ -99,7 +100,7 @@ func writeProjection(path, name string, data []byte) error {
 		return e
 	}
 	defer dir.Close()
-	if info, e := dir.Lstat(name); e == nil && (!info.Mode().IsRegular() || info.Mode().Perm() != 0600) || e != nil && !errors.Is(e, os.ErrNotExist) {
+	if info, e := dir.Lstat(name); e == nil && (!info.Mode().IsRegular() || privatefs.Perm(filepath.Join(dir.Name(), name), info) != 0600) || e != nil && !errors.Is(e, os.ErrNotExist) {
 		return errBridgeRequest
 	}
 	var salt [16]byte

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Clockoli/cli/internal/hermesinput"
 )
 
 // HermesEvidence binds the native row to the collector's UID-based observation.
@@ -91,8 +93,15 @@ func readHermesInputs(ctx context.Context, path, from, to string, inventory map[
 		var parent, kind, cwd, repo, branch sql.NullString
 		var started float64
 		e = tx.QueryRowContext(ctx, "SELECT parent_session_id,created_source,started_at,cwd,git_repo_root,git_branch FROM sessions WHERE id=?", id).Scan(&parent, &kind, &started, &cwd, &repo, &branch)
-		if e != nil || kind.Valid && kind.String != "tui" || started >= float64(hi.UnixMilli())/1000 {
+		if e != nil || kind.Valid && kind.String != "tui" && kind.String != "unknown" || started >= float64(hi.UnixMilli())/1000 {
 			return out, errors.New("unverified Hermes session")
+		}
+		var proof map[int64]bool
+		if kind.String == "unknown" {
+			proof, e = hermesinput.Deliveries(ctx, tx, id, float64(lo.UnixMilli())/1000, float64(hi.UnixMilli())/1000)
+			if e != nil {
+				return out, e
+			}
 		}
 		parents[id] = parent.String
 		if e = enc.Encode([]any{id, parent, kind, started, cwd, repo, branch}); e != nil {
@@ -108,6 +117,9 @@ func readHermesInputs(ctx context.Context, path, from, to string, inventory map[
 			var uid, body sql.NullString
 			if e = rows.Scan(&mid, &ts, &uid, &body); e != nil {
 				break
+			}
+			if kind.String == "unknown" && !proof[mid] {
+				continue
 			}
 			if e = enc.Encode([]any{mid, ts, uid, body}); e != nil {
 				break

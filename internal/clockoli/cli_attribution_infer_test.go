@@ -43,6 +43,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	args := []string{"attribution", "port-infer", "--prepared", prepared, "--codex-executable", exe, "--codex-model", "synthetic-model", "--reviewed-sha256", fmt.Sprintf("%x", sha256.Sum256(input)), "--ack-codex-read-only-risk"}
 	bad := append([]string(nil), args...)
 	bad[len(bad)-2] = "0000000000000000000000000000000000000000000000000000000000000000"

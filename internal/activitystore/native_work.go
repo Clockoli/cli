@@ -5,6 +5,7 @@ package activitystore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"regexp"
@@ -21,18 +22,21 @@ const linkOwnership = `
  JOIN reconciliation_publications p ON p.scope_id=d.scope_id AND p.source_id=d.source_id AND p.evidence_id=d.evidence_id
  AND p.algorithm_version=d.algorithm_version AND p.model_id=d.model_id AND p.prompt_version=d.prompt_version
  AND p.context_id=d.context_id AND p.candidate_set_id=d.candidate_set_id AND p.retired=0
+ AND NOT EXISTS(SELECT 1 FROM reconciliation_active_engines a WHERE a.scope_id=d.scope_id AND a.evidence_id=d.evidence_id
+   AND (a.algorithm_version<>d.algorithm_version OR a.model_id<>d.model_id OR a.prompt_version<>d.prompt_version))
  JOIN sources s ON s.source_id=d.source_id AND s.status='complete' AND s.generation=d.source_generation
  AND s.source_identity=d.source_identity`
 const exactLinkSource = ` AND s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size`
 const verifiedWorkCursor = ` AND ((s.fingerprint=d.source_fingerprint AND s.offset=d.source_offset AND s.source_size=d.source_size)
- OR (s.harness='codex' AND s.type='jsonl' AND s.offset=s.source_size AND s.offset>d.source_offset
+ OR (s.harness IN ('codex','claude') AND s.type='jsonl' AND s.offset=s.source_size AND s.offset>d.source_offset
      AND EXISTS (SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
           AND a.fingerprint=s.fingerprint AND a.size=s.offset)))`
 const linkCatalog = `
  JOIN observations o ON o.id=d.evidence_id AND o.source_id=s.source_id
  JOIN attribution_tasks t ON t.id=l.task_id AND t.revision=l.task_revision
  JOIN attribution_tasks original ON original.id=d.task_id AND original.revision=d.task_revision
- JOIN time_scopes sc ON sc.id=d.scope_id AND sc.revision=d.scope_revision AND sc.last_completeness='complete'
+ JOIN time_scopes sc ON sc.id=d.scope_id AND sc.last_completeness='complete'
+ AND (sc.revision=d.scope_revision OR (d.algorithm_version='strategy-d' AND sc.revision>d.scope_revision))
  WHERE d.outcome='linked' AND o.role='user'
  AND EXISTS(SELECT 1 FROM ` + authorizedTaskIDs + ` te WHERE te.scope_id=d.scope_id AND te.task_id=l.task_id)
  AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=o.id AND
@@ -74,6 +78,7 @@ func bindHermesUsage(ctx context.Context, tx *sql.Tx, id, session string, p *Her
 }
 
 type NativeExecution struct {
+	Derived                           bool
 	Proof                             *HermesProof
 	Evidence, Operation, Child, Usage string
 	CompletedMS                       int64
@@ -156,12 +161,14 @@ func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64,
 		if _, e = bindHermesUsage(ctx, tx, id, op.Child, op.Proof); e != nil {
 			return e
 		}
-		r, e := tx.ExecContext(ctx, `INSERT INTO native_executions(source_id,source_generation,evidence_id,operation_id,child_session_id,usage_id,completed_ms,duration_ms)
- SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user')
+		r, e := tx.ExecContext(ctx, `INSERT INTO native_executions(source_id,source_generation,evidence_id,operation_id,child_session_id,usage_id,completed_ms,duration_ms,derived)
+ SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user')
  ON CONFLICT(source_id,operation_id) DO UPDATE SET source_generation=excluded.source_generation,
- completed_ms=excluded.completed_ms,duration_ms=coalesce(excluded.duration_ms,native_executions.duration_ms)
+ completed_ms=excluded.completed_ms,duration_ms=CASE WHEN native_executions.derived=0 AND (excluded.derived=1 OR excluded.duration_ms IS NULL)
+ THEN coalesce(native_executions.duration_ms,excluded.duration_ms) ELSE excluded.duration_ms END,
+ derived=CASE WHEN native_executions.derived=0 AND native_executions.duration_ms IS NOT NULL THEN 0 ELSE excluded.derived END
  WHERE evidence_id=excluded.evidence_id AND child_session_id=excluded.child_session_id AND usage_id=excluded.usage_id`,
-			id, generation, op.Evidence, op.Operation, op.Child, op.Usage, op.CompletedMS, op.DurationMS, op.Evidence, id)
+			id, generation, op.Evidence, op.Operation, op.Child, op.Usage, op.CompletedMS, op.DurationMS, op.Derived, op.Evidence, id)
 		if e != nil {
 			return e
 		}
@@ -181,6 +188,9 @@ type CodexResponse struct {
 }
 
 type InstructionSpan struct {
+	Dependencies            []string // indivisible turn, checked against live links on each read
+	InitialOrdinal          int64
+	Interrupted             bool
 	Proof                   *HermesProof
 	Responses               []CodexResponse
 	Evidence, Basis         string
@@ -269,6 +279,22 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		}
 		if n, err := r.RowsAffected(); err != nil || n != 1 {
 			return ErrConflict
+		}
+		if harness == "codex" && (len(v.Dependencies) > 0 || v.InitialOrdinal > 0 || v.Interrupted) {
+			deps, err := json.Marshal(v.Dependencies)
+			if err != nil {
+				return err
+			}
+			var first any
+			if v.InitialOrdinal > 0 {
+				if v.InitialOrdinal <= v.First || v.InitialOrdinal >= v.Last {
+					return ErrConflict
+				}
+				first = v.InitialOrdinal
+			}
+			if _, err = tx.ExecContext(ctx, "INSERT INTO codex_turn_proofs VALUES(?,?,?,?,?)", id, op, string(deps), first, v.Interrupted); err != nil {
+				return err
+			}
 		}
 		for _, u := range v.Responses {
 			if harness != "codex" || !digest(u.ID) {
@@ -422,17 +448,21 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  WHERE o.role IN ('assistant','tool') AND o.timestamp_ms>=e.at_ms
  GROUP BY e.ev HAVING count(o.completed_ms)=1 AND max(o.completed_ms)>=max(o.timestamp_ms)),
  work AS (
- SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, '' AS basis,0 AS first_offset,0 AS last_offset
+ SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, CASE WHEN x.derived=1 THEN 'derived-worker' ELSE '' END AS basis,0 AS first_offset,0 AS last_offset
  FROM linked a JOIN native_executions x ON x.evidence_id=a.evidence_id AND x.source_id=a.source_id AND x.source_generation=a.source_generation
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,i.operation_id,i.end_ms-i.start_ms,i.usage_id,a.session_id,i.end_ms,i.basis,i.first_offset,i.last_offset
+ SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,CASE WHEN json_array_length(proof.dependencies)>1 THEN 'shared-turn' ELSE i.basis END,i.first_offset,i.last_offset
  FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
+ LEFT JOIN codex_turn_proofs proof ON proof.operation_id=i.operation_id AND proof.source_id=i.source_id
  WHERE i.end_ms>=?1 AND i.end_ms<?2
  UNION ALL
  SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0 FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
- WHERE a.harness='codex' AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
+ WHERE a.harness IN ('codex','kimi')
+ AND (a.harness<>'codex' OR (NOT EXISTS(SELECT 1 FROM instruction_spans x WHERE x.source_id=a.source_id AND x.generation=a.source_generation)
+ AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.turn_id=t.id AND (o.role='assistant' OR o.kind='usage') AND o.timestamp_ms<a.timestamp_ms)))
+ AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
  UNION ALL
  SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0
@@ -446,7 +476,11 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
  LEFT JOIN usage_events u ON r.response_id IS NULL AND u.session_id=w.child_session_id
  AND (u.source_id=w.source_id OR w.harness='opencode')
- AND ((w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
+ AND ((w.harness='kimi' AND u.turn_id=w.operation_id AND u.scope_kind='message'
+      AND u.semantics='delta' AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished)
+ OR (w.harness='kilocode' AND u.scope_id=w.evidence_id AND u.scope_kind='message'
+     AND u.semantics='delta' AND u.timestamp_ms>=w.timestamp_ms AND u.timestamp_ms<?2)
+ OR (w.harness='hermes' AND u.id=w.usage_id AND u.scope_kind='session' AND u.semantics='cumulative')
  OR (w.harness='codex' AND ((w.last_offset>0 AND u.ordinal>w.first_offset AND u.ordinal<w.last_offset)
  OR (w.last_offset=0 AND u.turn_id=w.operation_id AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished))
      AND (u.semantics='delta' OR (u.semantics='cumulative' AND u.scope_kind='owner')))
@@ -500,13 +534,26 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 				usage.Valid = false
 			}
 		}
+		// Placeholder rows have no operation. Their override result must
+		// never substitute for checking the dependencies of a shared turn.
 		lookup := [3]string{scope, ev, task}
+		if basis == "shared-turn" {
+			lookup[1] = op.String
+		}
 		blocked, checked := overrides[lookup]
 		if !checked {
 			blocked, e = s.workBlocked(ctx, tx, scope, ev, task)
 			if e != nil {
 				return nil, e
 			}
+			overrides[lookup] = blocked
+		}
+		if basis == "shared-turn" && !blocked && !checked {
+			ok, err := s.sharedTurn(ctx, tx, op.String, scope, task)
+			if err != nil {
+				return nil, err
+			}
+			blocked = !ok
 			overrides[lookup] = blocked
 		}
 		if blocked {
@@ -652,11 +699,18 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 // separately. Reasoning is contained in output. Never add it a second time.
 func tokenTotal(agent string, in, cached, write sql.NullInt64, output *sql.NullInt64, reason, native sql.NullInt64) (sql.NullInt64, error) {
 	var empty sql.NullInt64
-	if agent != "hermes" && agent != "codex" && agent != "claude" && agent != "opencode" {
+	if agent == "kilocode" {
+		// Both cache categories are subsets of the UI's total input.
+		if !in.Valid || !output.Valid || !native.Valid || native.Int64 < in.Int64 || native.Int64-in.Int64 != output.Int64 {
+			return empty, nil
+		}
+		return native, nil
+	}
+	if agent != "kimi" && agent != "hermes" && agent != "codex" && agent != "claude" && agent != "opencode" {
 		return empty, nil
 	}
 	fields := []sql.NullInt64{in, cached, *output}
-	if agent == "hermes" || agent == "opencode" {
+	if agent == "kimi" || agent == "hermes" || agent == "opencode" {
 		fields = append(fields, write)
 	}
 	var total *int64
@@ -770,7 +824,14 @@ func (s *Store) codexIncrement(ctx context.Context, tx *sql.Tx, id string, in, c
 		}
 	}
 	if !found {
-		return false, rows.Err()
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		// Missing baseline is usable only if the native first cumulative
+		// snapshot equals its own last-response record and has no other owner.
+		var ok bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events u JOIN codex_turn_proofs p ON p.source_id=u.source_id AND p.initial_ordinal=u.ordinal WHERE u.id=? AND NOT EXISTS(SELECT 1 FROM usage_events z WHERE z.scope_id=u.scope_id AND z.scope_kind='owner' AND (z.source_id<>u.source_id OR z.session_id<>u.session_id OR z.ordinal<u.ordinal OR z.semantics<>'cumulative')))`, id).Scan(&ok)
+		return ok, err
 	}
 	for i, v := range []*sql.NullInt64{in, cached, write, output, reason} {
 		if !v.Valid || !prev[i].Valid {
@@ -855,4 +916,35 @@ func (s *Store) workBlocked(ctx context.Context, tx *sql.Tx, scope, ev, task str
 		return false, err
 	}
 	return err == nil && choice != task, nil
+}
+
+// A physical turn is counted once, only while every constituent input
+// still has the same single authorized owner, including overrides.
+func (s *Store) sharedTurn(ctx context.Context, tx *sql.Tx, op, scope, task string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `WITH linked AS (`+currentWorkLinks+` AND d.scope_id=?1)
+ SELECT j.value,coalesce(min(l.task_id),''),count(distinct l.task_id)
+ FROM codex_turn_proofs p,json_each(p.dependencies) j LEFT JOIN linked l
+ ON l.evidence_id=j.value AND l.source_id=p.source_id
+ WHERE p.operation_id=?2 GROUP BY j.value`, scope, op)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var ev, t string
+		var count int
+		if err = rows.Scan(&ev, &t, &count); err != nil {
+			return false, err
+		}
+		if count != 1 || t != task {
+			return false, nil
+		}
+		blocked, err := s.workBlocked(ctx, tx, scope, ev, task)
+		if err != nil || blocked {
+			return false, err
+		}
+		n++
+	}
+	return n > 1, rows.Err()
 }

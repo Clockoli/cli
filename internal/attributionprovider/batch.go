@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
+
 	"path/filepath"
 	"strings"
 	"sync"
@@ -316,7 +316,14 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 		return BatchResult{}, ErrConsentRequired
 	}
 	cases, err := ValidateBatchWire(r.Prompt)
-	if err != nil || !modelSlug.MatchString(p.Model) || strings.Contains(p.Model, "..") || sensitiveText.MatchString(p.Model) || r.Timeout < 0 || r.Timeout > 2*time.Minute || ctx == nil {
+	if err != nil {
+		return BatchResult{}, ErrInvalidRequest
+	}
+	return p.invoke(ctx, r, batchSchema(len(cases)), false, func(events []byte) (BatchResult, error) { return decodeBatchEvents(events, cases) })
+}
+
+func (p Provider) invoke(ctx context.Context, r BatchRequest, schemaBytes []byte, disableTools bool, decode func([]byte) (BatchResult, error)) (BatchResult, error) {
+	if !modelSlug.MatchString(p.Model) || strings.Contains(p.Model, "..") || sensitiveText.MatchString(p.Model) || r.Timeout < 0 || r.Timeout > 2*time.Minute || ctx == nil {
 		return BatchResult{}, ErrInvalidRequest
 	}
 	if err := ctx.Err(); err != nil {
@@ -350,11 +357,10 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
-	rel, err := filepath.Rel(cwd, base)
-	if err != nil || rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if !outsideCheckout(cwd, base) {
 		return BatchResult{}, ErrUnavailable
 	}
-	work, err := os.MkdirTemp(base, "clockoli-attribution-")
+	work, err := privateWorkspace(base)
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
@@ -364,29 +370,35 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 		return BatchResult{}, ErrUnavailable
 	}
 	schema := filepath.Join(work, "reply-schema.json")
-	if os.WriteFile(schema, batchSchema(len(cases)), 0600) != nil {
+	if os.WriteFile(schema, schemaBytes, 0600) != nil {
 		return BatchResult{}, ErrUnavailable
 	}
 	command, err := sandboxedCommand(runctx, exe, work, p.Model, schema)
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
+	if disableTools {
+		command.Args = restrictedArgs(command.Args)
+	}
 	command.Dir = work
-	home, err := filepath.EvalSymlinks(os.Getenv("HOME"))
+	command.Env, err = commandEnv(work)
 	if err != nil {
 		return BatchResult{}, ErrUnavailable
 	}
-	node, err := exec.LookPath("node")
-	if err != nil || !filepath.IsAbs(node) {
-		return BatchResult{}, ErrUnavailable
-	}
-	command.Env = []string{"HOME=" + home, "PATH=" + filepath.Dir(node) + ":/usr/bin:/bin", "TMPDIR=" + work, "TMP=" + work, "TEMP=" + work, "NO_COLOR=1"}
 	command.Stdin = bytes.NewReader(r.Prompt)
 	command.Stderr = io.Discard
 	out := &batchOutput{kill: func() { killSandboxGroup(command) }}
 	command.Stdout = out
 	start := time.Now()
-	err = command.Run()
+	err = runSandbox(command)
+	// A process may emit a complete or partial receipt before a nonzero exit,
+	// timeout, or interruption. Let structured callers retain bounded local
+	// evidence, but never turn such an invocation into a successful decision.
+	if err != nil || ctx.Err() != nil || runctx.Err() != nil {
+		if !out.overflow && out.b.Len() != 0 {
+			_, _ = decode(out.b.Bytes())
+		}
+	}
 	if ctx.Err() != nil {
 		return BatchResult{}, ctx.Err()
 	}
@@ -399,10 +411,13 @@ func (p Provider) RunBatch(ctx context.Context, r BatchRequest) (BatchResult, er
 	if err != nil {
 		return BatchResult{}, ErrFailed
 	}
-	result, err := decodeBatchEvents(out.b.Bytes(), cases)
+	result, err := decode(out.b.Bytes())
 	if err != nil {
 		return BatchResult{}, err
 	}
 	result.Latency = time.Since(start)
 	return result, nil
 }
+
+// UniqueJSON also checks nested keys and trailing data.
+func UniqueJSON(b []byte) bool { return len(b) <= maxBatchBytes && checkJSON(b, false) == nil }

@@ -147,6 +147,11 @@ func automaticSelectedSourceMapCursorProgress(ctx context.Context, hermesState s
 				return sources[i].Path < sources[j].Path
 			}
 			if a.ModTime().Equal(b.ModTime()) {
+				// Coarse timestamp filesystems commonly tie recent writes.
+				// Prefer bounded work on the initial single-source pass.
+				if limit == 1 && len(selected) == 1 && selected["codex"] && a.Size() != b.Size() {
+					return a.Size() < b.Size()
+				}
 				return sources[i].Path < sources[j].Path
 			}
 			return a.ModTime().After(b.ModTime())

@@ -129,9 +129,9 @@ func clockoliVerificationVersion(f *os.File, path string, first os.FileInfo) (st
 	if e != nil || !os.SameFile(first, current) || !os.SameFile(current, atPath) || current.Size() != first.Size() || atPath.Size() != first.Size() || !current.ModTime().Equal(first.ModTime()) || !atPath.ModTime().Equal(first.ModTime()) {
 		return "", errors.New("JSONL source changed during verification")
 	}
-	a, ok := clockoliJSONLChangeTime(first)
-	b, ok2 := clockoliJSONLChangeTime(current)
-	c, ok3 := clockoliJSONLChangeTime(atPath)
+	a, ok := clockoliChangeClock(f, first)
+	b, ok2 := clockoliChangeClock(f, current)
+	c, ok3 := clockoliChangeClock(f, atPath)
 	if !ok || !ok2 || !ok3 || a != b || b != c {
 		if !ok || !ok2 || !ok3 {
 			return "", ErrClockoliJSONLVerificationUnavailable
@@ -167,7 +167,7 @@ func VerifyClockoliJSONLPrefixChunk(ctx context.Context, path string, cursor Clo
 	if e != nil || len(expected) != sha256.Size {
 		return next, false, errors.New("invalid JSONL verification digest")
 	}
-	f, e := os.Open(path)
+	f, e := openClockoliSource(path)
 	if e != nil {
 		return next, false, errors.New("open JSONL verification failed")
 	}

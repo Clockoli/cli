@@ -62,7 +62,7 @@ func VerifyLocalCodexContextSource(ctx context.Context, source LocalActivitySour
 	if _, err := hex.DecodeString(committed.SourceID); err != nil {
 		return invalid
 	}
-	fh, err := os.Open(source.Path)
+	fh, err := openClockoliSource(source.Path)
 	if err != nil {
 		return invalid
 	}
@@ -113,7 +113,7 @@ func readLocalCodexContextWithPeekHook(ctx context.Context, source LocalActivity
 	if source.Harness != "codex" || source.Type != "jsonl" || source.Path == "" {
 		return empty, errors.New("invalid Codex source")
 	}
-	fh, err := os.Open(source.Path)
+	fh, err := openClockoliSource(source.Path)
 	if err != nil {
 		return empty, errors.New("open Codex context failed")
 	}

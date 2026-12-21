@@ -116,7 +116,7 @@ func readCodexDirectUserContextWithReader(ctx context.Context, source LocalActiv
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	fh, err := os.Open(source.Path)
+	fh, err := openClockoliSource(source.Path)
 	if err != nil {
 		return out, errors.New("open Codex text source failed")
 	}

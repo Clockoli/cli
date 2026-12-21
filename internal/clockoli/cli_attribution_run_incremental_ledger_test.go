@@ -56,7 +56,7 @@ func TestIncrementalRetainedIndexRequiresOriginalLedger(t *testing.T) {
 					t.Fatalf("code=%d want=%d out=%s diag=%s", code, want, out.String(), diag.String())
 				}
 			}
-			review := append(append([]string{}, args...), "--provider", "codex", "--codex-executable", "/bin/false", "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
+			review := append(append([]string{}, args...), "--provider", "codex", "--codex-executable", filepath.Join(t.TempDir(), "never-execute"), "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
 			run(review, 1)
 			fixtureCases := func() []struct {
 				ID      string   `json:"case_id"`

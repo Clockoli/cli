@@ -3,43 +3,64 @@ package clockoli
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/gofrs/flock"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/Clockoli/cli/pkg/ai"
-	"github.com/stretchr/testify/require"
 )
 
-func TestGenericClockoliCLI(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("FACTORY_DIR", dir)
-	require.NoError(t, os.Mkdir(filepath.Join(dir, "sessions"), 0700))
-	p := filepath.Join(dir, "sessions", "personal-secret.jsonl")
-	require.NoError(t, os.WriteFile(p, []byte("{\"sessionId\":\"private\",\"role\":\"user\",\"text\":\"hidden\",\"timestamp\":300}\n"), 0600))
-	var out, diag bytes.Buffer
-	run := func(args ...string) int {
-		out.Reset()
-		diag.Reset()
-		return Run(append([]string{"scan-generic"}, args...), &out, &diag)
+func TestGenericExplicitCLI(t *testing.T) {
+	home, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
 	}
-	require.Equal(t, 0, run("--list"))
-	var names []string
-	require.NoError(t, json.Unmarshal(out.Bytes(), &names))
-	require.Len(t, names, 22)
-	require.Equal(t, 0, run("--harness", "droid", "--since", "1970-01-01T00:05:00Z"))
-	require.Empty(t, diag.String())
-	require.JSONEq(t, `[{"agent":"droid","sources":1,"events":1,"instructions":1,"usage_records":0,"undated":0,"partial":false}]`, out.String())
-	require.Equal(t, 2, run())
-	require.Equal(t, 2, run("--harness", "private"))
-	require.NotContains(t, diag.String(), "private")
-	require.Equal(t, 2, run("--list", "--harness", "all"))
-	require.Equal(t, 2, run("--harness", "droid", "--since", "private"))
-	require.NotContains(t, diag.String(), "private")
-	require.NoError(t, os.WriteFile(p, []byte("secret invalid data\n"), 0600))
-	require.Equal(t, 1, run("--harness", "droid"))
-	var reports []ai.GenericReport
-	require.NoError(t, json.Unmarshal(out.Bytes(), &reports))
-	require.True(t, reports[0].Partial)
-	require.NotContains(t, diag.String()+out.String(), "secret")
+	var out bytes.Buffer
+	call := func(want int, args ...string) {
+		t.Helper()
+		out.Reset()
+		got := Run(append([]string{"generic"}, args...), &out, &out)
+		if got != want || bytes.Contains(out.Bytes(), []byte(home)) || bytes.Contains(out.Bytes(), []byte("private-prompt")) || got == 0 && !json.Valid(out.Bytes()) {
+			t.Fatalf("unexpected exit or unsafe diagnostic (%d)", got)
+		}
+	}
+	call(0, "list")
+	call(2, "collect")
+	state := filepath.Join(home, "review")
+	grants := filepath.Join(home, "grants")
+	collect := func(n int) { call(n, "collect", "--grants", grants, "--state", state) }
+	write := func(p, b string) {
+		t.Helper()
+		if os.MkdirAll(filepath.Dir(p), 0700) != nil || os.WriteFile(p, []byte(b), 0600) != nil {
+			t.Fatal("fixture")
+		}
+	}
+	write(grants, "[]")
+	collect(2)
+	write(grants, `[{"provider":"codex"}]`)
+	collect(1)
+	write(filepath.Join(home, ".git", "config"), "[remote \"origin\"]\nurl = https://github.com/example/demo.git")
+	root := filepath.Join(home, "kilo")
+	message := filepath.Join(root, "tasks", "r", "ui_messages.json")
+	write(message, `[{"ts":1776162400000,"type":"say","say":"text","text":"private-prompt"}]`)
+	p, _ := json.Marshal(home)
+	k, _ := json.Marshal(root)
+	write(filepath.Join(root, "globalState.json"), `{"taskHistory":[{"id":"r","workspace":`+string(p)+`}]}`)
+	write(grants, `[{"provider":"kilocode","project":`+string(p)+`,"root":`+string(k)+`}]`)
+	collect(0)
+	collect(0)
+	if !bytes.Contains(out.Bytes(), []byte(`"Unchanged":1`)) {
+		t.Fatal("restart")
+	}
+	call(1, "collect", "--grants", grants, "--state", home)
+	call(1, "review", "--grants", grants, "--state", state, "--bridge", home, "--nonce", "private-prompt")
+	l := flock.New(filepath.Join(state, "collector.lock"))
+	if e := l.Lock(); e != nil {
+		t.Fatal(e)
+	}
+	collect(1)
+	if e = l.Unlock(); e != nil {
+		t.Fatal(e)
+	}
+	write(message, "[")
+	collect(1)
 }

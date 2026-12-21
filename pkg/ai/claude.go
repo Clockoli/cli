@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -604,33 +603,6 @@ func (g Claude) parseTranscript(ctx context.Context, transcript string) (Heartbe
 	return g.parseTranscriptWithPrefix(ctx, transcript, "")
 }
 
-// A single oversized tool result must not hide the rest of a transcript.
-// Discard only that line, without ever buffering more than the line limit.
-func claudeReadBoundedLine(ctx context.Context, reader *bufio.Reader, limit int) ([]byte, bool, error) {
-	var line []byte
-	tooLong := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
-		fragment, more, err := reader.ReadLine()
-		if err != nil {
-			return nil, false, err
-		}
-		if !tooLong {
-			if len(line)+len(fragment) >= limit {
-				tooLong = true
-				line = nil
-			} else {
-				line = append(line, fragment...)
-			}
-		}
-		if !more {
-			return line, tooLong, nil
-		}
-	}
-}
-
 // parseTranscriptWithPrefix parses a transcript looking up each line's cutoff
 // under sessionPrefix+sessionID. Callers that rewrite AISession afterwards
 // (like OpenClaude) must pass that same prefix so the lookup matches the
@@ -654,7 +626,7 @@ func (g Claude) parseTranscriptWithPrefix(
 
 	skipFirstLine := false
 
-	if info.Size() > maxTranscriptLineSize && !ParserConfig(g).fullTranscript {
+	if info.Size() > maxTranscriptLineSize {
 		if _, err := fh.Seek(info.Size()-maxTranscriptLineSize, 0); err != nil {
 			return nil, fmt.Errorf("failed to seek claude transcript %q: %s", transcript, err)
 		}
@@ -662,15 +634,8 @@ func (g Claude) parseTranscriptWithPrefix(
 		skipFirstLine = true
 	}
 
-	fullTranscript := ParserConfig(g).fullTranscript
-	var scanner *bufio.Scanner
-	var reader *bufio.Reader
-	if fullTranscript {
-		reader = bufio.NewReaderSize(fh, 64*1024)
-	} else {
-		scanner = bufio.NewScanner(fh)
-		scanner.Buffer(make([]byte, 0, 64*1024), maxTranscriptLineSize)
-	}
+	scanner := bufio.NewScanner(fh)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxTranscriptLineSize)
 
 	if skipFirstLine {
 		scanner.Scan()
@@ -695,30 +660,12 @@ func (g Claude) parseTranscriptWithPrefix(
 	sessionID := g.sessionIDFromPath(transcript)
 	sessionEntity := appHeartbeatEntity("Claude", transcript)
 
-	for {
-		var line []byte
-		if fullTranscript {
-			var skipped bool
-			line, skipped, err = claudeReadBoundedLine(ctx, reader, 16*1024*1024)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed reading claude transcript %q: %s", transcript, err)
-			}
-			if skipped {
-				logger.Warnf("skipped oversized claude transcript line from %q", transcript)
-				continue
-			}
-		} else {
-			if !scanner.Scan() {
-				break
-			}
-			line = scanner.Bytes()
-		}
+	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+
+		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
@@ -776,15 +723,6 @@ func (g Claude) parseTranscriptWithPrefix(
 			ideSession,
 			tokens,
 		)
-		if len(parsed) == 0 && ParserConfig(g).fullTranscript && logLine.Message != nil &&
-			logLine.Message.Usage != nil && g.hasTokenDelta(tokens) {
-			parsed = append(parsed, g.newHeartbeat(
-				nil, sessionID, g.tokensForFirstHeartbeat(true, tokens), sessionEntity,
-				heartbeat.AppType, heartbeat.PointerTo(false), cwd,
-				heartbeatTimestamp(logLine.Timestamp),
-				g.userAgent(sessionEntity, claudeVersion, model, complexity, ideSession),
-			))
-		}
 		if len(parsed) == 0 {
 			if g.shouldAdvanceTokensForNoopToolResult(logLine.ToolUseResult) {
 				tokens = g.advanceTokens(tokens)
@@ -798,10 +736,8 @@ func (g Claude) parseTranscriptWithPrefix(
 		heartbeats = append(heartbeats, parsed...)
 	}
 
-	if scanner != nil {
-		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("failed reading claude transcript %q: %s", transcript, err)
-		}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed reading claude transcript %q: %s", transcript, err)
 	}
 
 	return translateWSLHeartbeats(transcript, heartbeats), nil

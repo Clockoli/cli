@@ -3,6 +3,8 @@ package clockolitime
 import (
 	"context"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
+	"github.com/Clockoli/cli/internal/testfs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +43,7 @@ func TestBridgeRequestNewAndResumeAfterCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || privatefs.Perm(path, info) != 0600 {
 		t.Fatalf("request mode: %v %v", info, err)
 	}
 	m, err := transportExactFile(first, "version", "nonce")
@@ -53,7 +55,7 @@ func TestBridgeRequestNewAndResumeAfterCancellation(t *testing.T) {
 	}
 	for _, p := range []string{filepath.Dir(path), filepath.Dir(filepath.Dir(path))} {
 		i, e := os.Lstat(p)
-		if e != nil || i.Mode().Perm() != 0700 {
+		if e != nil || privatefs.Perm(p, i) != 0700 {
 			t.Fatalf("directory mode: %v %v", i, e)
 		}
 	}
@@ -69,7 +71,7 @@ func TestBridgeRequestNewAndResumeAfterCancellation(t *testing.T) {
 }
 func TestBridgeRequestSelectedPrivateDirectory(t *testing.T) {
 	base := bridgeTestRoot(t)
-	if err := os.Chmod(base, 0700); err != nil {
+	if err := testfs.Chmod(base, 0700); err != nil {
 		t.Fatal(err)
 	}
 	bridge := filepath.Join(base, "bridge")
@@ -82,7 +84,7 @@ func TestBridgeRequestSelectedPrivateDirectory(t *testing.T) {
 	if _, err := AwaitBridgeTransport(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("explicit bridge request: %v", err)
 	}
-	if info, err := os.Stat(filepath.Join(bridge, "request.json")); err != nil || info.Mode().Perm() != 0600 {
+	if info, err := os.Stat(filepath.Join(bridge, "request.json")); err != nil || privatefs.Perm(filepath.Join(bridge, "request.json"), info) != 0600 {
 		t.Fatalf("request not written to selected private directory: %v", err)
 	}
 }
@@ -91,7 +93,7 @@ func TestBridgeRequestSelectedDirectoryRejectsUnsafePath(t *testing.T) {
 	for _, kind := range []string{"readable-parent", "readable-bridge", "symlink", "wrong-name"} {
 		t.Run(kind, func(t *testing.T) {
 			base := bridgeTestRoot(t)
-			if err := os.Chmod(base, 0700); err != nil {
+			if err := testfs.Chmod(base, 0700); err != nil {
 				t.Fatal(err)
 			}
 			bridge := filepath.Join(base, "bridge")
@@ -100,11 +102,11 @@ func TestBridgeRequestSelectedDirectoryRejectsUnsafePath(t *testing.T) {
 			}
 			switch kind {
 			case "readable-parent":
-				if err := os.Chmod(base, 0755); err != nil {
+				if err := testfs.Chmod(base, 0755); err != nil {
 					t.Fatal(err)
 				}
 			case "readable-bridge":
-				if err := os.Chmod(bridge, 0755); err != nil {
+				if err := testfs.Chmod(bridge, 0755); err != nil {
 					t.Fatal(err)
 				}
 			case "symlink":
@@ -143,7 +145,7 @@ func TestBridgeRequestCompleteAndExactMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	bridge := filepath.Join(base, "clockoli", "bridge")
-	if err := os.Chmod(root, 0700); err != nil {
+	if err := testfs.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(root, bridge); err != nil {
@@ -187,7 +189,7 @@ func TestBridgeRequestRetryableStatusReturnsWithoutDeadline(t *testing.T) {
 	base := bridgeTestRoot(t)
 	bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
 	bridge := filepath.Join(base, "clockoli", "bridge")
-	status := `{"version":1,"nonce":"`+transportNonce+`","status":"retryable","reason":"local_work_pending"}`+"\n"
+	status := `{"version":1,"nonce":"` + transportNonce + `","status":"retryable","reason":"local_work_pending"}` + "\n"
 	if err := os.WriteFile(filepath.Join(bridge, transportNonce+".retryable.json"), []byte(status), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -203,15 +205,17 @@ func TestBridgeRequestRetryableStatusReturnsWithoutDeadline(t *testing.T) {
 
 func TestBridgeRequestRejectsForgedRetryableStatus(t *testing.T) {
 	for name, value := range map[string]string{
-		"other nonce": `{"version":1,"nonce":"`+strings.Repeat("f", 32)+`","status":"retryable","reason":"local_work_pending"}`+"\n",
-		"unknown reason": `{"version":1,"nonce":"`+transportNonce+`","status":"retryable","reason":"private-path"}`+"\n",
-		"extra field": `{"version":1,"nonce":"`+transportNonce+`","status":"retryable","reason":"local_work_pending","path":"secret"}`+"\n",
+		"other nonce":    `{"version":1,"nonce":"` + strings.Repeat("f", 32) + `","status":"retryable","reason":"local_work_pending"}` + "\n",
+		"unknown reason": `{"version":1,"nonce":"` + transportNonce + `","status":"retryable","reason":"private-path"}` + "\n",
+		"extra field":    `{"version":1,"nonce":"` + transportNonce + `","status":"retryable","reason":"local_work_pending","path":"secret"}` + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			base := bridgeTestRoot(t)
 			bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
 			bridge := filepath.Join(base, "clockoli", "bridge")
-			if err := os.WriteFile(filepath.Join(bridge, transportNonce+".retryable.json"), []byte(value), 0600); err != nil { t.Fatal(err) }
+			if err := os.WriteFile(filepath.Join(bridge, transportNonce+".retryable.json"), []byte(value), 0600); err != nil {
+				t.Fatal(err)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
 			defer cancel()
 			if _, err := awaitBridgeTransport(ctx, base, time.Millisecond); errors.Is(err, ErrBridgeRetryable) || err == nil {
@@ -272,12 +276,12 @@ func TestBridgeRequestRejectsMalformedAndUnsafePaths(t *testing.T) {
 	t.Run("insecure permission", func(t *testing.T) {
 		base := bridgeTestRoot(t)
 		bridgeTestRequest(t, base, `{"version":1,"nonce":"`+transportNonce+`"}`+"\n")
-		os.Chmod(filepath.Join(base, "clockoli", "bridge"), 0755)
+		testfs.Chmod(filepath.Join(base, "clockoli", "bridge"), 0755)
 		if _, err := awaitBridgeTransport(context.Background(), base, time.Millisecond); err == nil {
 			t.Fatal("insecure directory accepted")
 		}
-		os.Chmod(filepath.Join(base, "clockoli", "bridge"), 0700)
-		os.Chmod(filepath.Join(base, "clockoli", "bridge", "request.json"), 0644)
+		testfs.Chmod(filepath.Join(base, "clockoli", "bridge"), 0700)
+		testfs.Chmod(filepath.Join(base, "clockoli", "bridge", "request.json"), 0644)
 		if _, err := awaitBridgeTransport(context.Background(), base, time.Millisecond); err == nil {
 			t.Fatal("insecure request accepted")
 		}
@@ -291,7 +295,7 @@ func TestExpiredCompletedRequestReissuesFreshChallenge(t *testing.T) {
 	if e := os.Mkdir(filepath.Dir(bridge), 0700); e != nil {
 		t.Fatal(e)
 	}
-	if e := os.Chmod(root, 0700); e != nil {
+	if e := testfs.Chmod(root, 0700); e != nil {
 		t.Fatal(e)
 	}
 	if e := os.Rename(root, bridge); e != nil {

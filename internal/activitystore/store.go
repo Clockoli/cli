@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 25
+const schemaVersion = 34
 
 type Options struct {
 	ConfigDir string
@@ -1230,6 +1230,145 @@ func (s *Store) migrate(ctx context.Context) error {
 			return e
 		}
 	}
+	if v < 26 {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_executions') WHERE name='derived')").Scan(&present); e != nil {
+			return e
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE native_executions ADD COLUMN derived INTEGER NOT NULL DEFAULT 0 CHECK(derived IN (0,1))`); e != nil {
+				return e
+			}
+		}
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hermes_session_proofs') WHERE name='snapshot_ms')").Scan(&present); e != nil {
+			return e
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE hermes_session_proofs ADD COLUMN snapshot_ms INTEGER CHECK(snapshot_ms IS NULL OR (snapshot_ms>0 AND closed_ms=0))`); e != nil {
+				return e
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=26"); e != nil {
+			return e
+		}
+	}
+	if v < 27 {
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS codex_turn_proofs(
+ source_id TEXT NOT NULL, operation_id TEXT NOT NULL, dependencies TEXT NOT NULL,
+ initial_ordinal INTEGER, interrupted INTEGER NOT NULL,
+ PRIMARY KEY(source_id,operation_id),
+ FOREIGN KEY(source_id,operation_id) REFERENCES instruction_spans(source_id,operation_id) ON DELETE CASCADE);
+ PRAGMA user_version=27`); e != nil {
+			return e
+		}
+	}
+	if v < 28 {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_decisions') WHERE name='semantic_state')").Scan(&present); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_decisions ADD COLUMN semantic_state TEXT NOT NULL DEFAULT 'legacy_unknown' CHECK(semantic_state IN ('legacy_unknown','assigned','unrelated','unresolved','awaiting_task','technical_failure'))`); e != nil {
+				return errors.New("activitystore: semantic state migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=28"); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+	}
+	if v < 29 {
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name='semantic_state')").Scan(&present); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN semantic_state TEXT NOT NULL DEFAULT 'legacy_unknown' CHECK(semantic_state IN ('legacy_unknown','assigned','unrelated','unresolved','awaiting_task','technical_failure'))`); e != nil {
+				return errors.New("activitystore: semantic state migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=29"); e != nil {
+			return errors.New("activitystore: semantic state migration failed")
+		}
+	}
+	if v < 30 {
+		// A new semantic engine can take ownership of one instruction without
+		// deleting historical decisions or temporarily counting both engines.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS reconciliation_active_engines(
+ scope_id TEXT NOT NULL REFERENCES time_scopes(id) ON DELETE CASCADE,
+ evidence_id TEXT NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
+ algorithm_version TEXT NOT NULL,model_id TEXT NOT NULL,prompt_version TEXT NOT NULL,
+ PRIMARY KEY(scope_id,evidence_id));
+ PRAGMA user_version=30`); e != nil {
+			return errors.New("activitystore: semantic engine migration failed")
+		}
+	}
+	if v < 31 {
+		// An instruction-local keyed digest distinguishes native text changes
+		// from deferred catalog/context reviews without storing source content.
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name='instruction_digest')").Scan(&present); e != nil {
+			return errors.New("activitystore: instruction digest migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN instruction_digest TEXT NOT NULL DEFAULT ''`); e != nil {
+				return errors.New("activitystore: instruction digest migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=31"); e != nil {
+			return errors.New("activitystore: instruction digest migration failed")
+		}
+	}
+	if v < 32 {
+		// Packet provenance remains in context_id. This instruction-local
+		// dependency key survives a different grouping of Q/S packet IDs.
+		var present bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name='case_context_id')").Scan(&present); e != nil {
+			return errors.New("activitystore: semantic case migration failed")
+		}
+		if !present {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE reconciliation_publications ADD COLUMN case_context_id TEXT NOT NULL DEFAULT ''`); e != nil {
+				return errors.New("activitystore: semantic case migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=32"); e != nil {
+			return errors.New("activitystore: semantic case migration failed")
+		}
+	}
+	if v < 33 {
+		// The proof table's historical name predates Claude support. Its rows
+		// remain per-decision, and only an authenticated JSONL append may add
+		// one. Replacement, source identity changes and deletions still retire
+		// the decision through this trigger.
+		if _, e = tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS reconciliation_source_changed;
+ CREATE TRIGGER reconciliation_source_changed AFTER UPDATE OF generation,offset,fingerprint,status,source_size,source_identity ON sources
+ WHEN new.status='complete' AND (old.generation!=new.generation OR old.offset!=new.offset OR old.fingerprint!=new.fingerprint OR old.source_size!=new.source_size OR old.source_identity!=new.source_identity)
+ BEGIN
+   DELETE FROM reconciliation_decisions WHERE source_id=old.source_id AND NOT (
+    new.harness IN ('codex','claude') AND new.type='jsonl' AND new.source_identity=source_identity
+    AND new.generation=source_generation AND new.offset=new.source_size AND new.offset>source_size
+    AND EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=reconciliation_decisions.id
+      AND a.fingerprint=new.fingerprint AND a.size=new.offset));
+ END;
+ PRAGMA user_version=33`); e != nil {
+			return errors.New("activitystore: JSONL append proof migration failed")
+		}
+	}
+	if v < 34 {
+		// ChatGPT content is encrypted with the local identity key. The native
+		// conversation and message identifiers remain keyed, never stored raw.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS chatgpt_conversations(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(source_id),
+ title BLOB NOT NULL, current_node TEXT NOT NULL, branches INTEGER NOT NULL, skipped TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS chatgpt_messages(
+ evidence_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES chatgpt_conversations(id),
+ node_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL,
+ timestamp_ms INTEGER NOT NULL, time_known INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+ selected INTEGER NOT NULL, text BLOB NOT NULL, text_digest TEXT NOT NULL, unsupported INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS idx_chatgpt_selected ON chatgpt_messages(conversation_id,selected,ordinal);
+ PRAGMA user_version=34`); e != nil {
+			return errors.New("activitystore: ChatGPT migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1282,7 +1421,7 @@ func (s *Store) SourceID(harness, typ, path string) (string, error) {
 	return s.ScopedID("source", harness, typ, filepath.Clean(absolute)), nil
 }
 func validHarness(s string) bool {
-	return oneOf(s, "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
+	return oneOf(s, "chatgpt", "kimi", "kilocode", "crush", "droid", "cline-cli", "cursor-agent", "mistral-vibe", "codebuff", "omp", "codewhale", "devin", "ibm-bob", "kimi-code", "lingtai-tui", "mux", "open-design", "quickdesk", "warp", "zed", "zerostack", "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
 }
 func validType(s string) bool {
 	return oneOf(s, "jsonl", "json", "sqlite", "file", "directory", "snapshot")
@@ -1395,20 +1534,28 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 	return s.apply(ctx, b, false)
 }
 
-// ApplyVerifiedCodexAppend requires the reader to have checked the entire
+// ApplyVerifiedJSONLAppend requires the reader to have checked the entire
 // previous SHA-256 prefix and file identity, with no reset or skipped bytes.
 // Older collectors could mark a committed EOF partial after an interrupted
 // read. A successful reread still proves that exact prefix. Only completed
 // original decisions can receive an append proof in apply.
-func (s *Store) ApplyVerifiedCodexAppend(ctx context.Context, b Batch) error {
+func (s *Store) ApplyVerifiedJSONLAppend(ctx context.Context, b Batch) error {
 	c := b.Expected
-	if c == nil || b.Replace || b.Source.Harness != "codex" || b.Source.Type != "jsonl" ||
+	if c == nil || b.Replace || !oneOf(b.Source.Harness, "codex", "claude") || b.Source.Type != "jsonl" ||
 		(c.Status != "complete" && c.Status != "partial") || c.Offset != c.SourceSize || c.SourceIdentity == "" ||
 		b.Source.Status != "complete" || b.Source.Generation != c.Generation ||
 		b.Source.Offset <= c.Offset || b.Source.Offset != b.Source.SourceSize {
 		return ErrConflict
 	}
 	return s.apply(ctx, b, true)
+}
+
+// Preserve the existing collector/test API for Codex callers.
+func (s *Store) ApplyVerifiedCodexAppend(ctx context.Context, b Batch) error {
+	if b.Source.Harness != "codex" {
+		return ErrConflict
+	}
+	return s.ApplyVerifiedJSONLAppend(ctx, b)
 }
 
 func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
@@ -1474,13 +1621,15 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	}
 	if verifiedAppend {
 		// Prove continuity only for instructions already complete inside
-		// the original prefix. Never extend a decision to a new instruction.
+		// the original Codex prefix. Claude user observations are immutable
+		// within the authenticated prefix even when the reply arrives later.
+		// Never extend a decision to a new instruction.
 		_, e = tx.ExecContext(ctx, `INSERT INTO codex_append_proofs(decision_id,fingerprint,size)
         SELECT d.id,?1,?2 FROM reconciliation_decisions d
         JOIN sources s ON s.source_id=d.source_id AND s.generation=d.source_generation
         AND s.source_identity=d.source_identity `+verifiedWorkCursor+`
         WHERE d.source_id=?3 AND d.source_status='complete' AND d.source_offset=d.source_size
-        AND (EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
+        AND (s.harness='claude' OR EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
           AND i.evidence_id=d.evidence_id AND i.basis IN ('native-turn','event-turn') AND i.last_offset<d.source_offset)
           OR EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
             AND a.fingerprint=s.fingerprint AND a.size=s.offset))
@@ -1492,8 +1641,10 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	if e = snapshotSourceObservations(ctx, tx, b.Source.ID); e != nil {
 		return e
 	}
-	if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
-		return errors.New("activitystore: source time snapshot failed")
+	if b.Source.Harness != "chatgpt" {
+		if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
+			return errors.New("activitystore: source time snapshot failed")
+		}
 	}
 	affected := map[string]bool{}
 	affectedSessions := map[string]bool{}
@@ -1694,8 +1845,10 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	if e = reconcileSourceObservations(ctx, tx, b.Source.ID, exists && (b.Replace || old.Generation != b.Source.Generation || old.Offset != b.Source.Offset || old.Fingerprint != b.Source.Fingerprint || old.Status != b.Source.Status || old.SourceSize != b.Source.SourceSize || old.SourceIdentity != b.Source.SourceIdentity)); e != nil {
 		return e
 	}
-	if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
-		return errors.New("activitystore: source time reconciliation failed")
+	if b.Source.Harness != "chatgpt" {
+		if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
+			return errors.New("activitystore: source time reconciliation failed")
+		}
 	}
 	if b.Replace {
 		// Retain stale context through reconciliation, then release its old

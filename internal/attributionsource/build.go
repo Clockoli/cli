@@ -32,6 +32,7 @@ import (
 // Config does not discover source files, Gold references, or tasks. Output and
 // TitlesOutput must not exist. The identity key and source-map remain private.
 type Config struct {
+	Generic                                                              []GenericSegment
 	SourceMap, IdentityKey, HermesState, Output, TitlesOutput, CutoffUTC string
 	// HermesLive opts into a bounded, WAL-visible read transaction on HermesState.
 	// The frozen/offline path remains the default.
@@ -45,12 +46,7 @@ type Entry struct {
 }
 type Result struct{ Counts, Redactions map[string]int }
 
-func frozenCutoff() time.Time { return time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC) }
-
 func effectiveCutoff(s string) (time.Time, error) {
-	if s == "" {
-		return frozenCutoff(), nil
-	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return time.Time{}, fmt.Errorf("invalid UTC millisecond cutoff %q", s)
@@ -211,7 +207,6 @@ func pyString(v any) string {
 	}
 	return fmt.Sprint(v)
 }
-func stamp(v any) string { return stampBefore(v, frozenCutoff()) }
 func stampBefore(v any, cutoff time.Time) string {
 	var t time.Time
 	var err error
@@ -262,11 +257,13 @@ func null(s string) any {
 }
 
 type builder struct {
-	tx          *sql.Tx
-	key         []byte
-	result      Result
-	cutoff      time.Time
-	cohortStart time.Time
+	tx                *sql.Tx
+	key               []byte
+	result            Result
+	cutoff            time.Time
+	cohortStart       time.Time
+	extractedSources  []ExtractedSource
+	extractedSegments []ExtractedSegment
 }
 
 func (b *builder) source(sid, agent, started, ended string, title, repository, branch, lineage, parent any, fingerprint string) error {
@@ -282,6 +279,13 @@ func (b *builder) source(sid, agent, started, ended string, title, repository, b
 	if name == "" {
 		missing = 1
 	}
+	if b.tx == nil {
+		asText := func(v any) string { s, _ := v.(string); return s }
+		b.extractedSources = append(b.extractedSources, ExtractedSource{ID: sid, Agent: agent, Started: started, Ended: ended, Title: name, Lineage: asText(lineage), Parent: asText(parent), Repository: asText(repository), Branch: asText(branch), Fingerprint: fingerprint})
+		b.result.Counts["sources_"+agent]++
+		b.result.Counts["missing_titles_"+agent] += missing
+		return nil
+	}
 	if _, e = b.tx.Exec(`INSERT INTO sources VALUES(?,?,?,?,?,?,?,?,?,?,?)`, sid, agent, null(started), null(ended), null(name), missing, repository, branch, lineage, parent, fingerprint); e != nil {
 		return e
 	}
@@ -295,6 +299,9 @@ func (b *builder) source(sid, agent, started, ended string, title, repository, b
 	return nil
 }
 func (b *builder) request(sid, agent, locator, stamp, origin string, text any, uid string, seen map[string]bool) error {
+	return b.requestAt(sid, agent, locator, stamp, origin, text, uid, seen, -1)
+}
+func (b *builder) requestAt(sid, agent, locator, stamp, origin string, text any, uid string, seen map[string]bool, offset int64) error {
 	if !b.cohortStart.IsZero() && stamp != "" && stamp < b.cohortStart.Format("2006-01-02T15:04:05.000Z") {
 		return nil
 	}
@@ -321,6 +328,12 @@ func (b *builder) request(sid, agent, locator, stamp, origin string, text any, u
 	if e != nil {
 		return e
 	}
+	if b.tx == nil {
+		b.extractedSegments = append(b.extractedSegments, ExtractedSegment{ID: seg, SourceID: sid, Agent: agent, Locator: locator, UID: uid, Offset: offset, Timestamp: stamp, Origin: origin, Request: excerpt, NativeText: raw, Inherited: inherited != 0})
+		b.result.Counts["requests_"+agent]++
+		b.result.Counts["inherited_"+agent] += inherited
+		return nil
+	}
 	if _, e = b.tx.Exec(`INSERT INTO segments VALUES(?,?,?,?,?,?,?)`, seg, sid, stamp, origin, excerpt, references, inherited); e != nil {
 		return e
 	}
@@ -334,6 +347,7 @@ func (b *builder) request(sid, agent, locator, stamp, origin string, text any, u
 
 type request struct {
 	locator, stamp, origin string
+	offset                 int64
 	text                   any
 }
 
@@ -351,14 +365,17 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 	var repositoryValue, branchValue any
 	requests := []request{}
 	var invocation codexInvocation
+	var nextOffset int64
 	for {
 		var raw []byte
 		var err error
+		offset := nextOffset
 		if idx != nil {
-			line, _, raw, err = idx.Next()
+			line, offset, raw, err = idx.Next()
 		} else {
 			line++
 			raw, err = reader.ReadBytes('\n')
+			nextOffset += int64(len(raw))
 		}
 		if err != nil && err != io.EOF {
 			return err
@@ -409,7 +426,7 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 				}
 				text := strings.Join(parts, " ")
 				if text != "" {
-					requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "codex.response_item.user", text})
+					requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "codex.response_item.user", offset, text})
 				}
 			}
 		} else if d["type"] == "user" && d["isMeta"] != true && d["isSidechain"] != true && (d["agentId"] == nil || d["agentId"] == "") {
@@ -423,7 +440,7 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 			}
 			content := obj(d["message"])["content"]
 			if text := ClaudeText(content); text != "" {
-				requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "claude.user", text})
+				requests = append(requests, request{fmt.Sprintf("line:%d", line), s, "claude.user", offset, text})
 			}
 		}
 		if err == io.EOF {
@@ -454,7 +471,7 @@ func (b *builder) jsonl(sid string, entry Entry) error {
 				continue
 			}
 		}
-		if e = b.request(sid, entry.Agent, r.locator, r.stamp, r.origin, r.text, "", nil); e != nil {
+		if e = b.requestAt(sid, entry.Agent, r.locator, r.stamp, r.origin, r.text, "", nil, r.offset); e != nil {
 			return e
 		}
 	}
@@ -746,6 +763,9 @@ func build(ctx context.Context, c Config, immutableState bool) (Result, error) {
 	}
 	defer tx.Rollback()
 	b := builder{tx: tx, key: key, result: result, cutoff: cutoff, cohortStart: cohortStart}
+	if e = b.generic(c.Generic); e != nil {
+		return result, e
+	}
 	ids := make([]string, 0, len(inventory))
 	lookup := map[string]string{}
 	for sid, entry := range inventory {

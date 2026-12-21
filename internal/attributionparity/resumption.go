@@ -48,7 +48,7 @@ func projectMatches(project, canonical string) bool {
 	}
 	path := strings.Split(strings.Trim(u.Path, "/"), "/")
 	return len(path) == 4 && (path[2] == "issues" || path[2] == "pull") &&
-		(strings.EqualFold(path[1], project) || strings.EqualFold(path[1], project+"-issues"))
+		(strings.EqualFold(path[1], project))
 }
 
 // For long follow-ups keep the user's stated objective together with a

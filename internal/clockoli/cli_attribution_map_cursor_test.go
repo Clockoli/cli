@@ -925,6 +925,12 @@ func TestAutomaticMapDefersOversizedCodexWithoutBlockingIndependentSource(t *tes
 	if err := os.WriteFile(small, []byte(`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"small-session"}}`+"\n"+`{"type":"event_msg","timestamp":"2026-12-01T10:00:01Z","payload":{"type":"user_message","text":"synthetic task"}}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	tie := time.Unix(1800000000, 0)
+	for _, name := range []string{large, small} {
+		if err := os.Chtimes(name, tie, tie); err != nil {
+			t.Fatal(err)
+		}
+	}
 	allowed := map[string]bool{"codex\x00" + large: true, "codex\x00" + small: true}
 	got, deferred, err := automaticSelectedSourceMapCursorProgress(context.Background(), "", 32<<20, map[string]bool{"codex": true}, 1, allowed, 0, func(attributionsource.Entry) (bool, error) { return false, nil }, filepath.Join(root, "progress"))
 	if err != nil || len(got) != 1 || deferred != 1 || got[automaticSourceAlias("codex", small)].NativeSessionID != "small-session" {

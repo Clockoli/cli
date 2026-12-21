@@ -25,7 +25,7 @@ func TestOfflineFrozenParity(t *testing.T) {
 	scratch := filepath.Join(home, ".hermes", "cache", "scratch")
 	base := filepath.Join(scratch, "clockoli-gold-standard-v2")
 	frozen := filepath.Join(scratch, "clockoli-automatic-replay", "activity.sqlite")
-	config := Config{
+	config := Config{CutoffUTC: "2026-12-02T00:00:00Z",
 		Corpus:      filepath.Join(base, "corrected-pipeline-v4", "segments.sqlite"),
 		SourceIndex: filepath.Join(scratch, "clockoli-retrieval-benchmark", "index.sqlite"),
 		Inventory:   filepath.Join(scratch, "clockoli-gold-standard", "investigator-a", "source-map.json"),

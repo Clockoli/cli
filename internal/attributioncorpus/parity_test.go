@@ -22,7 +22,7 @@ func TestFrozenCorpusParity(t *testing.T) {
 	}
 	scratch := filepath.Join(home, ".hermes", "cache", "scratch")
 	base := filepath.Join(scratch, "clockoli-gold-standard-v2")
-	c := Config{
+	c := Config{CutoffUTC: "2026-12-02T00:00:00Z",
 		SourceIndex: filepath.Join(scratch, "clockoli-retrieval-benchmark", "index.sqlite"),
 		Inventory:   filepath.Join(scratch, "clockoli-gold-standard", "investigator-a", "source-map.json"),
 		HermesState: filepath.Join(home, ".hermes", "state.db"),

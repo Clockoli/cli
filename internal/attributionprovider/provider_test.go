@@ -126,8 +126,8 @@ func TestJSONLRejectsToolCallsAndIncompleteOrContradictoryEvents(t *testing.T) {
 }
 
 func TestCodexExecSyntheticContract(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS only")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires the Unix shell fixture")
 	}
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "fake-codex")
@@ -210,8 +210,8 @@ func TestInvalidModelBeforeInvocation(t *testing.T) {
 }
 
 func TestSandboxDocumentsHostileReadRisk(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("Seatbelt-specific")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires the Unix shell fixture")
 	}
 	dir := t.TempDir()
 	secret := filepath.Join(dir, "secret")
@@ -230,8 +230,8 @@ func TestSandboxDocumentsHostileReadRisk(t *testing.T) {
 }
 
 func TestBoundedExecutionAndSafeErrors(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("Seatbelt-specific")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires the Unix shell fixture")
 	}
 	for _, tc := range []struct {
 		name, script string
@@ -260,8 +260,8 @@ func TestBoundedExecutionAndSafeErrors(t *testing.T) {
 }
 
 func TestSyntheticAuthFileReadableWithoutCopy(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("Seatbelt-specific")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires the Unix shell fixture")
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)

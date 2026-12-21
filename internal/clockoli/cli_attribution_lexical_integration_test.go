@@ -51,7 +51,7 @@ func TestAutomaticRunSyntheticLexicalProviderAbstainAndPolicyProvenance(t *testi
 		t.Fatal(err)
 	}
 	args := []string{"--db", filepath.Join(storeDir, "activity.sqlite"), "--directory", export, "--source-map", put("map.json", string(inventory)), "--identity-key", put("identity.key", "synthetic-identity-key"), "--alias-key", put("alias.key", "synthetic-alias-key"), "--graph", put("graph.json", `{"nodes":[],"edges":[]}`), "--cache-root", cache, "--storage-login", "tester", "--destination", "local:fixture", "--actor-kind", "human", "--actor-id", "github:123", "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered"}
-	review := append(append([]string{}, args...), "--matching-policy", generalLexicalAlgorithmVersion, "--provider", "codex", "--codex-executable", "/bin/false", "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
+	review := append(append([]string{}, args...), "--matching-policy", generalLexicalAlgorithmVersion, "--provider", "codex", "--codex-executable", filepath.Join(t.TempDir(), "never-execute"), "--codex-model", "synthetic-model", "--ack-codex-read-only-risk")
 	var out, diag bytes.Buffer
 	if code := runAttributionRun(review, &out, &diag); code != 1 || !strings.Contains(out.String(), `"state":"review_required"`) {
 		t.Fatalf("preparation code=%d state=%q diagnostic=%q", code, out.String(), diag.String())

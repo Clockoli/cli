@@ -343,7 +343,7 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 	// Without a trusted native seed, reconstruct the last explicit session
 	// from the committed prefix. This O(cursor.Offset) strict fallback retains
 	// its validation behavior; never persist a raw session ID in the cursor.
-	fh, err := os.Open(source.Path)
+	fh, err := openClockoliSource(source.Path)
 	if err != nil {
 		return out, errors.New("open Claude source failed")
 	}

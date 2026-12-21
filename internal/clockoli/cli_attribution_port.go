@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,8 +26,8 @@ func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, au
 	activity := flags.String("activity-db", "", "explicit local activity snapshot")
 	manifest := flags.String("manifest", "", "explicit local task selection")
 	graph := flags.String("graph", "", "explicit retrospective relationship graph")
-	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound (empty retains frozen offline cohort)")
-	cutoff := flags.String("cutoff-utc", "", "UTC exclusive cutoff (empty retains frozen offline cohort)")
+	cohortStart := flags.String("cohort-start-utc", "", "UTC lower bound (required)")
+	cutoff := flags.String("cutoff-utc", "", "UTC exclusive cutoff (required)")
 	policy := flags.String("matching-policy", "", "versioned matching policy (internal)")
 	output := flags.String("output", "", "new private output directory")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *policy != "" && (!automatic || *policy != attributionparity.GeneralLexicalPolicy) || !filepath.IsAbs(*activity) || !filepath.IsAbs(*manifest) || !filepath.IsAbs(*graph) || !filepath.IsAbs(*output) {
@@ -34,7 +35,7 @@ func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, au
 		return 2
 	}
 	parent, err := os.Lstat(filepath.Dir(*output))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+	if err != nil || !parent.IsDir() || privatefs.Perm(filepath.Dir(*output), parent)&0077 != 0 {
 		fmt.Fprintln(stderr, "Port-offline requires an existing owner-only output parent")
 		return 2
 	}
@@ -42,7 +43,7 @@ func runAttributionPortOfflineScoped(args []string, stdout, stderr io.Writer, au
 		fmt.Fprintln(stderr, "Port-offline refuses an existing output")
 		return 1
 	}
-	if err := os.Mkdir(*output, 0700); err != nil {
+	if err := privatefs.Mkdir(*output, 0700); err != nil {
 		fmt.Fprintln(stderr, "Unable to create private offline output")
 		return 1
 	}

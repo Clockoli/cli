@@ -79,6 +79,9 @@ func TestAutomaticHermesRejectsReplacementAfterDiscovery(t *testing.T) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(live, live+".old"); err != nil {
 		t.Fatal(err)
 	}

@@ -26,6 +26,7 @@ import (
 // Config requires the existing, frozen Python source index and authorized
 // source inventory. Build does not ingest arbitrary native sources or labels.
 type Config struct {
+	Generic map[string]attributionsource.GenericSegment
 	// Optional, private in-memory projection keyed by the native event alias.
 	Actions                                                                                       map[string]string
 	SourceIndex, Inventory, HermesState, IdentityKey, AliasKey, Output, CutoffUTC, CohortStartUTC string
@@ -50,18 +51,10 @@ type inventoryRow struct {
 	NativeSessionID string `json:"native_session_id"`
 }
 
-const frozenCutoff = "2026-12-02T00:00:00Z"
-
 func effectiveCutoff(s string) (time.Time, string, error) {
-	if s == "" {
-		s = frozenCutoff
-	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || !(strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "+00:00")) || !t.Equal(t.Truncate(time.Millisecond)) {
 		return time.Time{}, "", errors.New("cutoff must be UTC with millisecond precision")
-	}
-	if s == frozenCutoff {
-		return t, frozenCutoff, nil
 	}
 	return t, t.UTC().Format("2006-01-02T15:04:05.000Z"), nil
 }
@@ -104,7 +97,7 @@ func fileDigest(path string) (string, error) {
 func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }
 func readIndex(db *sql.DB, start, cutoff string) (map[string]sourceRow, map[string]indexRow, error) {
 	sources := map[string]sourceRow{}
-	rows, e := db.Query("select source_id,agent,lineage_id,repository,branch,source_fingerprint from sources where agent in ('codex','claude','hermes','opencode')")
+	rows, e := db.Query("select source_id,agent,lineage_id,repository,branch,source_fingerprint from sources where agent in ('codex','claude','hermes','opencode','kimi','kilocode','crush')")
 	if e != nil {
 		return nil, nil, e
 	}
@@ -308,15 +301,23 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, e = db.ExecContext(ctx, schema); e != nil {
+	// Build the new, private corpus atomically. Autocommitting each segment,
+	// FTS chunk and context update forces a durable journal flush per row.
+	// The live source snapshot below uses its own read-only connection.
+	out, e := db.BeginTx(ctx, nil)
+	if e != nil {
 		return result, e
 	}
-	insert, e := db.PrepareContext(ctx, "insert into segments values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+	defer out.Rollback()
+	if _, e = out.ExecContext(ctx, schema); e != nil {
+		return result, e
+	}
+	insert, e := out.PrepareContext(ctx, "insert into segments values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if e != nil {
 		return result, e
 	}
 	defer insert.Close()
-	fts, e := db.PrepareContext(ctx, "insert into fts values(?,?)")
+	fts, e := out.PrepareContext(ctx, "insert into fts values(?,?)")
 	if e != nil {
 		return result, e
 	}
@@ -337,11 +338,10 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			counts["inherited_skipped"]++
 			return nil
 		}
-		clean, redactions := Redact(text)
-		if redactions["redaction_engine_error"] != 0 {
-			return errors.New("corpus redaction engine failed; partial output removed")
+		clean, redactions, short, partial, err := canonicalParts(text)
+		if err != nil {
+			return err
 		}
-		parts, partial := Chunks(clean, len(clean), 650)
 		alias := DigestAlias(aliasKey, "E", eid)
 		if c.Actions != nil && s.Agent == "codex" && len(c.Actions) < 128 {
 			if u := actionLink(text); u != "" {
@@ -353,12 +353,6 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 			logical = s.ID
 		}
 		lineage := DigestAlias(aliasKey, "S", s.Agent+"\x00"+logical)
-		short := []string{}
-		for _, part := range parts {
-			if part != "" {
-				short = append(short, part)
-			}
-		}
 		if _, e := insert.ExecContext(ctx, alias, row.Source, lineage, row.UTC, s.Agent, SafeMeta(s.Repository, 90), SafeMeta(s.Branch, 90), utf8.RuneCountInString(text), utf8.RuneCountInString(row.Request), utf8.RuneCountInString(clean), jsonString(short), jsonString(typedRefs(clean)), jsonString(redactions), boolInt(partial), "[]"); e != nil {
 			return e
 		}
@@ -376,7 +370,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	}
 	// Source order follows Python's index iteration; no alternative source selector.
 	// SELECT * without ORDER BY produces table scan/rowid order for the frozen index.
-	rows, e := idx.QueryContext(ctx, "select source_id from sources where agent in ('codex','claude','hermes','opencode')")
+	rows, e := idx.QueryContext(ctx, "select source_id from sources where agent in ('codex','claude','hermes','opencode','kimi','kilocode','crush')")
 	if e != nil {
 		return result, e
 	}
@@ -394,6 +388,16 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	rows.Close()
 	if e != nil {
 		return result, e
+	}
+	for id, r := range c.Generic {
+		if row, ok := indexed[id]; ok {
+			if r.Source != row.Source || r.Agent != sources[row.Source].Agent || IdentityEvent(idKey, r.Agent, r.Source, r.ID) != id || !r.Allowed() {
+				return result, errors.New("generic source changed")
+			}
+			if e = add(id, r.Text); e != nil {
+				return result, e
+			}
+		}
 	}
 	for _, sid := range sourceOrder {
 		if ctx.Err() != nil {
@@ -699,7 +703,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		alias string
 	}
 	history := map[string][]previous{}
-	ordered, e := db.QueryContext(ctx, "select event_alias,logical_alias,utc from segments order by logical_alias,utc,event_alias")
+	ordered, e := out.QueryContext(ctx, "select event_alias,logical_alias,utc from segments order by logical_alias,utc,event_alias")
 	if e != nil {
 		return result, e
 	}
@@ -719,7 +723,7 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 	if e != nil {
 		return result, e
 	}
-	update, e := db.PrepareContext(ctx, "update segments set prior_events_json=? where event_alias=?")
+	update, e := out.PrepareContext(ctx, "update segments set prior_events_json=? where event_alias=?")
 	if e != nil {
 		return result, e
 	}
@@ -749,6 +753,9 @@ func build(ctx context.Context, c Config, immutableState bool) (result Result, e
 		}
 		history[v.logical] = append(prior, previous{stamp, v.alias})
 	}
+	if e = out.Commit(); e != nil {
+		return result, e
+	}
 	if _, e = db.ExecContext(ctx, "pragma optimize"); e != nil {
 		return result, e
 	}
@@ -766,4 +773,28 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// ProjectInstruction shares the canonical corpus redaction and chunk boundaries.
+func ProjectInstruction(body string) (string, error) {
+	text := attributionsource.Instruction(body)
+	if matches(synthetic, text) {
+		return "", nil
+	}
+	_, _, parts, _, err := canonicalParts(text)
+	return strings.Join(parts, " "), err
+}
+func canonicalParts(text string) (string, map[string]int, []string, bool, error) {
+	clean, r := Redact(text)
+	if r["redaction_engine_error"] != 0 {
+		return "", nil, nil, false, errors.New("corpus redaction engine failed; partial output removed")
+	}
+	chunks, partial := Chunks(clean, len(clean), 650)
+	parts := []string{}
+	for _, p := range chunks {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return clean, r, parts, partial, nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,7 +23,7 @@ import (
 func runAttributionValidatedBatch(c attributionRunFlags, port, fingerprint string, cases []attributionprovider.BatchCase) (portBatchRecord, int, error) {
 	if c.provider == "test" {
 		info, err := os.Lstat(c.testResponse)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		if err != nil || !info.Mode().IsRegular() || privatefs.Perm(c.testResponse, info)&0077 != 0 {
 			return portBatchRecord{}, 0, errors.New("test response must be an owner-only regular file")
 		}
 		raw, err := os.ReadFile(c.testResponse)
@@ -65,7 +66,7 @@ func runAttributionValidatedBatch(c attributionRunFlags, port, fingerprint strin
 		return portBatchRecord{}, 0, errors.New("invalid inference summary")
 	}
 	info, err := os.Lstat(filepath.Join(port, "batch", "validated-results.json"))
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(filepath.Join(port, "batch", "validated-results.json"), info)&0077 != 0 {
 		return portBatchRecord{}, 0, errors.New("validated inference result unavailable")
 	}
 	raw, err := os.ReadFile(filepath.Join(port, "batch", "validated-results.json"))
@@ -118,7 +119,7 @@ func attributionBatchFailure(err error) string {
 
 func runAttributionTestResponseDigest(path string) (string, error) {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info)&0077 != 0 {
 		return "", errors.New("private test response unavailable")
 	}
 	raw, err := os.ReadFile(path)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +97,8 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := AttributionRunPreparation{DB: filepath.Join(storeDir, "activity.sqlite"), Directory: export, StorageLogin: "tester", Destination: "local:fixture", ActorKind: "human", ActorID: "github:123", AttestUnfiltered: true, SourceMap: sourceMap, IdentityKey: put("identity.key", "synthetic-identity-key"), AliasKey: put("alias.key", "synthetic-alias-key"), HermesState: state, Graph: put("graph.json", `{"nodes":[],"edges":[]}`), Output: filepath.Join(private, "prepared")}
+	config.CohortStartUTC = "2026-11-19T00:00:00Z"
+	config.CutoffUTC = "2026-11-21T00:00:00Z"
 	withoutHermes := config
 	withoutHermes.HermesState = ""
 	if _, err := PrepareAttributionRun(context.Background(), withoutHermes); err == nil || !strings.Contains(err.Error(), "selected Hermes state mismatch") {
@@ -134,7 +137,7 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 	firstTaskRevision := readTaskRevision()
 	for _, name := range []string{prepared.DB, prepared.Manifest, prepared.Wire, filepath.Join(prepared.Workspace, "complete.json")} {
 		info, e := os.Stat(name)
-		if e != nil || info.Mode().Perm()&0077 != 0 {
+		if e != nil || privatefs.Perm(name, info)&0077 != 0 {
 			t.Fatalf("private artifact missing or exposed: %v", e)
 		}
 	}
@@ -194,7 +197,7 @@ func TestPrepareAttributionRunSnapshotCollectionAndReuse(t *testing.T) {
 	if err := os.Mkdir(cache, 0700); err != nil {
 		t.Fatal(err)
 	}
-	runArgs := []string{"attribution", "run", "--db", config.DB, "--directory", config.Directory, "--source-map", config.SourceMap, "--identity-key", config.IdentityKey, "--alias-key", config.AliasKey, "--hermes-state", config.HermesState, "--graph", config.Graph, "--cache-root", cache, "--storage-login", config.StorageLogin, "--destination", config.Destination, "--actor-kind", config.ActorKind, "--actor-id", config.ActorID, "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered", "--provider", "codex", "--codex-executable", "/bin/false", "--codex-model", "synthetic-model", "--ack-codex-read-only-risk"}
+	runArgs := []string{"attribution", "run", "--db", config.DB, "--directory", config.Directory, "--source-map", config.SourceMap, "--identity-key", config.IdentityKey, "--alias-key", config.AliasKey, "--hermes-state", config.HermesState, "--graph", config.Graph, "--cache-root", cache, "--storage-login", config.StorageLogin, "--destination", config.Destination, "--actor-kind", config.ActorKind, "--actor-id", config.ActorID, "--cohort-start-utc", "2026-08-25T00:00:00.000Z", "--cutoff-utc", "2026-12-02T00:00:00.000Z", "--complete", "--attest-unfiltered", "--provider", "codex", "--codex-executable", filepath.Join(t.TempDir(), "never-execute"), "--codex-model", "synthetic-model", "--ack-codex-read-only-risk"}
 	var stdout, stderr bytes.Buffer
 	if code := Run(runArgs, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), `"state":"review_required"`) {
 		t.Fatalf("normal run did not prepare for review: code=%d out=%q diag=%q", code, stdout.String(), stderr.String())

@@ -24,6 +24,7 @@ import (
 )
 
 type genericAIProvider struct {
+	observer            *genericObservation
 	parser              Parser
 	config              ParserConfig
 	roots               []string
@@ -96,10 +97,13 @@ var genericAICWDPattern = regexp.MustCompile(
 )
 
 func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (Heartbeats, error) {
-	if scan, ok := ctx.Value(clockoliGenericKey{}).(*clockoliGenericScan); ok {
-		return nil, scan.read(ctx, provider)
+	if o, ok := ctx.Value(genericObservationKey{}).(*genericObservation); ok {
+		if o == nil || o.scan == nil {
+			return nil, errGenericObservation
+		}
+		provider.observer = o
+		return nil, o.scan(ctx, provider)
 	}
-
 	paths, discoveryErr := provider.transcriptPaths()
 
 	var heartbeats Heartbeats
@@ -530,14 +534,14 @@ func genericAIHeartbeats(
 
 // genericAIEvents buffers the first event to preserve the file timestamp fallback
 // for single-value transcripts without materializing an entire SQLite table.
-func genericAIEvents(path string, values iter.Seq[any]) iter.Seq[genericAIEvent] {
+func genericAIEvents(path string, values iter.Seq[any], observer *genericObservation) iter.Seq[genericAIEvent] {
 	return func(yield func(genericAIEvent) bool) {
 		var first genericAIEvent
 
 		count := 0
 
 		for value := range values {
-			event := genericAIEventFromValue(value)
+			event := observer.decode(value)
 			count++
 
 			if count == 1 {
@@ -572,7 +576,7 @@ func genericAIHeartbeatsFromValues(
 	path string,
 	values iter.Seq[any],
 ) (Heartbeats, error) {
-	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values), &genericAIParseState{})
+	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values, provider.observer), &genericAIParseState{})
 }
 
 func genericAIHeartbeatsFromEvents(

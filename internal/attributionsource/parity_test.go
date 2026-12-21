@@ -30,7 +30,7 @@ func TestFrozenOfflineParity(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "index.sqlite")
 	title := filepath.Join(dir, "titles.sqlite")
-	result, err := Build(context.Background(), Config{SourceMap: values[0], IdentityKey: values[1], HermesState: values[2], Output: out, TitlesOutput: title})
+	result, err := Build(context.Background(), Config{CutoffUTC: "2026-12-02T00:00:00Z", SourceMap: values[0], IdentityKey: values[1], HermesState: values[2], Output: out, TitlesOutput: title})
 	if err != nil {
 		t.Fatal(err)
 	}

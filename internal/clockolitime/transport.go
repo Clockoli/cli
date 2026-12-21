@@ -130,6 +130,9 @@ func transportRead(parent *os.Root, name string, limit int64) ([]byte, os.FileIn
 		return nil, nil, err
 	}
 	defer file.Close()
+	return transportReadHandle(file, limit)
+}
+func transportReadHandle(file *os.File, limit int64) ([]byte, os.FileInfo, error) {
 	stat, err := file.Stat()
 	if err != nil || stat.Size() > limit || stat.Size() < 0 {
 		return nil, nil, errTransport
@@ -201,7 +204,14 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 	defer bridge.Close()
 	markerName := nonce + ".complete.json"
 	manifestName := nonce + ".manifest.json"
-	markerBytes, markerInfo, err := transportRead(bridge, markerName, 4096)
+	// Keep the identity pinned through the final reopen. Linux can
+	// recycle the inode immediately after an unlink of the last handle.
+	markerPin, err := checkedFile(bridge, markerName, "")
+	if err != nil {
+		return fail()
+	}
+	defer markerPin.Close()
+	markerBytes, markerInfo, err := transportReadHandle(markerPin, 4096)
 	if err != nil {
 		return fail()
 	}
@@ -214,7 +224,14 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 	if json.Unmarshal(markerBytes, &marker) != nil || marker.Version != 1 || marker.Nonce != nonce || !transportHashRE.MatchString(marker.ManifestSHA256) {
 		return fail()
 	}
-	manifestBytes, manifestInfo, err := transportRead(bridge, manifestName, 256<<10)
+	// Keep the identity pinned through the final reopen. Linux can
+	// recycle the inode immediately after an unlink of the last handle.
+	manifestPin, err := checkedFile(bridge, manifestName, "")
+	if err != nil {
+		return fail()
+	}
+	defer manifestPin.Close()
+	manifestBytes, manifestInfo, err := transportReadHandle(manifestPin, 256<<10)
 	if err != nil {
 		return fail()
 	}

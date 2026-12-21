@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"os/exec"
@@ -45,7 +46,7 @@ func automaticPrivateInput(root, name string, body []byte) (string, error) {
 		return "", err
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != int64(len(body)) {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 || info.Size() != int64(len(body)) {
 		return "", errors.New("unsafe private input")
 	}
 	got, err := os.ReadFile(path)
@@ -88,7 +89,7 @@ func automaticCodexModel() (string, error) {
 
 func automaticEmptyHermesState(path string) error {
 	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		if !info.Mode().IsRegular() || privatefs.Perm(path, info) != 0600 {
 			return errors.New("unsafe Hermes state")
 		}
 		if err := ai.CheckHermesSourceSealed(path); err != nil {
@@ -807,7 +808,7 @@ func automaticMatchingProgressScope(t clockolitime.TransportSnapshot, c attribut
 	// LoadTransport still verifies the exact head before reporting complete.
 	repository := t.Repository
 	repository.HeadSHA = ""
-	parts := []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, generalLexicalAlgorithmVersion, portPromptVersion}
+	parts := []any{automaticMatchingProgressVersion, t.Snapshot, repository, t.Actors, c.prepare.CohortStartUTC, executable, model, activeScope(), portPromptVersion}
 	if pinned := t.Snapshot.PinnedTask(); pinned != nil {
 		parts = append(parts, pinned)
 	}

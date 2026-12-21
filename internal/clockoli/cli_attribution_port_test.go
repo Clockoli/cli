@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,7 +46,7 @@ func TestPortOfflineBuildsPythonBatchWithoutInference(t *testing.T) {
 	out := filepath.Join(dir, "offline")
 	var stdout, stderr bytes.Buffer
 	args := []string{"attribution", "port-offline", "--activity-db", activity, "--manifest", manifest, "--graph", graph, "--output", out}
-	if code := Run(args, &stdout, &stderr); code != 0 {
+	if code := Run(append(args, "--cohort-start-utc", "2026-11-19T00:00:00Z", "--cutoff-utc", "2026-11-21T00:00:00Z"), &stdout, &stderr); code != 0 {
 		t.Fatalf("offline command failed with code %d and stderr %q", code, stderr.String())
 	}
 	wire, err := os.ReadFile(filepath.Join(out, "provider-wire-stdin.txt"))
@@ -55,7 +56,7 @@ func TestPortOfflineBuildsPythonBatchWithoutInference(t *testing.T) {
 	if !bytes.HasPrefix(wire, []byte("You are a bounded task-attribution classifier")) || !bytes.HasSuffix(wire, []byte("\n")) || !bytes.Contains(wire, []byte(`"task_catalog"`)) {
 		t.Fatal("batch wire was not written with the reference prompt")
 	}
-	if code := Run(args, &stdout, &stderr); code == 0 {
+	if code := Run(append(args, "--cohort-start-utc", "2026-11-19T00:00:00Z", "--cutoff-utc", "2026-11-21T00:00:00Z"), &stdout, &stderr); code == 0 {
 		t.Fatal("offline command overwrote private output")
 	}
 }
@@ -101,11 +102,11 @@ func TestPortPrepareBuildsSourceCorpusActivityAndOneBatch(t *testing.T) {
 	out := filepath.Join(dir, "prepared")
 	var stdout, stderr bytes.Buffer
 	args := []string{"attribution", "port-prepare", "--source-map", mapPath, "--identity-key", key, "--alias-key", alias, "--hermes-state", state, "--manifest", manifest, "--graph", graph, "--output", out}
-	if code := Run(args, &stdout, &stderr); code != 0 {
+	if code := Run(append(args, "--cohort-start-utc", "2026-11-19T00:00:00Z", "--cutoff-utc", "2026-11-21T00:00:00Z"), &stdout, &stderr); code != 0 {
 		t.Fatalf("port-prepare code %d stderr %q", code, stderr.String())
 	}
 	for _, name := range []string{"index.sqlite", "titles.sqlite", "segments.sqlite", "activity.sqlite", filepath.Join("batch", "provider-wire-stdin.txt")} {
-		if info, err := os.Stat(filepath.Join(out, name)); err != nil || info.Mode().Perm()&0077 != 0 {
+		if info, err := os.Stat(filepath.Join(out, name)); err != nil || privatefs.Perm(filepath.Join(out, name), info)&0077 != 0 {
 			t.Fatalf("missing or exposed %s: %v", name, err)
 		}
 	}
@@ -152,7 +153,7 @@ func TestPortPrepareBuildsSourceCorpusActivityAndOneBatch(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(out+"-empty", "batch", "provider-wire-stdin.txt")); !os.IsNotExist(err) {
 		t.Fatalf("empty cohort fabricated a provider wire: %v", err)
 	}
-	if code := Run(args, &stdout, &stderr); code == 0 {
+	if code := Run(append(args, "--cohort-start-utc", "2026-11-19T00:00:00Z", "--cutoff-utc", "2026-11-21T00:00:00Z"), &stdout, &stderr); code == 0 {
 		t.Fatal("existing output overwritten")
 	}
 }

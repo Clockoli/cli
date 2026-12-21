@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 )
 
 type attributionRunFlags struct {
+	generic                                                                     *genericMapping
 	prepare                                                                     AttributionRunPreparation
 	cacheRoot, provider, codexExecutable, codexModel, reviewedSHA, testResponse string
 	automatic                                                                   bool
@@ -228,7 +230,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		return 1
 	}
 	info, err := os.Lstat(c.cacheRoot)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() || privatefs.Perm(c.cacheRoot, info)&0077 != 0 {
 		fmt.Fprintln(diag, "Run requires an existing owner-only cache root")
 		return 2
 	}
@@ -285,7 +287,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 			c.prepare.Output = candidate
 			break
 		}
-		if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if e != nil || !info.IsDir() || privatefs.Perm(candidate, info)&0077 != 0 {
 			break
 		}
 		seal, e := os.Lstat(filepath.Join(candidate, "complete.json"))
@@ -311,7 +313,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 			}
 			continue
 		}
-		if e != nil || !seal.Mode().IsRegular() || seal.Mode().Perm()&0077 != 0 {
+		if e != nil || !seal.Mode().IsRegular() || privatefs.Perm(filepath.Join(candidate, "complete.json"), seal)&0077 != 0 {
 			break
 		}
 		c.prepare.Output = candidate
@@ -345,6 +347,11 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		attributionRunReport(out, "partial", 0, "", 0, 0)
 		return 1
 	}
+	return runPreparedAttribution(c, prepared, snapshot, inventory, key, automatic, out, diag, beforePublish)
+}
+
+// All source types share wire validation, inference, reuse and publication.
+func runPreparedAttribution(c attributionRunFlags, prepared AttributionRunPrepared, snapshot clockolitime.AttributionSnapshot, inventory map[string]attributionsource.Entry, key [32]byte, automatic bool, out, diag io.Writer, beforePublish func() error) int {
 	wire, err := os.ReadFile(prepared.Wire)
 	if err != nil {
 		fmt.Fprintln(diag, "Prepared batch unavailable")
@@ -383,7 +390,11 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		return 1
 	}
 	defer p.store.Close()
-	beforePublish = attributionRunSourceGate(ctx, p, inventory, automatic, beforePublish)
+	if c.generic == nil {
+		beforePublish = attributionRunSourceGate(ctx, p, inventory, automatic, beforePublish)
+	} else if beforePublish == nil || beforePublish() != nil {
+		return 1
+	}
 	inferPort := prepared.Port
 	if len(cases) != 0 || automatic && len(p.input.Evidence) > 0 {
 		var planErr error
@@ -488,7 +499,7 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		if c.provider == "codex" {
 			path := filepath.Join(inferPort, "batch", "validated-results.json")
 			info, fileErr := os.Lstat(path)
-			if fileErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			if fileErr != nil || !info.Mode().IsRegular() || privatefs.Perm(path, info)&0077 != 0 {
 				fmt.Fprintln(diag, "Persisted batch context conflicts with current inputs; no reinference")
 				return 1
 			}
@@ -521,6 +532,9 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 	} else if c.provider == "test" && len(p.reused) != 0 {
 		record, calls, err = incrementalTestResponse(c, fingerprint, p.fullCases, cases)
 	} else {
+		if c.generic != nil && beforePublish() != nil {
+			return 1
+		}
 		record, calls, err = runAttributionValidatedBatch(c, inferPort, fingerprint, cases)
 	}
 	if err != nil {
