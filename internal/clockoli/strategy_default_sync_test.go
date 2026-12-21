@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,9 @@ import (
 // Exercise the ordinary sync entry point, including collector and bridge,
 // with a local runner. No Codex executable or external provider is involved.
 func TestOrdinarySyncUsesSessionMatchingAndRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the static bridge fixture uses Unix private-directory permissions")
+	}
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
