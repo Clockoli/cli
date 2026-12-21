@@ -117,7 +117,7 @@ func TestChatGPTImportInterruptedMetadataReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := chatgptimport.Conversation{ID: "native", CurrentNode: "u", Messages: []chatgptimport.Message{{NodeID: "u", MessageID: "m", Role: "user", Text: "Implement a task", TimestampMS: 1700000000000, TimeKnown: true, Selected: true}}}
-	if _, err = s.db.ExecContext(ctx, `CREATE TRIGGER reject_chatgpt BEFORE INSERT ON chatgpt_messages BEGIN SELECT RAISE(FAIL,'interrupted'); END`); err != nil {
+	if _, err = s.db.ExecContext(ctx, `CREATE TRIGGER reject_chatgpt BEFORE INSERT ON chat_messages BEGIN SELECT RAISE(FAIL,'interrupted'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.ImportChatGPTConversation(ctx, "personal", c, false); err == nil {

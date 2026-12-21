@@ -127,6 +127,12 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "import-chats" {
+		return runImportChats(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "match-chats" {
+		return runMatchChats(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "import-chatgpt" {
 		return runImportChatGPT(args[1:], stdout, stderr)
 	}
@@ -148,6 +154,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "       clockoli attribution port-infer --prepared PRIVATE_PORT_DIRECTORY --codex-executable ABSOLUTE_PATH --codex-model MODEL --reviewed-sha256 HEX_DIGEST --ack-codex-read-only-risk")
 		fmt.Fprintln(stdout, "       clockoli import-chatgpt --source conversations.json|EXPORT_DIRECTORY --account LOCAL_ACCOUNT [--db PATH] [--dry-run]")
 		fmt.Fprintln(stdout, "       clockoli match-chatgpt --account LOCAL_ACCOUNT --from YYYY-MM-DD --to EXCLUSIVE_DATE --provider codex --ack-codex-read-only-risk [--db PATH]")
+		fmt.Fprintln(stdout, "       clockoli import-chats --source EXPORT_FILE_OR_DIRECTORY --account LOCAL_ACCOUNT --from YYYY-MM-DD --to EXCLUSIVE_DATE --provider codex --ack-codex-read-only-risk [--format chatgpt|claude|gemini] [--db PATH] [--dry-run]")
+		fmt.Fprintln(stdout, "       clockoli import-chats --source EXPORT_FILE_OR_DIRECTORY --account LOCAL_ACCOUNT [--format chatgpt|claude|gemini] [--db PATH] [--dry-run]")
+		fmt.Fprintln(stdout, "       clockoli match-chats --account LOCAL_ACCOUNT --from YYYY-MM-DD --to EXCLUSIVE_DATE [--format all|chatgpt|claude|gemini] --provider codex --ack-codex-read-only-risk [--db PATH] (compatibility)")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {

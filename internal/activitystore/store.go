@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 34
+const schemaVersion = 35
 
 type Options struct {
 	ConfigDir string
@@ -1369,6 +1369,36 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: ChatGPT migration failed")
 		}
 	}
+	if v < 35 {
+		// Retain every existing ChatGPT row and its stable evidence/source IDs.
+		// The two tables become the shared projection for exported chat formats.
+		var shared int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chat_conversations'`).Scan(&shared); e != nil {
+			return errors.New("activitystore: chat export migration failed")
+		}
+		if shared == 0 {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE chatgpt_conversations RENAME TO chat_conversations;
+ ALTER TABLE chatgpt_messages RENAME TO chat_messages;
+ ALTER TABLE chat_conversations ADD COLUMN format TEXT NOT NULL DEFAULT 'chatgpt'`); e != nil {
+				return errors.New("activitystore: chat export migration failed")
+			}
+		} else {
+			// A previously migrated database may have had its user_version
+			// lowered by a recovery tool. Merge any legacy rows by native IDs.
+			if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO chat_conversations(id,account_id,source_id,title,current_node,branches,skipped,format)
+ SELECT id,account_id,source_id,title,current_node,branches,skipped,'chatgpt' FROM chatgpt_conversations;
+ INSERT OR IGNORE INTO chat_messages(evidence_id,conversation_id,node_id,message_id,role,timestamp_ms,time_known,ordinal,selected,text,text_digest,unsupported)
+ SELECT evidence_id,conversation_id,node_id,message_id,role,timestamp_ms,time_known,ordinal,selected,text,text_digest,unsupported FROM chatgpt_messages;
+ DROP TABLE chatgpt_messages;
+ DROP TABLE chatgpt_conversations`); e != nil {
+				return errors.New("activitystore: chat export migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_chat_account_format ON chat_conversations(account_id,format);
+ PRAGMA user_version=35`); e != nil {
+			return errors.New("activitystore: chat export migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1421,10 +1451,15 @@ func (s *Store) SourceID(harness, typ, path string) (string, error) {
 	return s.ScopedID("source", harness, typ, filepath.Clean(absolute)), nil
 }
 func validHarness(s string) bool {
-	return oneOf(s, "chatgpt", "kimi", "kilocode", "crush", "droid", "cline-cli", "cursor-agent", "mistral-vibe", "codebuff", "omp", "codewhale", "devin", "ibm-bob", "kimi-code", "lingtai-tui", "mux", "open-design", "quickdesk", "warp", "zed", "zerostack", "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
+	return oneOf(s, "chatexport", "chatgpt", "kimi", "kilocode", "crush", "droid", "cline-cli", "cursor-agent", "mistral-vibe", "codebuff", "omp", "codewhale", "devin", "ibm-bob", "kimi-code", "lingtai-tui", "mux", "open-design", "quickdesk", "warp", "zed", "zerostack", "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
 }
 func validType(s string) bool {
 	return oneOf(s, "jsonl", "json", "sqlite", "file", "directory", "snapshot")
+}
+
+func isChatExportSource(source Source) bool {
+	return source.Harness == "chatgpt" && source.Type == "json" ||
+		source.Harness == "chatexport" && source.Type == "snapshot"
 }
 
 // StoredSources lists only HMAC source IDs and replayable cursor metadata for
@@ -1641,7 +1676,7 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	if e = snapshotSourceObservations(ctx, tx, b.Source.ID); e != nil {
 		return e
 	}
-	if b.Source.Harness != "chatgpt" {
+	if !isChatExportSource(b.Source) {
 		if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
 			return errors.New("activitystore: source time snapshot failed")
 		}
@@ -1845,7 +1880,7 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	if e = reconcileSourceObservations(ctx, tx, b.Source.ID, exists && (b.Replace || old.Generation != b.Source.Generation || old.Offset != b.Source.Offset || old.Fingerprint != b.Source.Fingerprint || old.Status != b.Source.Status || old.SourceSize != b.Source.SourceSize || old.SourceIdentity != b.Source.SourceIdentity)); e != nil {
 		return e
 	}
-	if b.Source.Harness != "chatgpt" {
+	if !isChatExportSource(b.Source) {
 		if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
 			return errors.New("activitystore: source time reconciliation failed")
 		}
