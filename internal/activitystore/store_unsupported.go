@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/Clockoli/cli/internal/chatgptimport"
 	"github.com/Clockoli/cli/internal/clockolitime"
 )
 
@@ -473,4 +474,31 @@ func (*Store) ReplayOwner(context.Context, ReconciliationCandidateSet) (int64, s
 }
 func (*Store) EnrichClaudeOutput(context.Context, string, CursorState, []UsageEvent) error {
 	return errUnsupported
+}
+
+type ChatGPTImportResult struct{ Added, Updated, Repeated, Skipped, Unsupported, UnknownTime, Branches int }
+type ChatGPTStoredMessage struct {
+	Evidence, Conversation, Role, Text, Title string
+	TimestampMS, Ordinal                      int64
+	TimeKnown, Selected                       bool
+}
+type ChatGPTLinkReport struct {
+	Evidence                  string `json:"evidence"`
+	Task                      string `json:"task"`
+	Title                     string `json:"title,omitempty"`
+	State                     string `json:"state"`
+	ExecutionMS, NativeTokens *int64
+}
+
+func (*Store) ImportChatGPTConversation(context.Context, string, chatgptimport.Conversation, bool) (ChatGPTImportResult, error) {
+	return ChatGPTImportResult{}, errUnsupported
+}
+func (*Store) ChatGPTMessages(context.Context, string) ([]ChatGPTStoredMessage, error) {
+	return nil, errUnsupported
+}
+func (*Store) ChatGPTMessagesWindow(context.Context, string, int64, int64) ([]ChatGPTStoredMessage, int, error) {
+	return nil, 0, errUnsupported
+}
+func (*Store) ChatGPTLinks(context.Context, string, string) ([]ChatGPTLinkReport, error) {
+	return nil, errUnsupported
 }

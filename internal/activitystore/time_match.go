@@ -154,7 +154,7 @@ func (s *Store) ReconcileTime(ctx context.Context, lowerMS, upperMS int64, limit
 		var id string
 		var stamp int64
 		if e == nil {
-			err := tx.QueryRowContext(ctx, `SELECT id,timestamp_ms FROM observations INDEXED BY idx_observations_time WHERE timestamp_ms>=? AND timestamp_ms<? AND (timestamp_ms>? OR (timestamp_ms=? AND id>?)) ORDER BY timestamp_ms,id LIMIT 1`, cursor, end, cursor, cursor, cursorID).Scan(&id, &stamp)
+			err := tx.QueryRowContext(ctx, `SELECT o.id,o.timestamp_ms FROM observations o INDEXED BY idx_observations_time JOIN sources s ON s.source_id=o.source_id AND s.harness!='chatgpt' WHERE o.timestamp_ms>=? AND o.timestamp_ms<? AND (o.timestamp_ms>? OR (o.timestamp_ms=? AND o.id>?)) ORDER BY o.timestamp_ms,o.id LIMIT 1`, cursor, end, cursor, cursor, cursorID).Scan(&id, &stamp)
 			if err == sql.ErrNoRows {
 				if _, err = tx.ExecContext(ctx, `DELETE FROM time_ranges WHERE id=?`, rangeID); err != nil {
 					return TimeMatchResult{}, timeFailure()
@@ -165,7 +165,7 @@ func (s *Store) ReconcileTime(ctx context.Context, lowerMS, upperMS int64, limit
 				return TimeMatchResult{}, timeFailure()
 			}
 		} else {
-			err := tx.QueryRowContext(ctx, `SELECT o.id,o.timestamp_ms FROM observations o INDEXED BY idx_observations_time WHERE (o.timestamp_ms,o.id)>(?,?) AND o.timestamp_ms<? AND NOT EXISTS(SELECT 1 FROM time_assignments a WHERE a.obs_id=o.id) ORDER BY o.timestamp_ms,o.id LIMIT 1`, rollingAfterMS, rollingAfterID, upperMS).Scan(&id, &stamp)
+			err := tx.QueryRowContext(ctx, `SELECT o.id,o.timestamp_ms FROM observations o INDEXED BY idx_observations_time JOIN sources s ON s.source_id=o.source_id AND s.harness!='chatgpt' WHERE (o.timestamp_ms,o.id)>(?,?) AND o.timestamp_ms<? AND NOT EXISTS(SELECT 1 FROM time_assignments a WHERE a.obs_id=o.id) ORDER BY o.timestamp_ms,o.id LIMIT 1`, rollingAfterMS, rollingAfterID, upperMS).Scan(&id, &stamp)
 			if err == sql.ErrNoRows {
 				break
 			}
@@ -189,7 +189,7 @@ func (s *Store) ReconcileTime(ctx context.Context, lowerMS, upperMS int64, limit
 	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM time_ranges`).Scan(&ranges); e != nil {
 		return TimeMatchResult{}, timeFailure()
 	}
-	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM observations o INDEXED BY idx_observations_time WHERE o.timestamp_ms>=? AND o.timestamp_ms<? AND NOT EXISTS(SELECT 1 FROM time_assignments a WHERE a.obs_id=o.id)`, lowerMS, upperMS).Scan(&rolling); e != nil {
+	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM observations o INDEXED BY idx_observations_time JOIN sources s ON s.source_id=o.source_id AND s.harness!='chatgpt' WHERE o.timestamp_ms>=? AND o.timestamp_ms<? AND NOT EXISTS(SELECT 1 FROM time_assignments a WHERE a.obs_id=o.id)`, lowerMS, upperMS).Scan(&rolling); e != nil {
 		return TimeMatchResult{}, timeFailure()
 	}
 	out.Remaining = ranges + rolling
@@ -332,7 +332,7 @@ func (s *Store) ListTimeDecisions(ctx context.Context, lowerMS, upperMS int64, l
 	if !validTimeWindow(lowerMS, upperMS) || limit < 1 || limit > 1000 || !(afterMS == -1 && afterID == "" || afterMS >= lowerMS && afterMS < upperMS && digest(afterID)) {
 		return TimeDecisionPage{}, errors.New("activitystore: invalid time window, limit or cursor")
 	}
-	query := `SELECT o.id,o.timestamp_ms,COALESCE(a.status,'pending'),(SELECT count(*) FROM time_candidates c WHERE c.obs_id=o.id) FROM observations o INDEXED BY idx_observations_time LEFT JOIN time_assignments a ON a.obs_id=o.id WHERE o.timestamp_ms>=? AND o.timestamp_ms<?`
+	query := `SELECT o.id,o.timestamp_ms,COALESCE(a.status,'pending'),(SELECT count(*) FROM time_candidates c WHERE c.obs_id=o.id) FROM observations o INDEXED BY idx_observations_time JOIN sources s ON s.source_id=o.source_id AND s.harness!='chatgpt' LEFT JOIN time_assignments a ON a.obs_id=o.id WHERE o.timestamp_ms>=? AND o.timestamp_ms<?`
 	var rows *sql.Rows
 	var e error
 	if afterMS == -1 {

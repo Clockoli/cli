@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 33
+const schemaVersion = 34
 
 type Options struct {
 	ConfigDir string
@@ -1353,6 +1353,22 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: JSONL append proof migration failed")
 		}
 	}
+	if v < 34 {
+		// ChatGPT content is encrypted with the local identity key. The native
+		// conversation and message identifiers remain keyed, never stored raw.
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS chatgpt_conversations(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(source_id),
+ title BLOB NOT NULL, current_node TEXT NOT NULL, branches INTEGER NOT NULL, skipped TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS chatgpt_messages(
+ evidence_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES chatgpt_conversations(id),
+ node_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL,
+ timestamp_ms INTEGER NOT NULL, time_known INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+ selected INTEGER NOT NULL, text BLOB NOT NULL, text_digest TEXT NOT NULL, unsupported INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS idx_chatgpt_selected ON chatgpt_messages(conversation_id,selected,ordinal);
+ PRAGMA user_version=34`); e != nil {
+			return errors.New("activitystore: ChatGPT migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1405,7 +1421,7 @@ func (s *Store) SourceID(harness, typ, path string) (string, error) {
 	return s.ScopedID("source", harness, typ, filepath.Clean(absolute)), nil
 }
 func validHarness(s string) bool {
-	return oneOf(s, "kimi", "kilocode", "crush", "droid", "cline-cli", "cursor-agent", "mistral-vibe", "codebuff", "omp", "codewhale", "devin", "ibm-bob", "kimi-code", "lingtai-tui", "mux", "open-design", "quickdesk", "warp", "zed", "zerostack", "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
+	return oneOf(s, "chatgpt", "kimi", "kilocode", "crush", "droid", "cline-cli", "cursor-agent", "mistral-vibe", "codebuff", "omp", "codewhale", "devin", "ibm-bob", "kimi-code", "lingtai-tui", "mux", "open-design", "quickdesk", "warp", "zed", "zerostack", "hermes", "claude", "codex", "cursor", "gemini", "opencode", "aider", "goose", "qoder", "windsurf", "cody", "forge", "zcode", "unknown")
 }
 func validType(s string) bool {
 	return oneOf(s, "jsonl", "json", "sqlite", "file", "directory", "snapshot")
@@ -1625,8 +1641,10 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	if e = snapshotSourceObservations(ctx, tx, b.Source.ID); e != nil {
 		return e
 	}
-	if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
-		return errors.New("activitystore: source time snapshot failed")
+	if b.Source.Harness != "chatgpt" {
+		if e = sourceTimeSnapshot(ctx, tx, b.Source.ID, b.Replace, b.Observations); e != nil {
+			return errors.New("activitystore: source time snapshot failed")
+		}
 	}
 	affected := map[string]bool{}
 	affectedSessions := map[string]bool{}
@@ -1827,8 +1845,10 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 	if e = reconcileSourceObservations(ctx, tx, b.Source.ID, exists && (b.Replace || old.Generation != b.Source.Generation || old.Offset != b.Source.Offset || old.Fingerprint != b.Source.Fingerprint || old.Status != b.Source.Status || old.SourceSize != b.Source.SourceSize || old.SourceIdentity != b.Source.SourceIdentity)); e != nil {
 		return e
 	}
-	if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
-		return errors.New("activitystore: source time reconciliation failed")
+	if b.Source.Harness != "chatgpt" {
+		if e = reconcileSourceTime(ctx, tx, s, b.Source.ID, b.Replace, b.Observations); e != nil {
+			return errors.New("activitystore: source time reconciliation failed")
+		}
 	}
 	if b.Replace {
 		// Retain stale context through reconciliation, then release its old
