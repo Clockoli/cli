@@ -45,7 +45,7 @@ func runAttributionValidatedBatch(c attributionRunFlags, port, fingerprint strin
 		operation.Eligible = time.Now().UnixMilli()
 	}
 	var summary, inferDiagnostic bytes.Buffer
-	if runAttributionPortInfer([]string{"--prepared", port, "--codex-executable", c.codexExecutable, "--codex-model", c.codexModel, "--reviewed-sha256", fingerprint, "--ack-codex-read-only-risk"}, &summary, &inferDiagnostic) != 0 {
+	if runAttributionPortInferScoped([]string{"--prepared", port, "--codex-executable", c.codexExecutable, "--codex-model", c.codexModel, "--reviewed-sha256", fingerprint, "--ack-codex-read-only-risk"}, &summary, &inferDiagnostic, true) != 0 {
 		// Only classify known constant diagnostics. Never forward provider output,
 		// paths, or an unforeseen error from the lower-level CLI.
 		switch strings.TrimSpace(inferDiagnostic.String()) {

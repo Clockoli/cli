@@ -2,8 +2,6 @@ package clockoli
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -311,12 +309,7 @@ func strategyChatPass(ctx context.Context, store *activitystore.Store, transport
 	if err != nil {
 		return empty, 0, nil, err
 	}
-	sha := sha256.Sum256(graph)
-	p.Graph, err = automaticPrivateInput(root, "graph-"+hex.EncodeToString(sha[:])+".json", graph)
-	if err != nil {
-		return empty, 0, nil, err
-	}
-	if err = runPreparationTasks(ctx, store, p, transport.Snapshot); err != nil {
+	if err = runPreparationTasksWithGraph(ctx, store, p, transport.Snapshot, graph); err != nil {
 		return empty, 0, nil, err
 	}
 	records, tasks, err := strategyIncrementalCatalog(store, scope, transport.Snapshot)

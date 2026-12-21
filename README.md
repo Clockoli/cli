@@ -16,6 +16,13 @@ clockoli attribution background status
 
 The first command grants local history collection and inference consent and performs the same session-based matching used by the background job. By default, the job collects every 3 minutes and matches every 30 minutes when work is due. `clockoli attribution background disable` stops the job. An existing launchd job keeps its configured intervals until disabled and enabled again; old jobs with an algorithm flag continue to tick with a migration warning. Historical experiment replay is available through `clockoli attribution replay`. The installed CLI and scheduler are not changed merely by building this branch.
 
+
+Ordinary sync periodically removes disposable attribution preparations after 14 days, or sooner to keep the disposable portion of each managed cache at about 512 MiB and 512 workspaces. Local diagnostics and rebuildable resource markers have separate 30-day retention and size limits. The live session matcher keeps its verified catalog graph in memory instead of writing a new copy for each revision.
+
+The browser bridge retains up to eight recent completed exports for the active account and repository under ordinary use. Sync also expires exports older than 48 hours while retaining the latest two. The active request, newly completed exports that a reader may still be using, and unrecognized files are protected. Copy a snapshot to a separate private directory if you need it for offline replay.
+
+The database, assignments, verified provider receipts, and reservations for uncertain requests are durable and outside the disposable cache limit. Maintenance leaves caller-supplied offline replay directories alone.
+
 ## Bootstrap
 
 The repository was initialized from [WakaTime CLI](https://github.com/wakatime/wakatime-cli) at commit `7ab26b5db6fe233fd7ead543bf70ffae2dd7c188` (BSD-3-Clause). Preserve its original copyright, license and history.

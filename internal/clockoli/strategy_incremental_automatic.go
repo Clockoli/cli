@@ -2,8 +2,6 @@ package clockoli
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"math"
 	"path/filepath"
@@ -53,12 +51,7 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 	if err != nil {
 		return summary, 0, err
 	}
-	digest := sha256.Sum256(graph)
-	p.Graph, err = automaticPrivateInput(root, "graph-"+hex.EncodeToString(digest[:])+".json", graph)
-	if err != nil {
-		return summary, 0, err
-	}
-	if err := runPreparationTasks(ctx, store, p, transport.Snapshot); err != nil {
+	if err := runPreparationTasksWithGraph(ctx, store, p, transport.Snapshot, graph); err != nil {
 		return summary, 0, err
 	}
 	records, tasks, err := strategyIncrementalCatalog(store, scopeID, transport.Snapshot)

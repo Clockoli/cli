@@ -116,6 +116,15 @@ func TestOrdinarySyncUsesSessionMatchingAndRestart(t *testing.T) {
 	if _, err := clockolitime.LoadTransport(bridge, nonce); err != nil {
 		t.Fatal(err)
 	}
+	old := time.Now().Add(-attributionCacheMaxAge - time.Hour)
+	cache := filepath.Join(filepath.Dir(consent), "cache")
+	expired := filepath.Join(cache, strings.Repeat("a", 32))
+	cacheTestFile(t, filepath.Join(expired, "manifest.json"), "regenerable", old)
+	if err := os.Chtimes(expired, old, old); err != nil {
+		t.Fatal(err)
+	}
+	preserved := filepath.Join(cache, strings.Repeat("b", 32), "port", "batch", "validated-results.json")
+	cacheTestFile(t, preserved, "legacy receipt", old)
 	runner := &inertStrategyRunner{}
 	provider := func() (string, ap.StructuredRunner, error) { return "synthetic-model", runner, nil }
 	var out, diag bytes.Buffer
@@ -123,6 +132,15 @@ func TestOrdinarySyncUsesSessionMatchingAndRestart(t *testing.T) {
 	// available Claude instruction must still publish its verified resources.
 	if code := runSyncPassWithProvider(nil, &out, &diag, nil, provider); code != 1 || runner.calls != 1 {
 		t.Fatalf("ordinary manual sync: code=%d calls=%d out=%s diag=%s", code, runner.calls, out.String(), diag.String())
+	}
+	if _, err := os.Stat(expired); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ordinary sync failed to reclaim expired cache: %v", err)
+	}
+	if b, err := os.ReadFile(preserved); err != nil || string(b) != "legacy receipt" {
+		t.Fatalf("ordinary sync changed an existing receipt: %v", err)
+	}
+	if graphs, err := filepath.Glob(filepath.Join(filepath.Dir(consent), "graph-*.json")); err != nil || len(graphs) != 0 {
+		t.Fatalf("ordinary matching left a redundant catalog graph: %d %v", len(graphs), err)
 	}
 	if !bytes.Contains(out.Bytes(), []byte(`"session"`)) || bytes.Contains(out.Bytes(), []byte(`"strategy-d"`)) {
 		t.Fatalf("ordinary status exposed algorithm or missed session matching: %s", out.String())

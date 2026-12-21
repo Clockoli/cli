@@ -259,6 +259,15 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		fmt.Fprintln(diag, "Unable to initialize private attribution state")
 		return 1
 	}
+	now := time.Now()
+	if d == nil || cacheMaintenanceDue(d.CacheMaintenance, now) {
+		if err := pruneAttributionArtifacts(filepath.Dir(path), now); err != nil {
+			fmt.Fprintln(diag, "Some disposable attribution cache files could not be cleaned")
+		}
+		if d != nil {
+			d.CacheMaintenance = now.UnixMilli()
+		}
+	}
 	if d != nil && !d.ResponsesReady {
 		d.ResponsesReady = refreshLinkedResponses(context.Background())
 	}
@@ -340,6 +349,12 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if operation != nil {
 		operation.Bridge = time.Now().UnixMilli()
 	}
+	defer func() {
+		if err := clockolitime.PruneBridgeExports(transport, time.Now()); err != nil {
+			fmt.Fprintln(diag, "Some old browser bridge exports could not be cleaned")
+		}
+	}()
+
 	model, runner, providerErr := provider()
 	if providerErr != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "semantic_model_unavailable"), 1)

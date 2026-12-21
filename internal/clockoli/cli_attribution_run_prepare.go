@@ -394,7 +394,16 @@ func runPreparationManifest(snapshot clockolitime.AttributionSnapshot) ([]byte, 
 // changes revise only the affected task; exact case keys guard offered context.
 func runPreparationTasks(ctx context.Context, store *activitystore.Store, c AttributionRunPreparation, snapshot clockolitime.AttributionSnapshot) error {
 	graphRaw, err := os.ReadFile(c.Graph)
-	if err != nil || len(graphRaw) > 8<<20 {
+	if err != nil {
+		return errors.New("task graph unavailable")
+	}
+	return runPreparationTasksWithGraph(ctx, store, c, snapshot, graphRaw)
+}
+
+// An already verified live graph can be consumed without writing another
+// content-addressed copy on every catalog revision.
+func runPreparationTasksWithGraph(ctx context.Context, store *activitystore.Store, c AttributionRunPreparation, snapshot clockolitime.AttributionSnapshot, graphRaw []byte) error {
+	if len(graphRaw) > 8<<20 {
 		return errors.New("task graph unavailable")
 	}
 	var graph struct {

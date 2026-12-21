@@ -43,14 +43,15 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
-	Engine          string          `json:"engine,omitempty"`
-	EvidenceVersion int             `json:"evidence_version,omitempty"`
-	Buffered        map[string]bool `json:"collected_while_busy,omitempty"`
-	Recent          bool            `json:"recent_peers,omitempty"`
-	Pending         map[string]bool `json:"pending_agents,omitempty"`
-	Catalog         string          `json:"catalog_digest,omitempty"`
-	Maintenance     int64           `json:"maintenance_ms,omitempty"`
-	Direct          bool            `json:"direct_only,omitempty"`
+	Engine           string          `json:"engine,omitempty"`
+	EvidenceVersion  int             `json:"evidence_version,omitempty"`
+	Buffered         map[string]bool `json:"collected_while_busy,omitempty"`
+	Recent           bool            `json:"recent_peers,omitempty"`
+	Pending          map[string]bool `json:"pending_agents,omitempty"`
+	Catalog          string          `json:"catalog_digest,omitempty"`
+	Maintenance      int64           `json:"maintenance_ms,omitempty"`
+	CacheMaintenance int64           `json:"cache_maintenance_ms,omitempty"`
+	Direct           bool            `json:"direct_only,omitempty"`
 	dailyHealth
 	Groups          map[string]dailyMatch `json:"groups,omitempty"`
 	Sources         []collectionHarness   `json:"sources,omitempty"`

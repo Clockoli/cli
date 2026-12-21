@@ -41,6 +41,10 @@ func syncPortBatchDir(path string) error {
 }
 
 func runAttributionPortInfer(args []string, stdout, stderr io.Writer) int {
+	return runAttributionPortInferScoped(args, stdout, stderr, false)
+}
+
+func runAttributionPortInferScoped(args []string, stdout, stderr io.Writer, alreadyCacheLocked bool) int {
 	flags := flag.NewFlagSet("attribution port-infer", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	prepared := flags.String("prepared", "", "owner-only offline output directory")
@@ -51,6 +55,16 @@ func runAttributionPortInfer(args []string, stdout, stderr io.Writer) int {
 	if flags.Parse(args) != nil || flags.NArg() != 0 || !filepath.IsAbs(*prepared) || !filepath.IsAbs(*executable) || *model == "" || len(*reviewed) != 64 || !*consent {
 		fmt.Fprintln(stderr, "Port-infer requires --prepared, --codex-executable, --codex-model, --reviewed-sha256 and --ack-codex-read-only-risk")
 		return 2
+	}
+	if !alreadyCacheLocked {
+		if cache := managedPreparedCache(*prepared); cache != "" {
+			lock, err := lockAttributionCache(cache)
+			if err != nil {
+				fmt.Fprintln(stderr, "Private preparation cache busy or unavailable")
+				return 1
+			}
+			defer lock.Close()
+		}
 	}
 	batchDir := filepath.Join(*prepared, "batch")
 	for _, dir := range []string{*prepared, batchDir} {

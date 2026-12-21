@@ -234,6 +234,13 @@ func runWithSealedCatalog(args []string, out, diag io.Writer, automatic bool, se
 		fmt.Fprintln(diag, "Run requires an existing owner-only cache root")
 		return 2
 	}
+	cacheLock, err := lockAttributionCache(c.cacheRoot)
+	if err != nil {
+		fmt.Fprintln(diag, "Private preparation cache busy or unavailable")
+		attributionRunReport(out, "partial", 0, "", 0, 0)
+		return 1
+	}
+	defer cacheLock.Close()
 	// Derive a create-once workspace from the validated snapshot and every
 	// selected source's current bytes. Changed activity/task/graph input gets a
 	// new path while the externally named store keeps its evidence and overrides.
