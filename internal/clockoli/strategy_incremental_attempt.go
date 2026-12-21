@@ -82,7 +82,7 @@ func strategyRecoverCase(root, evidence, caseContext, model string) (strategyInc
 	if errors.Is(err, os.ErrNotExist) {
 		return out, false, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 512 {
+	if err != nil || !info.Mode().IsRegular() || privatefs.Perm(markerPath, info) != 0600 || info.Size() > 512 {
 		return out, true, errors.New("unsafe semantic attempt marker")
 	}
 	raw, err := os.ReadFile(markerPath)
