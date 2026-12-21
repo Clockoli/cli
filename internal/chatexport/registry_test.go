@@ -43,6 +43,28 @@ func TestSyntheticFormats(t *testing.T) {
 	}
 }
 
+func TestClaudeExportBranchPreservesMessagesAndSelectedChain(t *testing.T) {
+	selection, err := Discover(filepath.Join("testdata", "claude-branch.json"), "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Conversation
+	if err = Read(&selection, selection.Files[0], func(c Conversation) error { got = c; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got.Skipped != "" || len(got.Messages) != 5 || got.Branches != 1 || got.CurrentNode != "a2" {
+		t.Fatalf("branch projection: %+v", got)
+	}
+	for i, selected := range []bool{true, true, false, true, true} {
+		if got.Messages[i].Selected != selected {
+			t.Fatalf("message %d selected=%t, want %t", i, got.Messages[i].Selected, selected)
+		}
+	}
+	if got.Messages[2].Unsupported != 1 {
+		t.Fatalf("duplicated attachment count: %d", got.Messages[2].Unsupported)
+	}
+}
+
 func TestUnknownTimeAndRepeatedGeminiPrompt(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "MyActivity.json")

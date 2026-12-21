@@ -110,6 +110,8 @@ func projectClaude(raw json.RawMessage) (Conversation, error) {
 	if item.ChatMessages == nil {
 		return c, fmt.Errorf("Claude conversation %q has no chat_messages", id)
 	}
+	parents := make([]string, 0, len(item.ChatMessages))
+	indices := make(map[string]int, len(item.ChatMessages))
 	for i, rawMessage := range item.ChatMessages {
 		var m struct {
 			UUID        string            `json:"uuid"`
@@ -126,10 +128,6 @@ func projectClaude(raw json.RawMessage) (Conversation, error) {
 		if err := json.Unmarshal(rawMessage, &m); err != nil {
 			return c, err
 		}
-		if m.Parent != "" && i > 0 && m.Parent != c.Messages[i-1].MessageID {
-			c.Skipped = "nonlinear Claude message parents without a verified selected branch"
-			return c, nil
-		}
 		id := m.UUID
 		if id == "" {
 			id = m.ID
@@ -137,6 +135,12 @@ func projectClaude(raw json.RawMessage) (Conversation, error) {
 		if id == "" {
 			id = fmt.Sprintf("position:%d", i)
 		}
+		if _, exists := indices[id]; exists {
+			c.Skipped = "duplicate Claude message identity"
+			return c, nil
+		}
+		indices[id] = i
+		parents = append(parents, m.Parent)
 		role := m.Sender
 		if role == "" {
 			role = m.Role
@@ -155,10 +159,93 @@ func projectClaude(raw json.RawMessage) (Conversation, error) {
 			body = m.Text
 		}
 		stamp, known := exportTime(m.CreatedAt)
-		c.Messages = append(c.Messages, Message{NodeID: id, MessageID: id, Role: role, Text: body, TimestampMS: stamp, TimeKnown: known, Selected: true, Ordinal: int64(i), Unsupported: unsupported + len(m.Attachments) + len(m.Files)})
-		c.CurrentNode = id
+		c.Messages = append(c.Messages, Message{NodeID: id, MessageID: id, Role: role, Text: body, TimestampMS: stamp, TimeKnown: known, Ordinal: int64(i), Unsupported: unsupported + claudeAttachmentCount(m.Attachments, m.Files)})
+	}
+	if len(c.Messages) == 0 {
+		return c, nil
+	}
+	hasParent := false
+	for _, parent := range parents {
+		if parent != "" && strings.Trim(strings.ReplaceAll(parent, "-", ""), "0") != "" {
+			hasParent = true
+			break
+		}
+	}
+	if !hasParent {
+		for i := range c.Messages {
+			c.Messages[i].Selected = true
+		}
+		c.CurrentNode = c.Messages[len(c.Messages)-1].MessageID
+		return c, nil
+	}
+	children := make([]int, len(c.Messages))
+	for i, parent := range parents {
+		if parent == "" || strings.Trim(strings.ReplaceAll(parent, "-", ""), "0") == "" {
+			continue
+		}
+		j, exists := indices[parent]
+		if i == 0 && !exists {
+			continue // Native root marker is outside the exported messages.
+		}
+		if !exists || j >= i {
+			c.Skipped = "unverified Claude message parent relationship"
+			return c, nil
+		}
+		children[j]++
+	}
+	var leaves, assistantLeaves []int
+	for i, count := range children {
+		if count == 0 {
+			leaves = append(leaves, i)
+			if c.Messages[i].Role == "assistant" {
+				assistantLeaves = append(assistantLeaves, i)
+			}
+		}
+	}
+	selected := -1
+	switch {
+	case len(leaves) == 1:
+		selected = leaves[0]
+	case len(assistantLeaves) == 1:
+		// A sole completed assistant branch gives a verified continuation.
+		selected = assistantLeaves[0]
+	default:
+		c.Skipped = "ambiguous Claude conversation branches"
+		return c, nil
+	}
+	c.CurrentNode = c.Messages[selected].MessageID
+	c.Branches = len(leaves) - 1
+	for selected >= 0 {
+		c.Messages[selected].Selected = true
+		parent := parents[selected]
+		if parent == "" || strings.Trim(strings.ReplaceAll(parent, "-", ""), "0") == "" {
+			break
+		}
+		prior, exists := indices[parent]
+		if !exists {
+			break
+		}
+		selected = prior
 	}
 	return c, nil
+}
+
+func claudeAttachmentCount(attachments, files []json.RawMessage) int {
+	seen := map[string]bool{}
+	count := 0
+	for _, raw := range append(append([]json.RawMessage(nil), attachments...), files...) {
+		var item struct {
+			Name string `json:"file_name"`
+		}
+		if json.Unmarshal(raw, &item) == nil && item.Name != "" {
+			if seen[item.Name] {
+				continue
+			}
+			seen[item.Name] = true
+		}
+		count++
+	}
+	return count
 }
 
 func claudeText(raw json.RawMessage) (string, int) {

@@ -1,6 +1,6 @@
 # Local exported chat histories
 
-The built-in `chatexport` source reads unpacked ChatGPT, Claude web/Desktop, and Gemini Apps Activity exports. It uses the existing ActivityStore and Strategy D session matcher. With a date range, one command imports, matches changed instructions, saves decisions and publishes the current calendar. Without a date range, it imports without inference. No separate process, database, login, or WakaTime parser changes are required.
+The built-in `chatexport` source reads unpacked ChatGPT, Claude web/Desktop, and Gemini Apps Activity exports. For Claude, `--source` can point to the export manifest, a downloaded `conversations-000.zip`, or unpacked JSON. It uses the existing ActivityStore and Strategy D session matcher. With a date range, one command imports, matches changed instructions, saves decisions and publishes the current calendar. Without a date range, it imports without inference. No separate process, database, login, or WakaTime parser changes are required.
 
 ```sh
 clockoli import-chats --source /absolute/export --account personal --from 2026-08-26 --to 2026-08-27 --provider codex --ack-codex-read-only-risk --dry-run
@@ -8,6 +8,8 @@ clockoli import-chats --source /absolute/export --account personal --from 2026-0
 ```
 
 `--from` is inclusive UTC; `--to` is exclusive UTC. `--format chatgpt|claude|gemini` resolves ambiguous input. `--dry-run` reports import volume and the classification plan without writing or calling the model. It reports a limited plan if the authorized local task catalog is unavailable. `--db /absolute/private/activity.sqlite` selects an isolated store; calendar publication from a custom database also requires an explicitly configured isolated bridge directory. Matching requires the existing authorized local Clockoli task catalog and explicit transmission acknowledgement. Repeating an unchanged import reuses decisions without inference. `match-chats` remains available for existing scripts, as do the legacy `import-chatgpt` and `match-chatgpt` commands.
+
+For a Claude manifest, only the `conversations` ZIP parts are read. The CLI uses already downloaded parts beside the manifest or in its private cache; otherwise it tries the manifest's HTTPS URLs. If Claude requires a signed-in browser, the CLI opens the export URL in the default browser and waits for the named ZIP in the manifest directory or Downloads. `CLOCKOLI_CHAT_EXPORT_DOWNLOAD_DIR` can name another download directory. An expired, already used, blocked or missing link produces an explicit error; a fresh export is then required. The original manifest is never rewritten. `--dry-run` leaves no persistent cache or ActivityStore changes, although obtaining an absent ZIP may create a browser download outside Clockoli.
 
 | Source | Supported input | Native conversation/message IDs | Context and branch evidence | Other evidence | Current limit |
 | --- | --- | --- | --- | --- | --- |
@@ -24,5 +26,5 @@ To add a fourth source, implement a reader that emits `model.Conversation` and r
 Targeted local verification, using an inert provider:
 
 ```sh
-GOCACHE=/private/tmp/clockoli-go-cache GOPROXY=off go test ./internal/chatexport ./internal/chatgptimport ./internal/activitystore ./internal/clockoli -run 'Test(SyntheticFormats|UnknownTimeAndRepeatedGeminiPrompt|MalformedAndMixedExports|GeminiSplitArchiveMoveAndIdenticalInstructions|SharedChatExport|ChatExportMigration|AllChatExportsStrategyDInertCycle|ImportChatsOneCommand|ChatGPT)' -count=1
+GOCACHE=/private/tmp/clockoli-go-cache GOPROXY=off go test ./internal/chatexport ./internal/chatgptimport ./internal/activitystore ./internal/clockoli -run 'Test(ClaudeManifest|ClaudeExportBranch|SyntheticFormats|UnknownTimeAndRepeatedGeminiPrompt|MalformedAndMixedExports|GeminiSplitArchiveMoveAndIdenticalInstructions|SharedChatExport|ChatExportMigration|AllChatExportsStrategyDInertCycle|ImportChatsOneCommand|ChatGPT)' -count=1
 ```

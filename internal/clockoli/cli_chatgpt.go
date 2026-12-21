@@ -77,12 +77,27 @@ func runImportChatsWith(args []string, out, diag io.Writer, deps chatWorkflowDep
 		fmt.Fprintln(diag, "--db must be absolute")
 		return 2
 	}
-	selection, err := chatexport.Discover(*source, *format)
+	root := filepath.Dir(*db)
+	if *db == "" {
+		base, e := os.UserConfigDir()
+		if e != nil {
+			fmt.Fprintln(diag, "private configuration directory unavailable")
+			return 1
+		}
+		root = filepath.Join(base, "clockoli", "activity")
+	}
+	ctx := context.Background()
+	preparedSource, cleanup, err := chatexport.PrepareSource(ctx, *source, root, *dry)
 	if err != nil {
 		fmt.Fprintln(diag, err)
 		return 1
 	}
-	ctx := context.Background()
+	defer cleanup()
+	selection, err := chatexport.Discover(preparedSource, *format)
+	if err != nil {
+		fmt.Fprintln(diag, err)
+		return 1
+	}
 	var store *activitystore.Store
 	if *dry {
 		store, err = activitystore.OpenExisting(ctx, attributionOptions(*db))
@@ -197,14 +212,6 @@ func runImportChatsWith(args []string, out, diag io.Writer, deps chatWorkflowDep
 			return 1
 		}
 		return 0
-	}
-	root := filepath.Dir(*db)
-	if *db == "" {
-		base, e := os.UserConfigDir()
-		if e != nil {
-			return 1
-		}
-		root = filepath.Join(base, "clockoli", "activity")
 	}
 	result := chatWorkflowResult{State: "complete", Import: report}
 	if *dry {
