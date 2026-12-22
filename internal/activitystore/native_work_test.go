@@ -4,6 +4,7 @@ package activitystore
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -870,5 +871,58 @@ func TestCompletedCodexLinkWithoutAllocation(t *testing.T) {
 			t.Fatal("invented execution")
 		}
 		c = next
+	}
+}
+
+func TestCodexPhysicalRebindPreservesPublicationAndProof(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, p, _ := reviewCandidateSetFixture(t)
+	oldIdentity := s.ScopedID("id", "original")
+	if _, err := s.db.Exec("UPDATE sources SET harness='codex',source_identity=?; UPDATE observations SET role='user'", oldIdentity); err != nil {
+		t.Fatal(err)
+	}
+	cursor, _, _ := s.Cursor(ctx, source)
+	decision := p.Decisions[0]
+	decision.SourceCursor, p.SourceCursor = cursor, cursor
+	decision.Category, decision.Outcome, decision.Links = "semantic", "linked", []string{decision.TaskID}
+	p.Decisions = []ReconciliationDecision{decision}
+	if err := s.PublishReconciliationCandidateSet(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	n := int64(7)
+	span := InstructionSpan{Evidence: decision.EvidenceID, Basis: "native-turn", Start: 100, End: 1500,
+		First: 0, Last: cursor.Offset - 1, Responses: []CodexResponse{{ID: s.ScopedID("r", "1"), Input: &n, Cached: ptr(0), Output: &n}}}
+	if err := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); err != nil {
+		t.Fatal(err)
+	}
+	// First append establishes a non-exact historical proof. The physical
+	// rebind must preserve it and keep the original decision and receipt key.
+	next := cursor
+	next.Offset, next.SourceSize, next.Fingerprint = cursor.Offset+50, cursor.Offset+50, s.ScopedID("next", "bytes")
+	if err := s.ApplyVerifiedCodexAppend(ctx, Batch{Source: Source{ID: source, Harness: "codex", Type: "jsonl", CursorState: next},
+		Expected: &cursor, Outcome: ScanOutcome{Status: "complete"}}); err != nil {
+		t.Fatal(err)
+	}
+	partial := next
+	partial.Status = "partial"
+	if err := s.Apply(ctx, Batch{Source: Source{ID: source, Harness: "codex", Type: "jsonl", CursorState: partial},
+		Expected: &next, Outcome: ScanOutcome{Status: "partial", ErrorCount: 1, ErrorCode: "unknown"}}); err != nil {
+		t.Fatal(err)
+	}
+	newIdentity := s.ScopedID("id", "restored")
+	if err := s.RebindVerifiedCodex(ctx, source, "", cursor, newIdentity, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale cursor accepted: %v", err)
+	}
+	if err := s.RebindVerifiedCodex(ctx, source, "", partial, newIdentity, true); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.TimeReport(ctx, 0, 2000)
+	if err != nil || r.AIWork == nil || r.AIWork.Total.TokenEvents != 1 || *r.AIWork.Total.Tokens != 14 || *r.AIWork.Total.Duration != 1400 {
+		t.Fatalf("rebound measurements: %+v %v", r.AIWork, err)
+	}
+	var binding, hash, contextID string
+	err = s.db.QueryRow("SELECT source_identity,source_fingerprint,context_id FROM reconciliation_decisions WHERE id=?", decision.ID).Scan(&binding, &hash, &contextID)
+	if err != nil || binding != newIdentity || hash != cursor.Fingerprint || contextID != p.ContextID {
+		t.Fatalf("decision or receipt provenance changed: %v", err)
 	}
 }

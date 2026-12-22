@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 35
+const schemaVersion = 36
 
 type Options struct {
 	ConfigDir string
@@ -1399,6 +1399,14 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: chat export migration failed")
 		}
 	}
+	if v < 36 {
+		// Keyed alternate path IDs point to the existing logical source.
+		// Only a transaction with a byte-identical prefix can rebind the
+		// physical identity on the source and its already-proven decisions.
+		if _, e = tx.ExecContext(ctx, codexRecoveryMigration); e != nil {
+			return errors.New("activitystore: Codex recovery migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1441,11 +1449,28 @@ func (s *Store) ScopedID(kind string, parts ...string) string {
 // SourceID lexically normalizes the path in memory; neither the path nor its hash
 // without the secret key is persisted. A stable harness/type scopes identity.
 func (s *Store) SourceID(harness, typ, path string) (string, error) {
+	key, err := s.SourcePathID(harness, typ, path)
+	if err != nil || harness != "codex" || typ != "jsonl" {
+		return key, err
+	}
+	var canonical string
+	err = s.db.QueryRow("SELECT source_id FROM codex_source_aliases WHERE path_id=?", key).Scan(&canonical)
+	switch {
+	case err == nil:
+		return canonical, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return key, nil
+	default:
+		return "", errors.New("activitystore: Codex source alias unavailable")
+	}
+}
+
+func (s *Store) SourcePathID(harness, typ, path string) (string, error) {
 	if path == "" || !validHarness(harness) || !validType(typ) {
 		return "", errors.New("activitystore: invalid source identity")
 	}
-	absolute, e := filepath.Abs(path)
-	if e != nil {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
 		return "", errors.New("activitystore: invalid source path")
 	}
 	return s.ScopedID("source", harness, typ, filepath.Clean(absolute)), nil

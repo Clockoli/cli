@@ -518,3 +518,11 @@ func (*Store) ChatGPTMessagesWindow(context.Context, string, int64, int64) ([]Ch
 func (*Store) ChatGPTLinks(context.Context, string, string) ([]ChatGPTLinkReport, error) {
 	return nil, errUnsupported
 }
+
+func (*Store) CodexSessionSources(context.Context, string) ([]StoredSource, error) {
+	return nil, errUnsupported
+}
+func (*Store) RebindVerifiedCodex(context.Context, string, string, CursorState, string, bool) error {
+	return errUnsupported
+}
+func (*Store) SourcePathID(string, string, string) (string, error) { return "", errUnsupported }

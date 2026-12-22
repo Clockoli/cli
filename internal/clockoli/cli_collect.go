@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -210,7 +211,27 @@ func collectPass(args []string, stdout, stderr io.Writer, configured **genericPa
 		}
 		item.State = "complete"
 		item.Sources = len(sources)
+		collectedCodex := map[string]bool{}
+		if item.Harness == "codex" {
+			ranks := map[string]int{}
+			for _, source := range sources {
+				ranks[source.Path] = activitycollect.RankCodexSource(ctx, store, source)
+			}
+			sort.SliceStable(sources, func(i, j int) bool { return ranks[sources[i].Path] < ranks[sources[j].Path] })
+		}
 		for _, source := range sources {
+			var codexID string
+			if item.Harness == "codex" {
+				id, err := activitycollect.ResolveCodexSource(ctx, store, source)
+				if err != nil {
+					item.State, item.ErrorCode = "partial", "source_unverified"
+					continue
+				}
+				if collectedCodex[id] {
+					continue
+				}
+				codexID = id
+			}
 			var out activitycollect.Outcome
 			var readErr error
 			switch item.Harness {
@@ -239,6 +260,14 @@ func collectPass(args []string, stdout, stderr io.Writer, configured **genericPa
 					out, readErr = activitycollect.Collect(ctx, store, source)
 				} else {
 					out, readErr = activitycollect.CollectDateRange(ctx, store, source, startUTC, endUTC)
+				}
+			}
+			if codexID != "" {
+				// An unverified original path must not prevent a proven copy
+				// later in the same inventory from supplying the source.
+				cursor, found, err := store.Cursor(ctx, codexID)
+				if err == nil && found && cursor.Status == "complete" {
+					collectedCodex[codexID] = true
 				}
 			}
 			item.Observations += out.Observations

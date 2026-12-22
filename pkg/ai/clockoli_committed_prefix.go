@@ -132,3 +132,51 @@ func (p *CommittedJSONL) Walk(ctx context.Context, codex bool, visit func(int64,
 	}
 	return p.finish(f, info, version, hex.EncodeToString(h.Sum(nil)))
 }
+
+// JSONLPhysicalIdentity reads the opaque identity of the regular file at path.
+func JSONLPhysicalIdentity(path string) (string, error) {
+	f, err := openClockoliSource(path)
+	if err != nil {
+		return "", ErrCommittedJSONLChanged
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	atPath, pathErr := os.Lstat(path)
+	if err != nil || pathErr != nil || !atPath.Mode().IsRegular() || !os.SameFile(info, atPath) {
+		return "", ErrCommittedJSONLChanged
+	}
+	raw, err := clockoliJSONLFileID(f, info)
+	if err != nil || raw == "" {
+		return "", ErrCommittedJSONLChanged
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// VerifyRelocatedJSONL proves the old committed boundary on this physical
+// file. Require a stable version during the rebind; a concurrent writer can
+// retry on the next wake. The uncommitted suffix is never read.
+func VerifyRelocatedJSONL(ctx context.Context, path string, committed ClockoliJSONLCursor, identity string) error {
+	committed.SourceID = identity
+	prefix := NewCommittedJSONL(path, committed)
+	f, info, err := prefix.open()
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	version, err := clockoliVerificationVersion(f, path, info)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	if err := clockoliJSONLHashPrefix(ctx, f, h, committed.Offset); err != nil {
+		return err
+	}
+	if err := prefix.finish(f, info, version, hex.EncodeToString(h.Sum(nil))); err != nil {
+		return err
+	}
+	if prefix.version != version {
+		return ErrCommittedJSONLChanged
+	}
+	return nil
+}

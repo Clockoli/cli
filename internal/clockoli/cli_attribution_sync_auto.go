@@ -916,6 +916,7 @@ func automaticCollectMatchingInputs(ctx context.Context, root string, report col
 		if len(sources) < item.Sources {
 			deferred += item.Sources - len(sources)
 		}
+		seenCodex := map[string]bool{}
 		for _, source := range sources {
 			if len(only) > 0 && only[0] != "" && source.Harness+"\x00"+source.Path != only[0] {
 				continue
@@ -933,6 +934,15 @@ func automaticCollectMatchingInputs(ctx context.Context, root string, report col
 				// Do not admit it, but let other exact complete cursors proceed.
 				deferred++
 				continue
+			}
+			if source.Harness == "codex" && source.Type == "jsonl" {
+				// Alias paths resolve to the same evidence. Only the collector's
+				// current physical file is eligible, at most once per pass.
+				identity, err := ai.JSONLPhysicalIdentity(source.Path)
+				if err != nil || identity != cursor.SourceIdentity || seenCodex[id] {
+					continue
+				}
+				seenCodex[id] = true
 			}
 			if source.Type == "jsonl" {
 				if prefixes != nil {

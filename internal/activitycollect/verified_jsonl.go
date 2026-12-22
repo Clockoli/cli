@@ -106,7 +106,7 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 		return Outcome{Status: "unavailable", ErrorCode: "unknown"}, err
 	}
 	version, supported := fileVersion(store, source.Path)
-	if !supported {
+	if !supported && source.Harness != "codex" {
 		return collectWithReaderPolicy(ctx, store, source, reader, windowed)
 	}
 	id, err := store.SourceID(source.Harness, source.Type, source.Path)
@@ -126,8 +126,13 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 	// by a date-limited read. Keep the failure visible, but avoid hashing
 	// exactly the same rejected replacement at every scheduler wake.
 	blocked := windowed && previous.Status == "partial"
-	if exists && !staged && (previous.Status == "complete" || blocked) && previous.Offset == previous.SourceSize {
-		verified, err := store.VerifiedSourceVersion(ctx, id, previous, version)
+	if supported && exists && !staged && (previous.Status == "complete" || blocked) && previous.Offset == previous.SourceSize {
+		cacheVersion := version
+		if blocked && source.Harness == "codex" {
+			// Proofs cached by older collectors rejected identical replacements.
+			cacheVersion = store.ScopedID("codex-recovery-rejected-v1", version)
+		}
+		verified, err := store.VerifiedSourceVersion(ctx, id, previous, cacheVersion)
 		if err != nil {
 			return Outcome{Status: "unavailable", ErrorCode: "io"}, err
 		}
@@ -142,10 +147,36 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 			}
 		}
 	}
+	if exists && !staged {
+		rebound, err := recoverCodexPhysical(ctx, store, source, id, previous)
+		if err != nil {
+			return Outcome{Status: "partial", ErrorCode: "io"}, err
+		}
+		if rebound {
+			// Publish the authenticated historical boundary independently.
+			// The next collection uses the ordinary append path for new bytes.
+			return Outcome{Status: "complete"}, nil
+		}
+	}
+	if exists && source.Harness == "codex" {
+		pathID, err := store.SourcePathID("codex", "jsonl", source.Path)
+		if err != nil {
+			return Outcome{Status: "partial", ErrorCode: "io"}, err
+		}
+		// An alias can append only to its authenticated source. It cannot
+		// replace that logical source with an unrelated generation.
+		windowed = windowed || pathID != id
+	}
 	out, readErr := collectWithReaderPolicy(ctx, store, source, reader, windowed)
+	if !supported {
+		return out, readErr
+	}
 	if windowed && !staged && errors.Is(readErr, errWindowReplacement) && previous.Offset == previous.SourceSize {
 		previous.Status = "partial"
 		if now, ok := fileVersion(store, source.Path); ok && now == version {
+			if source.Harness == "codex" {
+				version = store.ScopedID("codex-recovery-rejected-v1", version)
+			}
 			_ = store.RecordVerifiedSourceVersion(ctx, id, previous, version)
 		}
 	}
