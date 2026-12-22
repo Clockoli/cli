@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"regexp"
 
-	"strconv"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -196,7 +195,8 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if !allowed {
 		return attributionResult(out, diag, attributionSyncReport("consent_required", "run_once_with_consent_history"), 0)
 	}
-	if d == nil && !ensureInteractiveBridge(diag) {
+	mode, _ := attributionInputMode(filepath.Dir(path))
+	if d == nil && mode == "bridge" && !ensureInteractiveBridge(diag) {
 		return 1
 	}
 	lock, err := lockSync(filepath.Dir(path))
@@ -204,6 +204,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		return attributionResult(out, diag, attributionSyncReport("partial", "sync_busy"), 1)
 	}
 	defer lock.Close()
+	mode, _ = attributionInputMode(filepath.Dir(path))
 	matchNow := true
 	wait := attributionBridgeWait
 	if d != nil {
@@ -217,6 +218,12 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 			d.Groups = nil
 		}
 		d.Engine = "strategy-d"
+		if d.InputSource != mode {
+			if d.InputSource != "" || mode != "bridge" {
+				d.Retry = true
+			}
+			d.InputSource, d.InputFreshness, d.InputRevision = mode, "", ""
+		}
 		now := time.Now()
 		matchNow = d.due(now)
 		d.Direct = false
@@ -312,7 +319,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		}
 		d.Cases, d.Published, d.Withheld = 0, 0, 0
 		d.Calls, d.Deferred, d.Groups = nil, nil, nil
-		d.Reason = "bridge_pending"
+		d.Reason = mode + "_pending"
 		d.stage("waiting")
 	}
 	selected, deferred, err := automaticSyncSelectionForAgents(report, *codexOnly)
@@ -340,10 +347,28 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if missing > transitions {
 		deferred += missing - transitions
 	}
+	if mode == "git" {
+		wait = 165 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	transport, err := clockolitime.AwaitBridgeTransport(ctx)
+	transport, freshness, err := loadAttributionInput(ctx, mode)
+	if d != nil {
+		d.InputFreshness = freshness
+		if err == nil {
+			d.InputRevision = transport.Repository.HeadSHA
+		} else {
+			d.InputRevision = ""
+		}
+	}
 	if err != nil {
+		if mode != "bridge" {
+			if d != nil {
+				d.Reason = "git_input_" + freshness
+				d.Partial = true
+			}
+			return attributionResult(out, diag, attributionSyncReport("partial", "git_input_"+freshness), 1)
+		}
 		if errors.Is(err, clockolitime.ErrBridgeRetryable) {
 			return attributionResult(out, diag, attributionSyncReport("partial", "time_snapshot_retryable"), 1)
 		}
@@ -352,11 +377,13 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if operation != nil {
 		operation.Bridge = time.Now().UnixMilli()
 	}
-	defer func() {
-		if err := clockolitime.PruneBridgeExports(transport, time.Now()); err != nil {
-			fmt.Fprintln(diag, "Some old browser bridge exports could not be cleaned")
-		}
-	}()
+	if mode == "bridge" {
+		defer func() {
+			if err := clockolitime.PruneBridgeExports(transport, time.Now()); err != nil {
+				fmt.Fprintln(diag, "Some old browser bridge exports could not be cleaned")
+			}
+		}()
+	}
 
 	model, runner, providerErr := provider()
 	if providerErr != nil {
@@ -530,7 +557,7 @@ func automaticSyncScope(t clockolitime.TransportSnapshot) (attributionRunFlags, 
 // automaticSyncScopeForWindow is the normal-sync handoff. Task records validate
 // actor identity only; their dates never constrain the activity cohort.
 func automaticSyncScopeForWindow(t clockolitime.TransportSnapshot, window activityWindow) (attributionRunFlags, error) {
-	if t.Snapshot.Completeness != clockolitime.Complete || len(t.Actors) != 1 || t.Repository.ID <= 0 || t.Repository.Branch == "" || t.Repository.StorageLogin == "" || len(t.Snapshot.Records) == 0 {
+	if t.Snapshot.Completeness != clockolitime.Complete || len(t.Actors) != 1 || t.LedgerDestination() == "" || t.Repository.Branch == "" || t.Repository.StorageLogin == "" || len(t.Snapshot.Records) == 0 {
 		return attributionRunFlags{}, errors.New("incomplete time scope")
 	}
 	a := t.Actors[0]
@@ -547,7 +574,7 @@ func automaticSyncScopeForWindow(t clockolitime.TransportSnapshot, window activi
 	}
 	c := attributionRunFlags{provider: "codex", complete: true}
 	c.prepare = AttributionRunPreparation{Directory: t.Directory, StorageLogin: t.Repository.StorageLogin,
-		Destination: "github:" + strconv.FormatInt(t.Repository.ID, 10) + ":" + t.Repository.Branch,
+		Destination: t.LedgerDestination(),
 		ActorKind:   a.Kind, ActorID: a.ID, AttestUnfiltered: true,
 		CohortStartUTC: window.Start.Format("2006-01-02T15:04:05.000Z"),
 		CutoffUTC:      window.End.Format("2006-01-02T15:04:05.000Z")}

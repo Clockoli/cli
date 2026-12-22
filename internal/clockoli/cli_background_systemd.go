@@ -25,6 +25,13 @@ func systemdUserJob(dir string, command func(...string) error) backgroundSchedul
 		status: func() (bool, bool) {
 			return fileExists(timer), command("is-active", "--quiet", systemdTimer) == nil
 		},
+		resume: func() error { return command("enable", "--now", systemdTimer) },
+		pause: func() error {
+			if fileExists(timer) {
+				return command("disable", "--now", systemdTimer)
+			}
+			return nil
+		},
 		enable: func(job backgroundJob) error {
 			if err := command("show-environment"); err != nil {
 				return errors.New("automatic attribution on Linux requires a running systemd user session")

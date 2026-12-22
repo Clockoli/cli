@@ -1,0 +1,119 @@
+package clockoli
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Clockoli/cli/internal/agentrecord"
+	"github.com/Clockoli/cli/internal/clockoligit"
+)
+
+func TestAIHistoricalUpsertPreservesMeasurementsAndRemovalRequiresEvidence(t *testing.T) {
+	at := time.Date(2026, 8, 7, 7, 0, 0, 0, time.UTC)
+	key := func(c string) string { return "ar1_" + strings.Repeat(c, 64) }
+	task := agentrecord.Task{Kind: "github_issue", ID: "url:https://github.com/example/other/issues/7", URL: "https://github.com/example/other/issues/7"}
+	q := agentrecord.Record{Version: 1, SourceKey: key("a"), Agent: "codex", Date: "2026-08-07", Timezone: "UTC", ObservedMS: at.UnixMilli(), Tasks: []agentrecord.Task{task}}
+	measure := agentrecord.Measurement{Key: key("b"), Kind: "usage", AtMS: at.Add(time.Minute).UnixMilli(), Requests: []string{q.SourceKey}, Tasks: q.Tasks, Metrics: map[string]agentrecord.Metric{
+		agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, 111), agentrecord.Cached: agentrecord.NewMetric(agentrecord.Cached, 73)}}
+	p := aiProjection{Records: map[string]agentrecord.Record{q.SourceKey: q}, Measurements: map[string]agentrecord.Measurement{measure.Key: measure}, ValidTasks: map[agentrecord.Task]bool{task: true}}
+	var e error
+	merge := func(tree clockoligit.AITree, p aiProjection, when time.Time) (clockoligit.AIChanges, clockoligit.AITree) {
+		c, err := mergeAI(tree, p, when, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for path, blob := range c.Files {
+			if tree.Files == nil {
+				tree.Files = map[string][]byte{}
+			}
+			if len(blob) == 0 {
+				delete(tree.Files, path)
+			} else {
+				tree.Files[path] = blob
+			}
+		}
+		tree.Records = nil
+		for path, blob := range tree.Files {
+			var v []agentrecord.Record
+			v, e = agentrecord.Decode(path, blob)
+			if e != nil {
+				t.Fatal(e)
+			}
+			tree.Records = append(tree.Records, v...)
+		}
+		return c, tree
+	}
+	created, tree := merge(clockoligit.AITree{}, p, at.Add(time.Hour))
+	duplicate, _ := merge(clockoligit.AITree{}, p, at.Add(time.Hour))
+	if created.Created != 1 || !reflect.DeepEqual(created.Files, duplicate.Files) {
+		t.Fatal("nondeterministic daily serialization")
+	}
+	noOp, tree := merge(tree, p, at.Add(3*time.Hour))
+	if len(noOp.Files) != 0 {
+		t.Fatal("unchanged record staged")
+	}
+	first := tree.Records[0]
+	// A downward correction replaces the verified total. Missing cached
+	// counters from a later partial view must not erase the previous counter.
+	measure.Metrics = map[string]agentrecord.Metric{agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, 90)}
+	p.Measurements[measure.Key] = measure
+	changed, tree := merge(tree, p, at.Add(4*time.Hour))
+	after := tree.Records[0]
+	if changed.Updated != 1 || first.ID != after.ID || first.CreatedMS != after.CreatedMS || first.UpdatedMS >= after.UpdatedMS ||
+		after.Measurements[0].Metrics[agentrecord.Total].Value != 90 || after.Measurements[0].Metrics[agentrecord.Cached].Value != 73 {
+		t.Fatal("correction lost stable identity or verified metrics")
+	}
+	p.Records, p.Measurements = nil, nil
+	empty, tree := merge(tree, p, at.Add(5*time.Hour))
+	if len(empty.Files) != 0 || !reflect.DeepEqual(tree.Records[0], after) {
+		t.Fatal("temporary omission destroyed history")
+	}
+	replacement := agentrecord.Task{Kind: "github_issue", ID: "url:https://github.com/example/other/issues/8", URL: "https://github.com/example/other/issues/8"}
+	p.ValidTasks[replacement] = true
+	p.Assigned = map[string][]agentrecord.Task{q.SourceKey: {replacement}}
+	corrected, tree := merge(tree, p, at.Add(6*time.Hour))
+	if corrected.Updated != 1 || tree.Records[0].ID != first.ID ||
+		tree.Records[0].Measurements[0].Tasks[0] != replacement ||
+		tree.Records[0].Measurements[0].Metrics[agentrecord.Total].Value != 90 {
+		t.Fatal("explicit task correction did not preserve confirmed resources")
+	}
+	p.Unrelated = map[string]bool{q.SourceKey: true}
+	removed, tree := merge(tree, p, at.Add(7*time.Hour))
+	if removed.Removed != 1 || len(tree.Files) != 0 {
+		t.Fatal("explicit invalidation was not applied")
+	}
+	p.Unrelated, p.Assigned = nil, nil
+	p.Records = map[string]agentrecord.Record{q.SourceKey: q}
+	restored, tree := merge(tree, p, at.Add(8*time.Hour))
+	if restored.Created != 1 || tree.Records[0].ID != first.ID || tree.Records[0].CreatedMS != first.CreatedMS {
+		t.Fatal("re-confirmation changed the original ULID or creation time")
+	}
+}
+
+func TestBackgroundAIPublicationGates(t *testing.T) {
+	d := &dailyRun{}
+	d.Started = 10
+	d.InputSource = "bridge"
+	d.Phase = "collected"
+	if shouldPublishBackgroundAI(0, d) {
+		t.Fatal("bridge attribution triggered Git output")
+	}
+	d.InputSource = "git"
+	if !shouldPublishBackgroundAI(0, d) {
+		t.Fatal("resource-only pass did not qualify")
+	}
+	d.Phase, d.Reason, d.Matching = "partial", "export_unavailable", 11
+	if !shouldPublishBackgroundAI(1, d) {
+		t.Fatal("optional calendar blocked persisted attribution")
+	}
+	d.Matching = 9
+	if shouldPublishBackgroundAI(1, d) {
+		t.Fatal("failed semantic pass triggered publication")
+	}
+	d.Phase, d.Reason = "waiting", "git_input_stale"
+	if shouldPublishBackgroundAI(1, d) {
+		t.Fatal("stale input triggered publication")
+	}
+}

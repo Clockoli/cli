@@ -472,7 +472,7 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0 FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
  SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,w.basis,
  coalesce(r.response_id,u.id),u.semantics,coalesce(r.input_tokens,u.input_tokens),coalesce(r.cached_tokens,u.cached_tokens),
- coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens),coalesce(r.model,u.model,''),u.native_total
+ coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens),coalesce(r.model,u.model,''),u.native_total,coalesce(w.session_id,''),r.response_id IS NOT NULL
  FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
  LEFT JOIN usage_events u ON r.response_id IS NULL AND u.session_id=w.child_session_id
  AND (u.source_id=w.source_id OR w.harness='opencode')
@@ -500,7 +500,7 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
        AND EXISTS(SELECT 1 FROM sources gone WHERE gone.source_id=other.source_id AND gone.harness='claude' AND gone.status='missing')))))
  ORDER BY w.timestamp_ms,w.evidence_id,w.finished,w.operation_id,w.task_id,u.id`
 
-func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string) (*TaskWorkReport, error) {
+func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string, publication ...*PublicationWork) (*TaskWorkReport, error) {
 	rows, e := tx.QueryContext(ctx, taskWorkQuery, lo, hi, scope)
 	if e != nil {
 		return nil, e
@@ -517,12 +517,13 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	modelOf := map[*WorkSample]string{}
 	parentUsage := map[int]bool{}
 	for rows.Next() {
-		var scope, ev, task, agent, basis, model string
+		var scope, ev, task, agent, basis, model, session string
+		var responseUsage bool
 		var native sql.NullInt64
 		var finished, at int64
 		var op, usage, semantics sql.NullString
 		var dur, in, cached, write, output, reason sql.NullInt64
-		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason, &model, &native); e != nil {
+		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason, &model, &native, &session, &responseUsage); e != nil {
 			return nil, e
 		}
 		if agent == "codex" && semantics.String == "cumulative" {
@@ -567,6 +568,25 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			}
 			if model = modelName(model); model == "" {
 				model = "unknown"
+			}
+		}
+		if len(publication) != 0 {
+			p := publication[0]
+			p.recordRequest(ev, agent, task, at)
+			p.Sessions[ev] = session
+			if op.Valid {
+				p.recordMeasurement("operation", op.String, basis, ev, task, "", finished, dur, [6]sql.NullInt64{})
+			}
+			if usage.Valid {
+				usageBasis := basis
+				if agent == "codex" {
+					usageBasis = "native-counter"
+					if responseUsage {
+						usageBasis = "native-response"
+					}
+				}
+				p.recordMeasurement("usage", usage.String, usageBasis, ev, task, model, finished, sql.NullInt64{},
+					[6]sql.NullInt64{in, cached, write, output, reason, tokens})
 			}
 		}
 		if byTask[task] == nil {
@@ -647,7 +667,15 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}
-	if e = s.addHermesSessions(ctx, tx, lo, hi, scope, out, total, byAgent, byTask); e != nil {
+	if len(publication) != 0 {
+		for id, sample := range samples {
+			m := publication[0].Measurements[[2]string{"operation", id}]
+			if model := modelOf[sample]; m != nil && model != "unknown" {
+				m.Model = model
+			}
+		}
+	}
+	if e = s.addHermesSessions(ctx, tx, lo, hi, scope, out, total, byAgent, byTask, publication...); e != nil {
 		return nil, e
 	}
 	if len(out.Tasks) == 0 {

@@ -81,7 +81,7 @@ func timeDBCounts(t *testing.T, db string) (int, int64, string) {
 
 func TestAttributionTimeImportCLI(t *testing.T) {
 	var help, helpErr bytes.Buffer
-	if code := Run([]string{"--help"}, &help, &helpErr); code != 0 || !strings.Contains(help.String(), "attribution import --db ABSOLUTE_PATH") || !strings.Contains(help.String(), "--attest-unfiltered") {
+	if code := Run([]string{"help", "diagnostics"}, &help, &helpErr); code != 0 || !strings.Contains(help.String(), "attribution import --db ABSOLUTE_PATH") || !strings.Contains(help.String(), "--attest-unfiltered") {
 		t.Fatalf("import help missing: %d %q %q", code, help.String(), helpErr.String())
 	}
 	dir := timeExport(t)

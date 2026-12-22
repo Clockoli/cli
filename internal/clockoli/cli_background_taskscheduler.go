@@ -38,6 +38,18 @@ func windowsAttribution(root string) (backgroundScheduler, error) {
 	}
 	return backgroundScheduler{
 		status: query,
+		resume: func() error {
+			if err := exec.Command(executable, "/Change", "/TN", task, "/Enable").Run(); err != nil {
+				return err
+			}
+			return exec.Command(executable, "/Run", "/TN", task).Run()
+		},
+		pause: func() error {
+			if installed, active := query(); installed && active {
+				return exec.Command(executable, "/Change", "/TN", task, "/Disable").Run()
+			}
+			return nil
+		},
 		enable: func(job backgroundJob) error {
 			if installed, _ := query(); installed {
 				return errors.New("a Clockoli background job already exists; disable it before changing its schedule")

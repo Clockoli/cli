@@ -53,6 +53,18 @@ func launchdAttribution(home string) backgroundScheduler {
 		status: func() (bool, bool) {
 			return fileExists(file), command("print", target) == nil
 		},
+		resume: func() error {
+			if command("print", target) != nil {
+				return command("bootstrap", domain, file)
+			}
+			return nil
+		},
+		pause: func() error {
+			if command("print", target) == nil {
+				return command("bootout", target)
+			}
+			return nil
+		},
 		enable: func(job backgroundJob) error {
 			path := strings.Join([]string{filepath.Dir(job.provider), "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, ":")
 			body := backgroundPlist(job.binary, os.Getenv("CLOCKOLI_BRIDGE_DIR"), path, job.collect, job.match, job.extra...)

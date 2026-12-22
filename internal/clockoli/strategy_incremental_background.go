@@ -35,6 +35,9 @@ func strategyCollectionChanged(current, prior []collectionHarness) bool {
 // Collection-only wakes never call inference. Publication uses a newly
 // authenticated bridge generation; failure leaves local native progress intact.
 func strategyPublishAfterCollection(d *dailyRun, report collectionReport, prior []collectionHarness) {
+	if d.autonomous {
+		return
+	}
 	if strategyCollectionChanged(report.Harnesses, prior) {
 		d.PublishPending = true
 	}
@@ -43,7 +46,21 @@ func strategyPublishAfterCollection(d *dailyRun, report collectionReport, prior 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	transport, err := clockolitime.AwaitBridgeTransport(ctx)
+	if d.InputSource == "git" {
+		// Publication is optional and must not wake the browser or force Git
+		// retrieval when no authorized output folder is available.
+		if _, err := latestCalendarSnapshot(); err != nil {
+			return
+		}
+	}
+	mode := d.InputSource
+	if mode == "" {
+		mode = "bridge"
+	}
+	transport, freshness, err := loadAttributionInput(ctx, mode)
+	if mode == "git" {
+		d.InputFreshness = freshness
+	}
 	if err != nil {
 		d.Partial = true
 		return
@@ -57,9 +74,12 @@ func strategyPublishCollectedAt(d *dailyRun, report collectionReport, transport 
 		return
 	}
 	now := time.Now()
-	_, limited, err := publishCalendarAt(transport, now, report.State != "complete")
+	limited, pending, err := publishStrategyInputCalendar(transport, now, report.State != "complete")
 	if err != nil {
 		d.Partial = true
+		return
+	}
+	if pending {
 		return
 	}
 	d.Partial = d.Partial || limited
@@ -98,14 +118,23 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 		d.Groups["generic"] = dailyMatch{State: "partial", Reason: "native_instruction_coverage_incomplete"}
 	}
 	now := time.Now()
-	_, limited, publicationErr := publishCalendarAt(transport, now, d.Partial)
+	var limited, outputPending bool
+	var publicationErr error
+	if !d.autonomous {
+		limited, outputPending, publicationErr = publishStrategyInputCalendar(transport, now, d.Partial)
+	} else {
+		d.PublishPending = false
+	}
 	d.Partial = d.Partial || limited || publicationErr != nil
-	if publicationErr == nil {
+	if !d.autonomous && publicationErr == nil && !outputPending {
 		d.Publication = now.UnixMilli()
 		d.PublishPending = false
 		if operation != nil {
 			operation.Published = time.Now().UnixMilli()
 		}
+	}
+	if outputPending {
+		d.PublishPending = true
 	}
 	if err != nil || publicationErr != nil {
 		if publicationErr != nil {
@@ -155,9 +184,11 @@ func strategyManualMatch(ctx context.Context, transport clockolitime.TransportSn
 		partial = true
 		groups["generic"] = dailyMatch{State: "partial", Reason: "native_instruction_coverage_incomplete"}
 	}
-	if _, limited, e := publishCalendarAt(transport, time.Now(), partial); e != nil {
+	if limited, pending, e := publishStrategyInputCalendar(transport, time.Now(), partial); e != nil {
 		partial = true
 		fmt.Fprintln(diag, "Local task calendar unavailable:", e)
+	} else if pending {
+		fmt.Fprintln(diag, "Attribution saved; calendar output is waiting for an authorized bridge folder.")
 	} else if limited {
 		partial = true
 	}

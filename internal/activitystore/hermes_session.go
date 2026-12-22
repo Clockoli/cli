@@ -103,7 +103,7 @@ const hermesSessions = `SELECT u.id,u.session_id,coalesce(p.snapshot_ms,p.closed
  AND NOT EXISTS(SELECT 1 FROM usage_events z WHERE z.session_id=u.session_id AND z.id<>u.id)
  ORDER BY p.closed_ms,u.id`
 
-func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string, out *TaskWorkReport, total *workAccumulator, byAgent, byTask map[string]*workAccumulator) error {
+func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64, scope string, out *TaskWorkReport, total *workAccumulator, byAgent, byTask map[string]*workAccumulator, publication ...*PublicationWork) error {
 	rows, e := tx.QueryContext(ctx, hermesOwners, scope)
 	if e != nil {
 		return e
@@ -199,6 +199,12 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 		}
 		if model = modelName(model); model == "" {
 			model = "unknown"
+		}
+		if len(publication) != 0 {
+			for _, ev := range deps {
+				publication[0].recordMeasurement("session_usage", usage, sample.Basis, ev, task, model,
+					at, sql.NullInt64{}, [6]sql.NullInt64{in, read, write, output, reason, tokens})
+			}
 		}
 		for _, m := range []*NativeWork{&out.Total, out.Agents["hermes"], out.Tasks[task], &sample.NativeWork} {
 			m.SessionUsage++

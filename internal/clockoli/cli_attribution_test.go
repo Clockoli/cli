@@ -15,7 +15,7 @@ func TestMVPAndExperimentalAttributionCommandsStayDistinct(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	t.Setenv("APPDATA", filepath.Join(home, "config"))
 	var out, diag bytes.Buffer
-	if code := Run([]string{"--help"}, &out, &diag); code != 0 {
+	if code := Run([]string{"help", "diagnostics"}, &out, &diag); code != 0 {
 		t.Fatalf("help exited %d: %s", code, diag.String())
 	}
 	for _, command := range []string{

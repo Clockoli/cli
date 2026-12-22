@@ -16,7 +16,7 @@ func TestAttributionRunIsTheNormalBatchEntryPoint(t *testing.T) {
 	}
 	out.Reset()
 	diag.Reset()
-	if code := Run([]string{"help"}, &out, &diag); code != 0 || !strings.Contains(out.String(), "attribution run --db") || strings.Contains(out.String(), "run (disabled") {
+	if code := Run([]string{"help", "diagnostics"}, &out, &diag); code != 0 || !strings.Contains(out.String(), "attribution run --db") || strings.Contains(out.String(), "run (disabled") {
 		t.Fatal("help does not describe the integrated batch command")
 	}
 }

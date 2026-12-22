@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Clockoli/cli/internal/clockoligit"
 	"github.com/Clockoli/cli/internal/privatefs"
 	"io"
 	"os"
@@ -35,6 +36,9 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
+	InputSource      string          `json:"input_source,omitempty"`
+	InputFreshness   string          `json:"input_freshness,omitempty"`
+	InputRevision    string          `json:"input_revision,omitempty"`
 	Engine           string          `json:"engine,omitempty"`
 	EvidenceVersion  int             `json:"evidence_version,omitempty"`
 	Buffered         map[string]bool `json:"collected_while_busy,omitempty"`
@@ -64,6 +68,7 @@ type dailyRun struct {
 	interval        time.Duration
 	contextDepth    int
 	reviewAfter     time.Duration
+	autonomous      bool
 }
 
 // Upgrade existing linked turns once under the sync lock. Re-read only
@@ -175,6 +180,9 @@ func runBackground(args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, defaults)
 		return 2
 	}
+	if args[0] == "git-shadow" {
+		return runGitShadow(args[1:], out, diag)
+	}
 	flags := flag.NewFlagSet("background", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	collect := flags.Duration("collect-every", 3*time.Minute, "")
@@ -220,12 +228,41 @@ func runBackground(args []string, out, diag io.Writer) int {
 	root := filepath.Dir(consent)
 	r := dailyRun{root: root, interval: *match, contextDepth: *depth, reviewAfter: *review}
 	if args[0] == "tick" {
+		mode, err := trackingMode(root)
+		if err != nil {
+			fmt.Fprintln(diag, err)
+			return 1
+		}
+		if mode == "stopped" {
+			return 0
+		}
 		// Timer invocations never create or upgrade consent.
 		if !attributionRunHasConsent() {
 			fmt.Fprintln(diag, "History and inference consent required")
 			return 1
 		}
-		return runSyncPass(nil, out, diag, &r)
+		cycle := trackingLock(root, "background-cycle")
+		ok, err := cycle.TryLock()
+		if err != nil || !ok {
+			return 1
+		}
+		defer cycle.Close()
+		mode, err = trackingMode(root)
+		if err != nil {
+			return 1
+		}
+		if mode == "stopped" {
+			return 0
+		}
+		r.autonomous = mode == "running"
+		code := runSyncPass(nil, out, diag, &r)
+		if shouldPublishBackgroundAI(code, &r) {
+			flushBackgroundAI(root)
+		}
+		if r.InputSource != "git" {
+			clockoligit.RefreshShadow(context.Background(), time.Now(), false, compareGitShadow(root, ""))
+		}
+		return code
 	}
 	scheduler, err := localBackgroundScheduler(root)
 	if err != nil {
@@ -240,7 +277,9 @@ func runBackground(args []string, out, diag io.Writer) int {
 		}
 		installed, loaded := scheduler.status()
 		returnCode := 0
-		if json.NewEncoder(out).Encode(map[string]any{"installed": installed, "loaded": loaded, "last": r, "operations_today": readOperations(root, time.Now())}) != nil {
+		mode, _ := attributionInputMode(root)
+		publication, _ := clockoligit.AIStatus()
+		if json.NewEncoder(out).Encode(map[string]any{"input_source": mode, "git_scope_bound": clockoligit.AttributionBound(), "installed": installed, "loaded": loaded, "last": r, "operations_today": readOperations(root, time.Now()), "git_shadow": clockoligit.ShadowHealth(time.Now()), "git_output": publicAIStatus(publication)}) != nil {
 			returnCode = 1
 		}
 		return returnCode
@@ -281,7 +320,16 @@ func runBackground(args []string, out, diag io.Writer) int {
 		if *review != 72*time.Hour {
 			extra = append(extra, "--review-after", review.String())
 		}
-		if !ensureInteractiveBridge(diag) {
+		mode, err := attributionInputMode(root)
+		if err != nil {
+			fmt.Fprintln(diag, "Invalid attribution input setting")
+			return 1
+		}
+		if mode == "git" && !clockoligit.AttributionBound() {
+			fmt.Fprintln(diag, "Bind the existing verified repository scope before enabling Git attribution.")
+			return 1
+		}
+		if mode == "bridge" && !ensureInteractiveBridge(diag) {
 			return 1
 		}
 		job := backgroundJob{binary: binary, provider: provider, collect: *collect, match: *match, extra: extra}

@@ -161,7 +161,7 @@ func TestAttributionSyncHistoryOnlyConsentDoesNotAuthorizeInference(t *testing.T
 
 func TestAttributionUserCommandsAppearInHelp(t *testing.T) {
 	var out, diag bytes.Buffer
-	if code := Run([]string{"--help"}, &out, &diag); code != 0 {
+	if code := Run([]string{"help", "diagnostics"}, &out, &diag); code != 0 {
 		t.Fatalf("help code=%d diag=%q", code, diag.String())
 	}
 	for _, command := range []string{"clockoli attribution sync", "clockoli attribution preview", "clockoli attribution usage"} {

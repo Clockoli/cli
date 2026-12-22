@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // RepositoryScope is provenance from the sealed local transport, not an
@@ -22,15 +24,31 @@ type RepositoryScope struct {
 	StorageLogin string `json:"storageLogin"`
 }
 type TransportSnapshot struct {
+	RemoteTimer *Record   // The running record from the sealed Git tree, if present.
+	ObservedAt  time.Time // Local timestamp of the validated completion marker.
 	Snapshot    AttributionSnapshot
 	Repository  RepositoryScope
 	Actors      []TransportActor
 	Provisional ProvisionalActiveContext
 	// RelationshipMetadata is optional, sealed extension-supplied GitHub metadata.
 	RelationshipMetadata []byte
+	// GitLedgerDestination is set by the verified native Git transport when
+	// no legacy numeric GitHub repository scope exists for this ledger.
+	GitLedgerDestination string
 	// Directory is the validated, sealed generation used by LoadDirectory.
 	Directory string
 }
+
+func (t TransportSnapshot) LedgerDestination() string {
+	if t.GitLedgerDestination != "" {
+		return t.GitLedgerDestination
+	}
+	if t.Repository.ID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("github:%d:%s", t.Repository.ID, t.Repository.Branch)
+}
+
 type TransportActor struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
@@ -387,6 +405,14 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 	if err != nil {
 		return fail()
 	}
+	var remoteTimer *Record
+	if len(pinnedActive) != 0 {
+		record, err := ParseGitActive(pinnedActive, login)
+		if err != nil {
+			return fail()
+		}
+		remoteTimer = &record
+	}
 	provisional := ProvisionalActiveContext{}
 	if len(provisionalMetadata) != 0 {
 		provisional, err = DecodeProvisionalActiveContext(provisionalMetadata,
@@ -397,11 +423,8 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 		if (len(pinnedActive) == 0) != (provisional.Remote == nil) {
 			return fail()
 		}
-		if provisional.Remote != nil {
-			remote, e := parseAttributionRecord(pinnedActive, "", login)
-			if e != nil || !remote.running || remote != *provisional.Remote {
-				return fail()
-			}
+		if provisional.Remote != nil && *remoteTimer != *provisional.Remote {
+			return fail()
 		}
 		for _, record := range []*Record{provisional.Local, provisional.Remote} {
 			if record != nil {
@@ -473,5 +496,5 @@ func loadTransport(bridgeRoot, nonce string) (TransportSnapshot, error) {
 		}
 	}
 	snapshot.bindTask(provisional)
-	return TransportSnapshot{Snapshot: snapshot, Repository: manifest.Repository, Actors: manifest.Actors, Provisional: provisional, RelationshipMetadata: relationshipMetadata, Directory: filepath.Join(abs, nonce)}, nil
+	return TransportSnapshot{RemoteTimer: remoteTimer, ObservedAt: markerInfo.ModTime(), Snapshot: snapshot, Repository: manifest.Repository, Actors: manifest.Actors, Provisional: provisional, RelationshipMetadata: relationshipMetadata, Directory: filepath.Join(abs, nonce)}, nil
 }

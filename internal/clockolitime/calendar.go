@@ -41,19 +41,29 @@ func calendarRoot(path string) (*os.Root, error) {
 // LatestLocalTransport never requests a refresh or falls back across invalid,
 // expired or ambiguous generations. A running timer is not a completed entry.
 func LatestLocalTransport(path string) (TransportSnapshot, error) {
-	dir, err := calendarRoot(path)
+	nonce, _, err := LatestLocalTransportMarker(path)
 	if err != nil {
 		return TransportSnapshot{}, err
+	}
+	return LoadTransport(path, nonce)
+}
+
+// LatestLocalTransportMarker identifies the same recent candidate as
+// LatestLocalTransport. The caller must LoadTransport before consuming it.
+func LatestLocalTransportMarker(path string) (string, time.Time, error) {
+	dir, err := calendarRoot(path)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 	defer dir.Close()
 	f, err := dir.Open(".")
 	if err != nil {
-		return TransportSnapshot{}, errBridgeRequest
+		return "", time.Time{}, errBridgeRequest
 	}
 	defer f.Close()
 	entries, err := f.ReadDir(-1)
 	if err != nil {
-		return TransportSnapshot{}, errBridgeRequest
+		return "", time.Time{}, errBridgeRequest
 	}
 	var nonce string
 	var newest time.Time
@@ -64,7 +74,7 @@ func LatestLocalTransport(path string) (TransportSnapshot, error) {
 		}
 		info, e := entry.Info()
 		if e != nil || !info.Mode().IsRegular() {
-			return TransportSnapshot{}, errBridgeRequest
+			return "", time.Time{}, errBridgeRequest
 		}
 		when := info.ModTime()
 		if when.Equal(newest) {
@@ -75,9 +85,9 @@ func LatestLocalTransport(path string) (TransportSnapshot, error) {
 		}
 	}
 	if age := time.Since(newest); nonce == "" || age < 0 || age > 24*time.Hour {
-		return TransportSnapshot{}, errBridgeRequest
+		return "", time.Time{}, errBridgeRequest
 	}
-	return LoadTransport(path, nonce)
+	return nonce, newest, nil
 }
 
 // Only the private result is replaced. Never touch extension exports, the

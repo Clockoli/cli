@@ -24,6 +24,8 @@ type backgroundScheduler struct {
 	status  func() (installed, loaded bool)
 	enable  func(backgroundJob) error
 	disable func() error
+	resume  func() error
+	pause   func() error
 }
 
 func localBackgroundScheduler(root string) (backgroundScheduler, error) {

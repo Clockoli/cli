@@ -24,7 +24,7 @@ func strategyAutomaticPass(ctx context.Context, transport clockolitime.Transport
 
 func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, generic *genericPass, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner) (strategyIncrementalSummary, int, error) {
 	var summary strategyIncrementalSummary
-	if transport.Snapshot.Completeness != clockolitime.Complete || len(transport.Actors) != 1 || transport.Repository.ID <= 0 || transport.Repository.Branch == "" || transport.Repository.StorageLogin == "" {
+	if transport.Snapshot.Completeness != clockolitime.Complete || len(transport.Actors) != 1 || transport.LedgerDestination() == "" || transport.Repository.Branch == "" || transport.Repository.StorageLogin == "" {
 		return summary, 0, errors.New("unverified task time scope")
 	}
 	actor := transport.Actors[0]
@@ -41,7 +41,7 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 		return summary, 0, err
 	}
 	defer store.Close()
-	p := AttributionRunPreparation{Destination: "github:" + strconv.FormatInt(transport.Repository.ID, 10) + ":" + transport.Repository.Branch,
+	p := AttributionRunPreparation{Destination: transport.LedgerDestination(),
 		StorageLogin: transport.Repository.StorageLogin, ActorKind: actor.Kind, ActorID: actor.ID, AttestUnfiltered: true}
 	scopeID := store.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
 	if err := store.ImportClockoliSnapshot(ctx, activitystore.TimeImportScope{Destination: p.Destination, StorageLogin: p.StorageLogin, ActorKind: p.ActorKind, ActorID: p.ActorID, CompleteIndexValidated: true}, transport.Snapshot); err != nil {

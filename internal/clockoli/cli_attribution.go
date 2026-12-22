@@ -127,6 +127,12 @@ func runAttribution(args []string, stdout, stderr io.Writer) int {
 	if args[1] == "refresh-resources" {
 		return runResourceRefresh(args[2:], stdout, stderr)
 	}
+	if args[1] == "input" {
+		return runAttributionInput(args[2:], stdout, stderr)
+	}
+	if args[1] == "git-output" {
+		return runAIPublication(args[2:], stdout, stderr)
+	}
 	if args[1] == "bridge" {
 		return runBridgeSetup(args[2:], stderr)
 	}

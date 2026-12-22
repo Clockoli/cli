@@ -230,7 +230,7 @@ func TestEnrichUsesCollectedSourcesWithoutReparsingUsage(t *testing.T) {
 
 func TestEnrichHelpAndInvalidArgs(t *testing.T) {
 	var out, errOut bytes.Buffer
-	if Run([]string{"--help"}, &out, &errOut) != 0 || !strings.Contains(out.String(), "clockoli enrich") {
+	if Run([]string{"help", "diagnostics"}, &out, &errOut) != 0 || !strings.Contains(out.String(), "clockoli enrich") {
 		t.Fatal("enrichment command omitted from help")
 	}
 	out.Reset()

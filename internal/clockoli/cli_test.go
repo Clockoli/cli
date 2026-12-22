@@ -58,7 +58,7 @@ func TestCLIRejectsLegacyNetworkFlags(t *testing.T) {
 
 func TestHelpListsPersistentCommands(t *testing.T) {
 	var out, errOut bytes.Buffer
-	if code := Run([]string{"--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+	if code := Run([]string{"help", "diagnostics"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
 		t.Fatalf("help exit %d", code)
 	}
 	for _, command := range []string{"scan", "collect", "status", "stats", "diagnose", "version"} {

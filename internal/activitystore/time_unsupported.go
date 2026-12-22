@@ -113,3 +113,9 @@ func (*Store) VerifiedPredecessor(context.Context, string, string, string, strin
 }
 
 func (*TimeReport) ApplyHumanSnapshot(map[string]int64) {}
+
+func (*Store) GitPublicationWork(context.Context, string, int64) (PublicationWork, error) {
+	return PublicationWork{}, ErrUninitialized
+}
+
+func (*Store) GitWorkRevision(context.Context) (string, error) { return "", ErrUninitialized }

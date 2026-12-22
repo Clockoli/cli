@@ -136,3 +136,48 @@ func canonicalRelationship(value string) bool {
 	got, err := canonical(value)
 	return err == nil && got == value
 }
+
+// FilterVerifiedRelationshipMetadata retains only previously verified entries
+// for tasks still in the current snapshot. Existing observation times survive
+// replay. The result is validated again by VerifiedRelationshipGraph.
+func FilterVerifiedRelationshipMetadata(raw []byte, records []Record) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	known := map[string]bool{}
+	for _, r := range records {
+		if validRelationshipURL(r.URL, r.TaskKind) && (r.TaskKind == "github_issue" || r.TaskKind == "github_pr") {
+			known[r.URL] = true
+		}
+	}
+	var old struct {
+		Version int               `json:"version"`
+		Nodes   []json.RawMessage `json:"nodes"`
+		Edges   []json.RawMessage `json:"edges"`
+	}
+	if json.Unmarshal(raw, &old) != nil || old.Version != 1 || old.Nodes == nil || old.Edges == nil {
+		return nil, errors.New("invalid cached relationship metadata")
+	}
+	nodes, edges := []json.RawMessage{}, []json.RawMessage{}
+	for _, item := range old.Nodes {
+		var node struct{ URL string }
+		if json.Unmarshal(item, &node) != nil {
+			return nil, errors.New("invalid cached relationship node")
+		}
+		if known[node.URL] {
+			nodes = append(nodes, item)
+		}
+	}
+	for _, item := range old.Edges {
+		var edge struct{ From, To string }
+		if json.Unmarshal(item, &edge) != nil {
+			return nil, errors.New("invalid cached relationship edge")
+		}
+		if known[edge.From] && known[edge.To] {
+			edges = append(edges, item)
+		}
+	}
+	old.Nodes, old.Edges = nodes, edges
+	filtered, err := json.Marshal(old)
+	return append(filtered, '\n'), err
+}
