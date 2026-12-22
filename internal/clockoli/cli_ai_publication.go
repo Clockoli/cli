@@ -439,6 +439,12 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 		if !ok || len(m.Requests) == 0 {
 			continue
 		}
+		// Missing metrics have one canonical representation. An empty map
+		// is omitted on the wire and decoded as nil, so keep that form for
+		// equality checks before advancing the modification timestamp.
+		if len(m.Metrics) == 0 {
+			m.Metrics = nil
+		}
 		owner := m.Requests[0]
 		r := records[owner]
 		r.Measurements = append(r.Measurements, m)

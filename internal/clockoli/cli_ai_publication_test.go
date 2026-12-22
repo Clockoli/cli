@@ -117,3 +117,25 @@ func TestBackgroundAIPublicationGates(t *testing.T) {
 		t.Fatal("stale input triggered publication")
 	}
 }
+
+func TestUnknownMeasurementReadbackRemainsUnchanged(t *testing.T) {
+	at := time.Date(2026, 8, 7, 7, 0, 0, 0, time.UTC)
+	key := func(c string) string { return "ar1_" + strings.Repeat(c, 64) }
+	task := agentrecord.Task{Kind: "github_issue", ID: "url:https://github.com/example/tool/issues/1", URL: "https://github.com/example/tool/issues/1"}
+	req := agentrecord.Record{Version: 1, SourceKey: key("a"), Agent: "codex", Date: "2026-08-07", Timezone: "UTC", ObservedMS: at.UnixMilli(), Tasks: []agentrecord.Task{task}}
+	m := agentrecord.Measurement{Key: key("b"), Kind: "operation", AtMS: at.UnixMilli(), Requests: []string{req.SourceKey}, Tasks: req.Tasks, Metrics: map[string]agentrecord.Metric{}}
+	p := aiProjection{Records: map[string]agentrecord.Record{req.SourceKey: req}, Measurements: map[string]agentrecord.Measurement{m.Key: m}, ValidTasks: map[agentrecord.Task]bool{task: true}}
+	first, err := mergeAI(clockoligit.AITree{}, p, at, nil)
+	if err != nil || first.Created != 1 {
+		t.Fatalf("first record: %+v %v", first, err)
+	}
+	path := agentrecord.Path(req.Date)
+	published, err := agentrecord.Decode(path, first.Files[path])
+	if err != nil {
+		t.Fatal(err)
+	}
+	repeated, err := mergeAI(clockoligit.AITree{Files: first.Files, Records: published}, p, at.Add(time.Hour), nil)
+	if err != nil || repeated.Updated != 0 || len(repeated.Files) > 0 {
+		t.Fatalf("unknown measurement caused a timestamp-only update: %+v %v", repeated, err)
+	}
+}
