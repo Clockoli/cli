@@ -474,7 +474,11 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  coalesce(r.response_id,u.id),u.semantics,coalesce(r.input_tokens,u.input_tokens),coalesce(r.cached_tokens,u.cached_tokens),
  coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens),coalesce(r.model,u.model,''),u.native_total,coalesce(w.session_id,''),r.response_id IS NOT NULL
  FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
- LEFT JOIN usage_events u ON r.response_id IS NULL AND u.session_id=w.child_session_id
+ -- When a native response exists, probe a NULL usage key so SQLite
+ -- cannot scan every counter in the same long session for each response.
+ LEFT JOIN usage_events u ON u.session_id=CASE
+     WHEN r.response_id IS NOT NULL OR (w.harness='codex' AND w.operation_id IS NULL) THEN NULL
+     ELSE w.child_session_id END
  AND (u.source_id=w.source_id OR w.harness='opencode')
  AND ((w.harness='kimi' AND u.turn_id=w.operation_id AND u.scope_kind='message'
       AND u.semantics='delta' AND u.timestamp_ms BETWEEN w.finished-w.duration_ms AND w.finished)
