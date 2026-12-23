@@ -87,6 +87,51 @@ func strategyPublishCollectedAt(d *dailyRun, report collectionReport, transport 
 	d.PublishPending = false
 }
 
+func (d *dailyRun) applyResourceReconciliation(result resourceReconciliation, diag io.Writer) {
+	if result.Deferred > 0 && (result.Deferred != d.Resources.Deferred || result.Reason != d.Resources.Reason || result.Source != d.Resources.Source) {
+		fmt.Fprintf(diag, "Resource reconciliation: deferred=%d source=%s reason=%s; independent work can continue; scheduled retry\n",
+			result.Deferred, result.Source, result.Reason)
+	}
+	d.Resources = result
+	d.Partial = d.Partial || result.Deferred > 0
+}
+
+const receiptReconciliationVersion = 6
+
+// Upgrade previously published ledgers on an ordinary collection wake without
+// changing the semantic schedule or sending any new instructions.
+func strategyRepairAfterUpgrade(d *dailyRun, report collectionReport, diag io.Writer) bool {
+	if d.EvidenceVersion >= receiptReconciliationVersion || d.InputSource != "git" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	selected, _, err := automaticSyncSelectionForAgents(report, false)
+	if err != nil {
+		return false
+	}
+	model, _, err := strategyBackgroundRunner()
+	if err != nil {
+		return false
+	}
+	transport, freshness, err := loadAttributionInput(ctx, "git")
+	d.InputFreshness = freshness
+	if err != nil {
+		return false
+	}
+	result, _, err := strategyAutomaticPassWithGeneric(ctx, transport, d.root, report, selected, nil,
+		time.Now().UTC(), d.contextDepth, d.reviewAfter, model, nil, true)
+	d.applyResourceReconciliation(result.Resources, diag)
+	if err != nil {
+		return false
+	}
+	d.EvidenceVersion = receiptReconciliationVersion
+	d.Published = result.Published
+	d.Partial = d.Partial || result.RepairDeferred > 0
+	fmt.Fprintf(diag, "Historical receipt reconciliation: recovered=%d deferred=%d provider_calls=0\n", result.Published, result.RepairDeferred)
+	return true
+}
+
 // strategyBackgroundMatch is the ordinary semantic pass of the scheduler.
 // Native collection, consent, lock, bridge and calendar format are unchanged.
 func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockolitime.TransportSnapshot, root string, report collectionReport, selected map[string]bool, deferred int, generic *genericPass, _ activityWindow, model string, runner ap.StructuredRunner, out, diag io.Writer) int {
@@ -98,10 +143,17 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 	d.stage("matching")
 	result, extra, err := strategyAutomaticPassWithGeneric(ctx, transport, root, report, selected, generic, time.Now().UTC(), d.contextDepth, d.reviewAfter, model, runner)
 	deferred += extra
+	d.applyResourceReconciliation(result.Resources, diag)
+	if err == nil {
+		d.EvidenceVersion = receiptReconciliationVersion
+	}
 	d.Cases, d.Published, d.Withheld = result.Cases, result.Published, result.Withheld
 	d.Calls, d.Deferred = &result.Calls, &deferred
-	d.Partial = d.Partial || report.State != "complete" || deferred > 0 || result.Withheld > 0 || result.Invalid > 0 || err != nil
+	d.Partial = d.Partial || report.State != "complete" || deferred > 0 || result.Withheld > 0 || result.Invalid > 0 || result.RepairDeferred > 0 || err != nil
 	d.Groups = map[string]dailyMatch{"session": {State: "complete", Cases: result.Cases, Calls: d.Calls, Published: result.Published, Deferred: d.Deferred, Withheld: result.Withheld, Invalid: result.Invalid}}
+	if result.RepairDeferred > 0 {
+		d.Groups["ledger"] = dailyMatch{State: "partial", Reason: "confirmed_decision_receipt_replay_deferred", Deferred: &result.RepairDeferred}
+	}
 	if result.Invalid > 0 {
 		group := d.Groups["session"]
 		group.State, group.Reason = "partial", "invalid_provider_cases"
@@ -140,7 +192,7 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 		if publicationErr != nil {
 			d.PublishPending = true
 		}
-		d.Retry = err != nil || d.Published > 0
+		d.Retry = publicationErr != nil && d.Published > 0
 		if err == nil {
 			d.Matching = now.UnixMilli()
 		}

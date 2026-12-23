@@ -49,26 +49,28 @@ type dailyRun struct {
 	CacheMaintenance int64           `json:"cache_maintenance_ms,omitempty"`
 	Direct           bool            `json:"direct_only,omitempty"`
 	dailyHealth
-	Groups          map[string]dailyMatch `json:"groups,omitempty"`
-	Sources         []collectionHarness   `json:"sources,omitempty"`
-	Withheld        int                   `json:"withheld,omitempty"`
-	ResponsesReady  bool                  `json:"codex_refresh_complete"`
-	Reason          string                `json:"reason,omitempty"`
-	Calls           *int                  `json:"provider_calls"`
-	Cases           int                   `json:"provider_cases"`
-	Published       int                   `json:"published_decisions"`
-	Deferred        *int                  `json:"deferred_sources"`
-	Started         int64                 `json:"started_ms"`
-	Finished        int64                 `json:"finished_ms"`
-	CompletionSince int64                 `json:"completion_since_ms,omitempty"`
-	ScheduledMatch  int64                 `json:"match_started_ms,omitempty"`
-	Retry           bool                  `json:"retry"`
-	PublishPending  bool                  `json:"publish_pending,omitempty"`
+	Groups          map[string]dailyMatch  `json:"groups,omitempty"`
+	Sources         []collectionHarness    `json:"sources,omitempty"`
+	Withheld        int                    `json:"withheld,omitempty"`
+	ResponsesReady  bool                   `json:"codex_refresh_complete"`
+	Resources       resourceReconciliation `json:"resources,omitempty"`
+	Reason          string                 `json:"reason,omitempty"`
+	Calls           *int                   `json:"provider_calls"`
+	Cases           int                    `json:"provider_cases"`
+	Published       int                    `json:"published_decisions"`
+	Deferred        *int                   `json:"deferred_sources"`
+	Started         int64                  `json:"started_ms"`
+	Finished        int64                  `json:"finished_ms"`
+	CompletionSince int64                  `json:"completion_since_ms,omitempty"`
+	ScheduledMatch  int64                  `json:"match_started_ms,omitempty"`
+	Retry           bool                   `json:"retry"`
+	PublishPending  bool                   `json:"publish_pending,omitempty"`
 	root            string
 	interval        time.Duration
 	contextDepth    int
 	reviewAfter     time.Duration
 	autonomous      bool
+	cycleOperation  *syncOperation
 }
 
 // Upgrade existing linked turns once under the sync lock. Re-read only
@@ -117,7 +119,7 @@ func lockSync(dir string) (*flock.Flock, error) {
 
 func (d *dailyRun) due(now time.Time) bool {
 	anchor := d.ScheduledMatch
-	if anchor <= 0 || anchor > d.Matching {
+	if anchor <= 0 || anchor > d.Matching && d.Reason != "semantic_pass_failed" && d.Reason != "semantic_model_unavailable" {
 		anchor = d.Matching
 	}
 	last := time.UnixMilli(anchor)
@@ -257,7 +259,12 @@ func runBackground(args []string, out, diag io.Writer) int {
 		r.autonomous = mode == "running"
 		code := runSyncPass(nil, out, diag, &r)
 		if shouldPublishBackgroundAI(code, &r) {
-			flushBackgroundAI(root)
+			flushBackgroundAI(root, diag, r.cycleOperation)
+		}
+		if r.cycleOperation != nil {
+			if e := r.cycleOperation.save(root); e != nil {
+				fmt.Fprintln(diag, "Private operational counters unavailable")
+			}
 		}
 		if r.InputSource != "git" {
 			clockoligit.RefreshShadow(context.Background(), time.Now(), false, compareGitShadow(root, ""))

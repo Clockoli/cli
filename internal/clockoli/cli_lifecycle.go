@@ -270,7 +270,7 @@ func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connect
 		state = "stopping"
 	case running && (git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable" || strings.Contains(p.LastError, "remote: ssh_unavailable") || strings.Contains(p.LastError, "remote: remote_unavailable")):
 		state = "offline"
-	case running && (p.LastError != "" || d.Partial):
+	case running && (p.LastError != "" || d.Partial || p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 || d.Resources.Deferred > 0):
 		state = "degraded"
 	case running:
 		state = "running"
@@ -293,6 +293,13 @@ func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connect
 	if p.LastError != "" {
 		fmt.Fprintln(out, "Publication:", p.LastError)
 	}
+	if p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 {
+		fmt.Fprintf(out, "Reconciliation: %d confirmed requests need current evidence; %d measurements deferred\n", p.UnprovenAssignments, p.DeferredMeasurements)
+	}
+	if d.Resources.Deferred > 0 {
+		fmt.Fprintf(out, "Native resources: %d deferred (%s)\n", d.Resources.Deferred, strings.ReplaceAll(d.Resources.Reason, "_", " "))
+	}
+
 	if state == "offline" {
 		fmt.Fprintln(out, "Check the network and the SSH key available to your user session. Clockoli will retry.")
 	}

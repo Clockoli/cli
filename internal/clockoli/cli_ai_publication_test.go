@@ -112,6 +112,14 @@ func TestBackgroundAIPublicationGates(t *testing.T) {
 	if shouldPublishBackgroundAI(1, d) {
 		t.Fatal("failed semantic pass triggered publication")
 	}
+	d.Phase, d.Reason, d.Collection = "partial", "semantic_pass_failed", 11
+	if !shouldPublishBackgroundAI(1, d) {
+		t.Fatal("recoverable semantic failure blocked already confirmed work")
+	}
+	d.Reason = "semantic_model_unavailable"
+	if !shouldPublishBackgroundAI(1, d) {
+		t.Fatal("unavailable provider blocked already confirmed work")
+	}
 	d.Phase, d.Reason = "waiting", "git_input_stale"
 	if shouldPublishBackgroundAI(1, d) {
 		t.Fatal("stale input triggered publication")
@@ -137,5 +145,31 @@ func TestUnknownMeasurementReadbackRemainsUnchanged(t *testing.T) {
 	repeated, err := mergeAI(clockoligit.AITree{Files: first.Files, Records: published}, p, at.Add(time.Hour), nil)
 	if err != nil || repeated.Updated != 0 || len(repeated.Files) > 0 {
 		t.Fatalf("unknown measurement caused a timestamp-only update: %+v %v", repeated, err)
+	}
+}
+
+func TestGitAIInvalidMeasurementDoesNotBlockIndependentRequests(t *testing.T) {
+	at := time.Date(2026, 8, 7, 7, 0, 0, 0, time.UTC)
+	key := func(c string) string { return "ar1_" + strings.Repeat(c, 64) }
+	task := agentrecord.Task{Kind: "github_issue", ID: "url:https://github.com/example/other/issues/7", URL: "https://github.com/example/other/issues/7"}
+	row := func(id, agent string) agentrecord.Record {
+		return agentrecord.Record{Version: 1, SourceKey: id, Agent: agent, Date: "2026-08-07", Timezone: "UTC", ObservedMS: at.UnixMilli(), Tasks: []agentrecord.Task{task}}
+	}
+	q, other := row(key("a"), "codex"), row(key("b"), "claude")
+	measure := func(id string, request agentrecord.Record, amount int64) agentrecord.Measurement {
+		return agentrecord.Measurement{Key: id, Kind: "usage", AtMS: at.UnixMilli(),
+			Requests: []string{request.SourceKey}, Tasks: request.Tasks,
+			Metrics: map[string]agentrecord.Metric{agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, amount)}}
+	}
+	bad, good := measure(key("c"), q, -1), measure(key("d"), other, 9)
+	p := aiProjection{Records: map[string]agentrecord.Record{q.SourceKey: q, other.SourceKey: other},
+		Measurements: map[string]agentrecord.Measurement{bad.Key: bad, good.Key: good}}
+	plan, err := mergeAI(clockoligit.AITree{}, p, at.Add(time.Second), nil)
+	if err != nil || plan.Created != 2 || plan.DeferredMeasurements != 1 {
+		t.Fatalf("valid records blocked: %+v %v", plan, err)
+	}
+	report, err := aiReadBack(plan.Files)
+	if err != nil || report.Analytics.Totals.Metrics[agentrecord.Total] != 9 {
+		t.Fatalf("wrong measures: %+v %v", report.Analytics.Totals, err)
 	}
 }

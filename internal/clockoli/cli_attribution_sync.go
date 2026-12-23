@@ -256,7 +256,17 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 			}
 			d.Finished = time.Now().UnixMilli()
 			operation.Finished = d.Finished
-			if e := operation.save(d.root); e != nil {
+			operation.DecisionsSaved, operation.ResourcesDeferred = d.Published, d.Resources.Deferred
+			operation.Warnings = d.Reason
+			if operation.Warnings == "" {
+				operation.Warnings = d.Resources.Reason
+			}
+			if operation.Warnings == "" {
+				operation.Warnings = d.Groups["ledger"].Reason
+			}
+			if d.autonomous {
+				d.cycleOperation = operation // Git publication follows the local pass.
+			} else if e := operation.save(d.root); e != nil {
 				fmt.Fprintln(diag, "Private operational counters unavailable")
 			}
 			operation = nil
@@ -278,9 +288,6 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 			d.CacheMaintenance = now.UnixMilli()
 		}
 	}
-	if d != nil && !d.ResponsesReady {
-		d.ResponsesReady = refreshLinkedResponses(context.Background())
-	}
 	window, err := automaticActivityWindow(filepath.Dir(path), time.Now(), "", "")
 	if err != nil {
 		return attributionResult(out, diag, attributionSyncReport("partial", "activity_window_unavailable"), 1)
@@ -301,13 +308,21 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if json.Unmarshal(collected.Bytes(), &report) != nil || report.State != "complete" && report.State != "unavailable" && report.State != "partial" {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_incomplete"), 1)
 	}
+	if d != nil && !d.ResponsesReady && !d.autonomous {
+		ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		d.ResponsesReady = refreshLinkedResponses(ctx)
+		stop()
+	}
 	var priorSources []collectionHarness
 	if d != nil {
 		priorSources = d.Sources
 		d.Sources = report.Harnesses
 		d.Collection = time.Now().UnixMilli()
 		operation.Collected = d.Collection
-		d.Partial = d.Partial || report.State != "complete"
+		d.Partial = report.State != "complete" || d.Reason == "semantic_pass_failed" || d.Reason == "semantic_model_unavailable"
+		if d.autonomous && !matchNow && !strategyRepairAfterUpgrade(d, report, diag) {
+			d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report), diag)
+		}
 		if !matchNow {
 			strategyPublishAfterCollection(d, report, priorSources)
 			d.Phase = "collected"
@@ -387,6 +402,13 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 
 	model, runner, providerErr := provider()
 	if providerErr != nil {
+		if d != nil {
+			if d.autonomous {
+				d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report), diag)
+			}
+			d.Phase, d.Reason, d.Partial, d.Retry = "partial", "semantic_model_unavailable", true, false
+			d.Calls = new(int)
+		}
 		return attributionResult(out, diag, attributionSyncReport("partial", "semantic_model_unavailable"), 1)
 	}
 	semanticCtx, stop := context.WithTimeout(context.Background(), 15*time.Minute)

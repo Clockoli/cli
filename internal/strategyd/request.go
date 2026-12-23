@@ -36,6 +36,7 @@ type Task struct {
 }
 type Event struct {
 	Agent, Root, Session, Evidence string
+	Source                         string `json:"-"`
 	Text                           string `json:"-"`
 	At, Ordinal                    int64
 	Supplemental                   bool

@@ -3,10 +3,12 @@ package clockoli
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,4 +207,74 @@ func TestStrategyIncrementalSessionSwitchReturnAndUnrelated(t *testing.T) {
 		t.Fatalf("model revision: %+v %v", updated, err)
 	}
 	check() // The newly active engine must not globally double-count.
+}
+
+func TestStrategyRepairsMissingDecisionRowsFromOriginalReceipt(t *testing.T) {
+	f := newManualStrategyFixture(t)
+	runner := &inertStrategyRunner{}
+	first, err := f.run("inert", runner)
+	if err != nil || first.Published != 2 || runner.calls != 1 {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(f.root, "activity.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("DELETE FROM reconciliation_decisions WHERE evidence_id=?", f.events[0].Evidence); err != nil {
+		t.Fatal(err)
+	}
+	prior, found, err := f.store.ReadReconciliationCaseSnapshot(f.ctx, f.scope, f.events[0].Evidence, "strategy-d", "inert", "session-d")
+	if err != nil || !found || !prior.MissingDecisions {
+		t.Fatalf("lost envelope was not diagnosed: %+v %v", prior, err)
+	}
+	got, err := f.run("inert", runner)
+	if err != nil || got.RepairDeferred != 0 || got.Published != 1 || got.Calls != 0 || runner.calls != 1 {
+		t.Fatalf("repair reran inference or missed a case: %+v %v", got, err)
+	}
+	after, _, err := f.store.ReadReconciliationCaseSnapshot(f.ctx, f.scope, f.events[0].Evidence, "strategy-d", "inert", "session-d")
+	if err != nil || after.MissingDecisions || after.PacketContextID != prior.PacketContextID {
+		t.Fatalf("provenance changed: %+v %v", after, err)
+	}
+	got, err = f.run("inert", runner)
+	if err != nil || got.Calls != 0 || got.Published != 0 || got.Reused != 2 {
+		t.Fatalf("replay not idempotent: %+v %v", got, err)
+	}
+}
+
+type failAfterFirstStrategyPacket struct {
+	first inertStrategyRunner
+	calls int
+}
+
+func (r *failAfterFirstStrategyPacket) RunStructured(ctx context.Context, req ap.BatchRequest, schema []byte) (ap.StructuredResult, error) {
+	r.calls++
+	if r.calls == 1 {
+		return r.first.RunStructured(ctx, req, schema)
+	}
+	return ap.StructuredResult{}, errors.New("injected temporary provider failure")
+}
+
+func TestStrategyCommitsSuccessfulPacketBeforeProviderFailure(t *testing.T) {
+	f := newManualStrategyFixture(t)
+	events := append([]d.Event(nil), f.events...)
+	for i := range events {
+		events[i].Root = fmt.Sprintf("independent%d", i)
+		events[i].Text = strings.Repeat(fmt.Sprintf("Requirement %d. ", i), 31000)
+	}
+	runner := &failAfterFirstStrategyPacket{}
+	got, err := strategyExecuteIncremental(f.ctx, f.store, f.scope, "inert", f.root, runner,
+		events, f.records, f.taskIDs, f.at.Add(-time.Hour), f.asOf, 0, 72*time.Hour)
+	if err == nil || got.Calls != 2 || got.Published != 1 {
+		t.Fatalf("first packet did not survive the later failure: %+v %v", got, err)
+	}
+	replay, err := strategyExecuteIncremental(f.ctx, f.store, f.scope, "inert", f.root, runner,
+		events, f.records, f.taskIDs, f.at.Add(-time.Hour), f.asOf, 0, 72*time.Hour)
+	if err != nil || replay.Calls != 0 || replay.Reused != 1 || replay.Deferred != 1 || runner.calls != 2 {
+		t.Fatalf("uncertain attempt retried or prior work lost: %+v %v", replay, err)
+	}
 }

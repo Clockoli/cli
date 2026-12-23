@@ -25,6 +25,8 @@ type syncOperation struct {
 	EarlyPublication                                                               int64 `json:",omitempty"`
 	Started, Collected, Bridge, Selected, Eligible, Persisted, Published, Finished int64
 	Fresh, Missed, Growing, Prepared                                               int
+	DecisionsSaved, ResourcesDeferred, GitRecordsWritten                           int    `json:",omitempty"`
+	Warnings                                                                       string `json:",omitempty"`
 	Calls                                                                          []syncCall
 	fresh                                                                          map[string]int64
 	repair                                                                         map[string]bool

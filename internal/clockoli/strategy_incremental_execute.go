@@ -14,6 +14,8 @@ type strategyIncrementalSummary struct {
 	New, Reviewed, Reused, Deferred  int
 	Cases, Packets, Calls, Published int
 	Awaiting, Withheld, Invalid      int
+	RepairDeferred                   int
+	Resources                        resourceReconciliation
 }
 
 type strategyCountingRunner struct {
@@ -53,12 +55,73 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		return nil
 	}
 	summary.New, summary.Reviewed, summary.Reused, summary.Deferred = selection.New, selection.Reviewed, selection.Reused, selection.Deferred
-	if len(selection.Selected) == 0 && len(selection.RetryIDs) == 0 {
+	if len(selection.Selected) == 0 && len(selection.RetryIDs) == 0 && len(selection.Repair) == 0 {
 		return summary, nil
 	}
 	recovered, pending := map[string]bool{}, map[string]bool{}
 	owned := map[string]strategyIncrementalResult{}
 	cache := map[string]strategyRecoveredPacket{}
+	var repairPoints = map[int64]strategyCaseSelection{}
+	for _, event := range events {
+		evidence := event.Evidence
+		if !selection.Repair[evidence] {
+			continue
+		}
+		prior := selection.Prior[evidence]
+		result, found, err := strategyRecoverCase(root, evidence, prior.ContextID, model, cache)
+		if err != nil || !found || result.Invocation.ContextID != prior.PacketContextID || result.Owner == d.TechnicalFailure {
+			summary.RepairDeferred++
+			continue
+		}
+		repairStart, repairEnd := windowStart, asOf
+		if prior.ContextID != selection.ContextIDs[evidence] {
+			// The receipt predates today's catalog. Reproduce the original,
+			// keyed case identity before interpreting any packet-local T alias.
+			// A time record changed since that point can make this impossible.
+			repairEnd = time.UnixMilli(result.StartedMS)
+			repairStart = repairEnd.Add(windowStart.Sub(asOf))
+			old, ok := repairPoints[result.StartedMS]
+			if !ok {
+				if len(repairPoints) >= 8 {
+					summary.RepairDeferred++
+					continue
+				}
+				old, err = strategySelectCases(ctx, store, scope, model, events, records, repairStart.UnixMilli(), repairEnd.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+				if err != nil {
+					return summary, err
+				}
+				repairPoints[result.StartedMS] = old
+			}
+			if old.ContextIDs[evidence] != prior.ContextID {
+				summary.RepairDeferred++
+				continue
+			}
+		}
+		selected := map[string]bool{evidence: true}
+		plan, err := d.PrepareIncremental(events, records, selected, repairStart.UnixMilli(), repairEnd.UnixMilli(), depth)
+		if err != nil {
+			return summary, err
+		}
+		plan, err = plan.IsolateUnsafe()
+		if err != nil || len(plan.Withheld) != 0 || len(plan.Packets) != 1 {
+			summary.RepairDeferred++
+			continue
+		}
+		if err := check(); err != nil {
+			return summary, err
+		}
+		repairSelection := strategySelectionSubset(selection, selected)
+		repairSelection.ContextIDs = map[string]string{evidence: prior.ContextID}
+		count, err := strategyPublishIncremental(ctx, store, scope, model, plan, repairSelection, taskIDs, map[string]strategyIncrementalResult{evidence: result})
+		if errors.Is(err, activitystore.ErrConflict) {
+			summary.RepairDeferred++
+			continue
+		}
+		if err != nil {
+			return summary, err
+		}
+		summary.Published += count
+	}
 	for evidence := range selection.Selected {
 		result, found, e := strategyRecoverCase(root, evidence, selection.ContextIDs[evidence], model, cache)
 		switch {
@@ -142,6 +205,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 	}
 	results := map[string]strategyIncrementalResult{}
 	counted := &strategyCountingRunner{next: runner}
+	var invocationErr error
 	for _, packet := range plan.Packets {
 		// The disk marker precedes transmission. Even if the provider call
 		// fails, later packets are not automatically attempted this pass.
@@ -151,10 +215,28 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		fresh, e := strategyRunPacket(ctx, counted, model, root, packet, plan.Events, selection)
 		summary.Calls = counted.calls
 		if e != nil {
-			return summary, e // Previously received packets replay on the next wake.
+			invocationErr = e
+			break // A provider failure does not justify another call this wake.
 		}
 		for evidence, result := range fresh {
 			results[evidence] = result
+		}
+	}
+	if invocationErr != nil {
+		if len(results) == 0 {
+			return summary, invocationErr
+		}
+		pending = make(map[string]bool, len(results))
+		for evidence := range results {
+			pending[evidence] = true
+		}
+		plan, err = d.PrepareIncremental(events, records, pending, windowStart.UnixMilli(), asOf.UnixMilli(), depth)
+		if err != nil {
+			return summary, err
+		}
+		plan, err = plan.IsolateUnsafe()
+		if err != nil || len(plan.Withheld) != 0 {
+			return summary, errors.New("received semantic cases changed safety state")
 		}
 	}
 	if err := check(); err != nil {
@@ -166,7 +248,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 	}
 	summary.Published += published
 	summary.Invalid += strategyInvalidResults(results)
-	return summary, nil
+	return summary, invocationErr
 }
 
 func strategyInvalidResults(results map[string]strategyIncrementalResult) int {

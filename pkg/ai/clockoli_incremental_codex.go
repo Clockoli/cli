@@ -328,11 +328,14 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 				(p.SessionID != "" && p.SessionID != session.id) || (p.RootTurn != "" && p.RootTurn != p.TurnID) {
 				return nil
 			}
-			if p.ResponseID == "" || len(p.ResponseID) > 512 || p.Response == nil {
-				return errors.New("incomplete Codex response")
+			var usage *LocalActivityUsage
+			if p.ResponseID != "" && len(p.ResponseID) <= 512 && p.Response != nil {
+				validated, ok := localCodexUsage(p.Response, "delta")
+				if ok && validated.Input != nil && validated.Output != nil {
+					usage = validated
+				}
 			}
-			usage, ok := localCodexUsage(p.Response, "delta")
-			if !ok || usage.Input == nil || usage.Output == nil {
+			if usage == nil && len(committed) < 2 {
 				return errors.New("invalid Codex response")
 			}
 			record.Model = string(p.Model)
@@ -540,5 +543,5 @@ func ReadCodexCommittedPrefix(ctx context.Context, source LocalActivitySource, p
 				return ClockoliJSONLReadResult{}, err
 			}
 			return ClockoliJSONLReadResult{Cursor: prefix.cursor}, nil
-		}, budget, true)
+		}, budget, true, true)
 }

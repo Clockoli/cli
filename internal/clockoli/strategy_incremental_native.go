@@ -134,18 +134,27 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 	// Selected Hermes lineages can share an ancestor. Retain its first native
 	// observation only when every projected copy is byte-identical.
 	seen := map[string]d.Event{}
+	type lineage struct{ agent, root string }
+	conflicting := map[lineage]bool{}
 	unique := make([]d.Event, 0, len(events))
 	for _, event := range events {
 		if prior, ok := seen[event.Evidence]; ok {
 			if prior.Agent != event.Agent || prior.Root != event.Root || prior.At != event.At || prior.Text != event.Text {
-				return nil, nil, deferred, errors.New("inconsistent native lineage projection")
+				conflicting[lineage{prior.Agent, prior.Root}] = true
+				conflicting[lineage{event.Agent, event.Root}] = true
 			}
 			continue
 		}
 		seen[event.Evidence] = event
 		unique = append(unique, event)
 	}
-	return unique, verified, deferred, nil
+	accepted := unique[:0]
+	for _, event := range unique {
+		if !conflicting[lineage{event.Agent, event.Root}] {
+			accepted = append(accepted, event)
+		}
+	}
+	return accepted, verified, deferred + len(conflicting), nil
 }
 
 func recentCommittedSources(ctx context.Context, root string, from, to time.Time) (map[string]int64, error) {
@@ -173,6 +182,11 @@ func recentCommittedSources(ctx context.Context, root string, from, to time.Time
 	return sources, rows.Err()
 }
 
+type changedMatchingSource struct{ id string }
+
+func (e changedMatchingSource) Error() string { return "committed matching source changed" }
+func (e changedMatchingSource) Unwrap() error { return activitystore.ErrConflict }
+
 func verifyCommittedInputs(ctx context.Context, store *activitystore.Store, inputs map[string]committedMatchingInput) error {
 	for _, input := range inputs {
 		current, found, err := store.Cursor(ctx, input.id)
@@ -180,9 +194,12 @@ func verifyCommittedInputs(ctx context.Context, store *activitystore.Store, inpu
 			return err
 		}
 		if !found || current != input.cursor {
-			return activitystore.ErrConflict
+			return changedMatchingSource{id: input.id}
 		}
 		if err := input.prefix.Verify(ctx); err != nil {
+			if errors.Is(err, ai.ErrCommittedJSONLChanged) {
+				return changedMatchingSource{id: input.id}
+			}
 			return err
 		}
 	}

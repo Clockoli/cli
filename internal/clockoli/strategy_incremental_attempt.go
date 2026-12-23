@@ -290,7 +290,20 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		return nil, err
 	}
 	submitted = true
+	var stats *syncCall
+	if operation != nil {
+		now := time.Now().UnixMilli()
+		if operation.Eligible == 0 {
+			operation.Eligible = now
+		}
+		operation.Prepared += len(cases)
+		operation.Calls = append(operation.Calls, syncCall{Start: now, Wire: sha, Bytes: len(request), Submitted: len(cases)})
+		stats = &operation.Calls[len(operation.Calls)-1]
+	}
 	rc, response, files, err := callSemanticPacket(ctx, runner, request, d.IncrementalResponseSchema, model)
+	if stats != nil && err == nil {
+		stats.End, stats.Input, stats.Cached, stats.Output = time.Now().UnixMilli(), rc.Usage.Input, rc.Usage.Cached, rc.Usage.Output
+	}
 	if err != nil {
 		for name, body := range files {
 			if strings.HasPrefix(name, "failed-") {
@@ -314,6 +327,16 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		_ = strategyWriteOnce(filepath.Join(dir, "failed-usage.json"), usage)
 		_ = strategyWriteOnce(filepath.Join(dir, "failure.json"), []byte("\"response_invalid\"\n"))
 		return nil, err
+	}
+	if stats != nil {
+		for _, owner := range owners {
+			if owner != d.TechnicalFailure {
+				stats.Resolved++
+				if owner != "unrelated" && owner != "unresolved" {
+					stats.Assigned++
+				}
+			}
+		}
 	}
 	if err := strategySealPacketResponse(dir, rc, files, caseRaw); err != nil {
 		return nil, err

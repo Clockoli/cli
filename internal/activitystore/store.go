@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 37
+const schemaVersion = 38
 
 type Options struct {
 	ConfigDir string
@@ -1412,6 +1412,20 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: JSONL rebind migration failed")
 		}
 	}
+	if v < 38 {
+		// Native completion can enrich an observation without changing the
+		// instruction. Retire only changes to its attribution evidence.
+		if _, e = tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS reconciliation_observation_changed;
+ CREATE TRIGGER reconciliation_observation_changed AFTER UPDATE ON observations
+ WHEN old.source_id IS NOT new.source_id OR old.session_id IS NOT new.session_id
+ OR old.turn_id IS NOT new.turn_id OR old.kind IS NOT new.kind OR old.role IS NOT new.role
+ OR old.timestamp_ms IS NOT new.timestamp_ms OR old.node_id IS NOT new.node_id
+ OR old.request_digest IS NOT new.request_digest
+ BEGIN DELETE FROM reconciliation_decisions WHERE evidence_id=old.id; END;
+ PRAGMA user_version=38`); e != nil {
+			return errors.New("activitystore: observation evidence migration failed")
+		}
+	}
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1607,7 +1621,7 @@ func (s *Store) Apply(ctx context.Context, b Batch) error {
 func (s *Store) ApplyVerifiedJSONLAppend(ctx context.Context, b Batch) error {
 	c := b.Expected
 	if c == nil || b.Replace || !oneOf(b.Source.Harness, "codex", "claude") || b.Source.Type != "jsonl" ||
-		(c.Status != "complete" && c.Status != "partial") || c.Offset != c.SourceSize || c.SourceIdentity == "" ||
+		(c.Status != "complete" && c.Status != "partial") || c.Offset != c.SourceSize || c.SourceIdentity == "" || c.SourceIdentity != b.Source.SourceIdentity ||
 		b.Source.Status != "complete" || b.Source.Generation != c.Generation ||
 		b.Source.Offset <= c.Offset || b.Source.Offset != b.Source.SourceSize {
 		return ErrConflict
@@ -1685,19 +1699,16 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 		return nil
 	}
 	if verifiedAppend {
-		// Prove continuity only for instructions already complete inside
-		// the original Codex prefix. Claude user observations are immutable
-		// within the authenticated prefix even when the reply arrives later.
-		// Never extend a decision to a new instruction.
+		// The collector has authenticated every byte of the previous prefix.
+		// Preserve its existing decisions independently of whether a requested
+		// operation has finished or its measurements have been reconciled.
+		// Observation edits and deletions still invalidate affected decisions.
 		_, e = tx.ExecContext(ctx, `INSERT INTO codex_append_proofs(decision_id,fingerprint,size)
         SELECT d.id,?1,?2 FROM reconciliation_decisions d
         JOIN sources s ON s.source_id=d.source_id AND s.generation=d.source_generation
         AND s.source_identity=d.source_identity `+verifiedWorkCursor+`
         WHERE d.source_id=?3 AND d.source_status='complete' AND d.source_offset=d.source_size
-        AND (s.harness='claude' OR EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=d.source_id AND i.generation=d.source_generation
-          AND i.evidence_id=d.evidence_id AND i.basis IN ('native-turn','event-turn') AND i.last_offset<d.source_offset)
-          OR EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=d.id
-            AND a.fingerprint=s.fingerprint AND a.size=s.offset))
+        AND EXISTS(SELECT 1 FROM observations o WHERE o.id=d.evidence_id AND o.source_id=s.source_id)
         ON CONFLICT(decision_id) DO UPDATE SET fingerprint=excluded.fingerprint,size=excluded.size`, b.Source.Fingerprint, b.Source.Offset, b.Source.ID)
 		if e != nil {
 			return errors.New("activitystore: append proof failed")

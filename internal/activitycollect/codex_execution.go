@@ -54,13 +54,14 @@ func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path
 		}
 	}
 	spans, unallocated := codexSpans(store, id, linked, records)
-	if err := bindResponses(store, spans, records, responses); err != nil {
-		return err
-	}
+	resourceWarning := bindResponses(store, spans, records, responses)
 	if err := prefix.Verify(ctx); err != nil {
 		return err
 	}
-	return store.SaveInstructionSpans(ctx, id, cursor, spans, unallocated...)
+	if err := store.SaveInstructionSpans(ctx, id, cursor, spans, unallocated...); err != nil {
+		return err
+	}
+	return resourceWarning
 }
 func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) ([]activitystore.InstructionSpan, []string) {
 	records = orderedCodex(records)
@@ -164,20 +165,31 @@ func bindResponses(store *activitystore.Store, spans []activitystore.Instruction
 		byTurn[r.TurnID] = s
 	}
 	seen := map[string]ai.LocalActivityRecord{}
+	conflicting := map[string]bool{}
 	for _, r := range responses {
 		span := byTurn[r.TurnID]
 		if span == nil || r.Offset <= span.First || r.Offset >= span.Last || r.SessionID != starts[span.First].SessionID {
 			continue
 		}
+		if r.Usage == nil {
+			conflicting[r.TurnID] = true
+			continue
+		}
 		if prev, ok := seen[r.NativeKey]; ok {
 			if prev.TurnID != r.TurnID || prev.Model != r.Model || !reflect.DeepEqual(prev.Usage, r.Usage) {
-				return activitystore.ErrConflict
+				conflicting[prev.TurnID], conflicting[r.TurnID] = true, true
 			}
 			continue
 		}
 		seen[r.NativeKey] = r
 		u := r.Usage
 		span.Responses = append(span.Responses, activitystore.CodexResponse{Model: r.Model, ID: store.ScopedID("codex-response", r.NativeKey), Input: u.Input, Cached: u.CachedInput, Write: u.CacheWrite, Output: u.Output, Reasoning: u.Reasoning})
+	}
+	if len(conflicting) != 0 {
+		for turn := range conflicting {
+			byTurn[turn].Responses = nil
+		}
+		return ErrNativeResourceDeferred
 	}
 	return nil
 }

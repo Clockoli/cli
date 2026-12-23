@@ -1196,7 +1196,7 @@ func dropV6Indexes(t *testing.T, s *Store) {
 func downgradeToV1(t *testing.T, s *Store) {
 	t.Helper()
 	dropV6Indexes(t, s)
-	for _, q := range []string{`DROP TRIGGER invalidate_hermes_session`, `DROP TABLE hermes_session_proofs`, `DROP INDEX idx_usage_scope`, `ALTER TABLE source_sessions DROP COLUMN started_ms`, `ALTER TABLE source_sessions DROP COLUMN ended_ms`, `ALTER TABLE source_sessions DROP COLUMN status`, `ALTER TABLE source_turns DROP COLUMN started_ms`, `ALTER TABLE source_turns DROP COLUMN ended_ms`, `ALTER TABLE source_turns DROP COLUMN status`, `ALTER TABLE observations DROP COLUMN role`, `ALTER TABLE usage_events DROP COLUMN scope_id`, `ALTER TABLE usage_events DROP COLUMN scope_kind`, `ALTER TABLE usage_events DROP COLUMN ordinal`, `ALTER TABLE usage_events DROP COLUMN cache_write_tokens`, `PRAGMA user_version=1`} {
+	for _, q := range []string{`DROP TRIGGER reconciliation_observation_changed`, `DROP TRIGGER invalidate_hermes_session`, `DROP TABLE hermes_session_proofs`, `DROP INDEX idx_usage_scope`, `ALTER TABLE source_sessions DROP COLUMN started_ms`, `ALTER TABLE source_sessions DROP COLUMN ended_ms`, `ALTER TABLE source_sessions DROP COLUMN status`, `ALTER TABLE source_turns DROP COLUMN started_ms`, `ALTER TABLE source_turns DROP COLUMN ended_ms`, `ALTER TABLE source_turns DROP COLUMN status`, `ALTER TABLE observations DROP COLUMN role`, `ALTER TABLE usage_events DROP COLUMN scope_id`, `ALTER TABLE usage_events DROP COLUMN scope_kind`, `ALTER TABLE usage_events DROP COLUMN ordinal`, `ALTER TABLE usage_events DROP COLUMN cache_write_tokens`, `PRAGMA user_version=1`} {
 		if _, err := s.db.Exec(q); err != nil {
 			t.Fatalf("synthetic v1 fixture: %v", err)
 		}

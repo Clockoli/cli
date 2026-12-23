@@ -140,12 +140,14 @@ func shouldPublishBackgroundAI(code int, d *dailyRun) bool {
 	if d.InputSource != "git" || d.Started == 0 {
 		return false
 	}
-	// A failed calendar write does not undo the locally committed pass.
+	// RunAI independently revalidates the authorized Git scope and the
+	// confirmed ledger. A failed semantic pass does not undo collection.
 	return code == 0 && (d.Phase == "collected" || d.Phase == "ready" || d.Phase == "partial") ||
-		d.Reason == "export_unavailable" && d.Matching >= d.Started
+		d.Reason == "export_unavailable" && d.Matching >= d.Started ||
+		d.Collection >= d.Started && (d.Reason == "semantic_pass_failed" || d.Reason == "semantic_model_unavailable")
 }
 
-func flushBackgroundAI(root string) {
+func flushBackgroundAI(root string, diag io.Writer, op *syncOperation) {
 	status, err := clockoligit.AIStatus()
 	if err != nil || !status.Enabled {
 		return
@@ -164,9 +166,25 @@ func flushBackgroundAI(root string) {
 	if revision != "" {
 		revision += ":" + clockoligit.ShadowHealth(time.Now()).Head
 	}
-	_, _ = clockoligit.RunAI(ctx, "flush", revision, func(snapshot clockolitime.TransportSnapshot, existing clockoligit.AITree) (clockoligit.AIChanges, error) {
+	next, err := clockoligit.RunAI(ctx, "flush", revision, func(snapshot clockolitime.TransportSnapshot, existing clockoligit.AITree) (clockoligit.AIChanges, error) {
 		return prepareAIPublication(ctx, root, status.Timezone, snapshot, existing, nil)
 	})
+	if op != nil {
+		if err == nil && next.LastSuccess != nil && next.LastCommit != status.LastCommit {
+			op.Published = next.LastSuccess.UnixMilli()
+			op.GitRecordsWritten = next.Created + next.Updated + next.Removed
+		}
+		if err != nil && op.Warnings == "" {
+			op.Warnings = "git_publication_deferred"
+		}
+	}
+	if err != nil && next.LastError != status.LastError {
+		fmt.Fprintln(diag, "Git AI publication deferred; local collection retained; scheduled retry")
+	}
+	if next.UnprovenAssignments != status.UnprovenAssignments || next.DeferredMeasurements != status.DeferredMeasurements {
+		fmt.Fprintf(diag, "Git AI reconciliation: unproven_assignments=%d deferred_measurements=%d; independent records eligible for publication\n",
+			next.UnprovenAssignments, next.DeferredMeasurements)
+	}
 }
 
 type aiProjection struct {
@@ -323,15 +341,53 @@ func equalAI(a, b agentrecord.Record) bool {
 }
 
 func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report *aiResult) (clockoligit.AIChanges, error) {
-	changes := clockoligit.AIChanges{Files: map[string][]byte{}}
+	changes := clockoligit.AIChanges{Files: map[string][]byte{}, UnprovenAssignments: p.Coverage.Exclusions["assignment_without_current_proof"]}
 	previous := map[string]agentrecord.Record{}
 	records := make(map[string]agentrecord.Record, len(p.Records)+len(existing.Records))
-	maps.Copy(records, p.Records)
+	for key, record := range p.Records {
+		candidate := record
+		id, err := agentrecord.StableULID(record.ObservedMS, key)
+		candidate.ID, candidate.CreatedMS, candidate.UpdatedMS = id, record.ObservedMS, record.ObservedMS
+		if err != nil || candidate.Validate() != nil || candidate.SourceKey != key {
+			changes.UnprovenAssignments++
+			continue
+		}
+		records[key] = record
+	}
 	measures := make(map[string]agentrecord.Measurement, len(p.Measurements))
 	for key, m := range p.Measurements {
+		if len(m.Requests) == 0 {
+			changes.DeferredMeasurements++
+			continue
+		}
+		probe, ok := records[m.Requests[0]]
+		if !ok {
+			changes.DeferredMeasurements++
+			continue
+		}
+		probe.ID, _ = agentrecord.StableULID(probe.ObservedMS, probe.SourceKey)
+		probe.CreatedMS, probe.UpdatedMS = probe.ObservedMS, probe.ObservedMS
+		probe.Measurements = []agentrecord.Measurement{m}
+		safe := probe.Validate() == nil && key == m.Key
+		for _, request := range m.Requests {
+			record, exists := records[request]
+			safe = safe && exists && record.Agent == probe.Agent
+		}
+		for _, task := range m.Tasks {
+			present := false
+			for _, request := range m.Requests {
+				present = present || slices.Contains(records[request].Tasks, task)
+			}
+			safe = safe && present
+		}
+		if !safe {
+			changes.DeferredMeasurements++
+			continue
+		}
 		m.Metrics = maps.Clone(m.Metrics)
 		measures[key] = m
 	}
+	verifiedMeasurements := maps.Clone(measures)
 	for _, old := range existing.Records {
 		previous[old.SourceKey] = old
 		if p.Unrelated[old.SourceKey] {
@@ -394,7 +450,7 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 						m.Tasks, lawful = records[q].Tasks, true
 					}
 				}
-				if lawful && !aiMeasurementSuperseded(m, p.Measurements) {
+				if lawful && !aiMeasurementSuperseded(m, verifiedMeasurements) {
 					measures[m.Key] = m
 				}
 				continue
@@ -522,7 +578,7 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 	if e != nil {
 		return changes, e
 	}
-	changes.InitialParity = p.Deferred == 0 && aiTotalsEqual(&analytics.Totals, &p.Local) && len(analytics.Tasks) == len(p.LocalTasks)
+	changes.InitialParity = p.Deferred == 0 && changes.DeferredMeasurements == 0 && aiTotalsEqual(&analytics.Totals, &p.Local) && len(analytics.Tasks) == len(p.LocalTasks)
 	for id, local := range p.LocalTasks {
 		changes.InitialParity = changes.InitialParity && aiTotalsEqual(analytics.Tasks[id], local)
 	}
@@ -563,7 +619,7 @@ func aiTaskStillConfirmed(p aiProjection, key string, task agentrecord.Task) boo
 // and can overlap, so they can only be corrected by the same stable key.
 func aiMeasurementSuperseded(old agentrecord.Measurement, current map[string]agentrecord.Measurement) bool {
 	for _, fresh := range current {
-		if fresh.Kind != old.Kind || !slices.Equal(fresh.Requests, old.Requests) {
+		if fresh.Kind != old.Kind || !aiMeasurementSameRequests(old, fresh) {
 			continue
 		}
 		if old.Kind == "usage" && old.Basis == "native-counter" && fresh.Basis == "native-response" && old.AtMS == fresh.AtMS {
@@ -575,6 +631,16 @@ func aiMeasurementSuperseded(old agentrecord.Measurement, current map[string]age
 		}
 	}
 	return false
+}
+
+func aiMeasurementSameRequests(old, fresh agentrecord.Measurement) bool {
+	if slices.Equal(old.Requests, fresh.Requests) {
+		return true
+	}
+	// A newly verified shared turn can extend a previously published
+	// single-request measurement without creating a second physical one.
+	return len(old.Requests) == 1 && len(fresh.Requests) > 1 && slices.Contains(fresh.Requests, old.Requests[0]) &&
+		(fresh.Basis == "shared-turn" || fresh.Basis == "native-response")
 }
 
 func aiParentBasis(basis string) bool {

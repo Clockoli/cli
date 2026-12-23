@@ -944,3 +944,111 @@ func testJSONLPhysicalRebind(t *testing.T, harness string) {
 		t.Fatalf("decision or receipt provenance changed: %v", err)
 	}
 }
+
+func TestVerifiedAppendRetainsAssignmentsBeforeResourcesExist(t *testing.T) {
+	for _, harness := range []string{"codex", "claude"} {
+		t.Run(harness, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, source, p, _ := reviewCandidateSetFixture(t)
+			if _, err := s.db.Exec("UPDATE sources SET harness=?,source_identity=?; UPDATE observations SET role='user'", harness, s.ScopedID("file", harness)); err != nil {
+				t.Fatal(err)
+			}
+			cursor, _, _ := s.Cursor(ctx, source)
+			d := p.Decisions[0]
+			d.SourceCursor, p.SourceCursor = cursor, cursor
+			d.Category, d.Outcome, d.Links, d.SemanticState = "semantic", "linked", []string{d.TaskID}, "assigned"
+			p.Decisions, p.SemanticState = []ReconciliationDecision{d}, "assigned"
+			if err := s.PublishReconciliationCandidateSet(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			for i, stage := range []string{"first append", "completion", "token arrival"} {
+				next := cursor
+				next.Offset += 64
+				next.SourceSize = next.Offset
+				next.Fingerprint = s.ScopedID("new prefix", stage)
+				if err := s.ApplyVerifiedJSONLAppend(ctx, Batch{Expected: &cursor,
+					Source:  Source{ID: source, Type: "jsonl", Harness: harness, CursorState: next},
+					Outcome: ScanOutcome{Status: "complete"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.Exec("UPDATE observations SET completed_ms=? WHERE id=?", 1200+i, d.EvidenceID); err != nil {
+					t.Fatal(err)
+				}
+				links, err := s.LinkedRequests(ctx, source, next.Generation, 0, 2000)
+				if err != nil || links[d.EvidenceID] == "" {
+					t.Fatalf("%s: assignment lost before resources: %v", stage, err)
+				}
+				cursor = next
+			}
+			if harness == "codex" {
+				n := int64(7)
+				span := InstructionSpan{Evidence: d.EvidenceID, Basis: "native-turn", Start: 100, End: 1500, First: 0, Last: cursor.Offset - 1, Responses: []CodexResponse{{ID: s.ScopedID("response", "one"), Input: &n, Cached: ptr(0), Output: &n}}}
+				for i := 0; i < 2; i++ {
+					if err := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); err != nil {
+						t.Fatal(err)
+					}
+					work, err := s.GitPublicationWork(ctx, p.ScopeID, 2000)
+					if err != nil || work.Total.Tokens == nil || *work.Total.Tokens != 14 || work.Total.Duration == nil || *work.Total.Duration != 1400 {
+						t.Fatalf("enrichment replay: %+v %v", work.Total, err)
+					}
+				}
+			}
+			if _, err := s.db.Exec("UPDATE observations SET timestamp_ms=timestamp_ms+1 WHERE id=?", d.EvidenceID); err != nil {
+				t.Fatal(err)
+			}
+			links, err := s.LinkedRequests(ctx, source, cursor.Generation, 0, 2000)
+			if err != nil || links[d.EvidenceID] != "" {
+				t.Fatalf("changed evidence survived: %v", err)
+			}
+		})
+	}
+}
+
+func TestVerifiedSharedTurnPublishesBothRequestsAndOneMeasurement(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, first, _ := reviewCandidateSetFixture(t)
+	if _, err := s.db.Exec("UPDATE sources SET harness='codex'; UPDATE observations SET role='user'"); err != nil {
+		t.Fatal(err)
+	}
+	d := first.Decisions[0]
+	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	first.Decisions = []ReconciliationDecision{d}
+	if err := s.PublishReconciliationCandidateSet(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	secondEvidence := s.ScopedID("observation", "second user instruction")
+	if _, err := s.db.Exec(`INSERT INTO observations(id,source_id,session_id,turn_id,kind,role,timestamp_ms)
+		SELECT ?,source_id,session_id,turn_id,kind,role,timestamp_ms+1 FROM observations WHERE id=?`,
+		secondEvidence, first.EvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.EvidenceID, second.CandidateSetID = secondEvidence, s.ScopedID("set", "second")
+	d.ID, d.EvidenceID = s.ScopedID("decision", "second"), secondEvidence
+	d.CandidateSetID, d.CandidateID = second.CandidateSetID, s.ScopedID("candidate", "second")
+	second.Decisions = []ReconciliationDecision{d}
+	if err := s.PublishReconciliationCandidateSet(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	cursor, _, _ := s.Cursor(ctx, source)
+	n := int64(4)
+	span := InstructionSpan{Evidence: first.EvidenceID, Dependencies: []string{first.EvidenceID, secondEvidence}, Basis: "native-turn",
+		Start: 100, End: 1500, First: 0, Last: cursor.Offset - 1,
+		Responses: []CodexResponse{{ID: s.ScopedID("response", "shared"), Input: &n, Cached: ptr(0), Output: &n}}}
+	for i := 0; i < 2; i++ {
+		if err := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); err != nil {
+			t.Fatal(err)
+		}
+		work, err := s.GitPublicationWork(ctx, first.ScopeID, 2000)
+		if err != nil || len(work.Requests) != 2 || len(work.Measurements) != 2 ||
+			work.Total.Duration == nil || *work.Total.Duration != 1400 || work.Total.Tokens == nil || *work.Total.Tokens != 8 {
+			t.Fatalf("invalid shared resource totals: %+v %v", work.Total, err)
+		}
+		for _, measure := range work.Measurements {
+			if len(measure.Requests) != 2 || !measure.Requests[first.EvidenceID] || !measure.Requests[secondEvidence] {
+				t.Fatalf("shared resource dependency lost: %+v", measure)
+			}
+		}
+	}
+}

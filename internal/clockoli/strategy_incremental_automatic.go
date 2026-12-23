@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitycollect"
@@ -22,7 +23,7 @@ func strategyAutomaticPass(ctx context.Context, transport clockolitime.Transport
 	return strategyAutomaticPassWithGeneric(ctx, transport, root, collected, selected, nil, asOf, depth, reviewDelay, model, runner)
 }
 
-func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, generic *genericPass, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner) (strategyIncrementalSummary, int, error) {
+func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, generic *genericPass, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner, receiptOnly ...bool) (strategyIncrementalSummary, int, error) {
 	var summary strategyIncrementalSummary
 	if transport.Snapshot.Completeness != clockolitime.Complete || len(transport.Actors) != 1 || transport.LedgerDestination() == "" || transport.Repository.Branch == "" || transport.Repository.StorageLogin == "" {
 		return summary, 0, errors.New("unverified task time scope")
@@ -71,24 +72,126 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 		}
 		events = append(events, more...)
 	}
-	summary, err = strategyExecuteIncremental(ctx, store, scopeID, model, root, runner, events, records, tasks, start, asOf.UTC(), depth, reviewDelay, func() error { return verifyCommittedInputs(ctx, store, inputs) })
-	if err == nil {
-		err = refreshCommittedCodexResources(ctx, store, root, inputs)
+	// A source that changed after preparation does not prevent a fresh
+	// preparation of independent evidence. If anything was already sent,
+	// leave the durable receipts for the next wake instead of retrying.
+	for attempts := 0; ; attempts++ {
+		check := func() error { return verifyCommittedInputs(ctx, store, inputs) }
+		selection, failure := strategySelectCases(ctx, store, scopeID, model, events, records, start.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+		var pass strategyIncrementalSummary
+		if failure == nil {
+			if len(receiptOnly) > 0 && receiptOnly[0] {
+				selection.Selected, selection.RetryIDs = nil, nil
+			}
+			pass, failure = strategyExecuteSelection(ctx, store, scopeID, model, root, runner, events, records, tasks, start, asOf.UTC(), depth, reviewDelay, selection, check)
+		}
+		pass.Published += summary.Published
+		summary, err = pass, failure
+		var changed changedMatchingSource
+		if !errors.As(err, &changed) || summary.Calls != 0 || attempts >= 3 {
+			break
+		}
+		for key, input := range inputs {
+			if input.id == changed.id {
+				delete(inputs, key)
+			}
+		}
+		safeEvents := events[:0]
+		for _, event := range events {
+			if event.Source != changed.id {
+				safeEvents = append(safeEvents, event)
+			}
+		}
+		events = safeEvents
+		deferred++
 	}
+	// Reconciliation reads committed links and native prefixes. A failed
+	// provider attempt must not withhold already confirmed resources.
+	summary.Resources = reconcileCommittedResources(ctx, store, root, inputs)
 	return summary, deferred, err
 }
 
-func refreshCommittedCodexResources(ctx context.Context, store *activitystore.Store, root string, inputs map[string]committedMatchingInput) error {
-	var failure error
-	for _, input := range inputs {
-		if input.agent != "codex" {
-			continue
-		}
-		if err := refreshCommittedCodexSource(ctx, store, root, input); err != nil {
-			failure = errors.Join(failure, err)
+type resourceReconciliation struct {
+	Refreshed int    `json:"refreshed,omitempty"`
+	Deferred  int    `json:"deferred,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func reconcileCommittedResources(ctx context.Context, store *activitystore.Store, root string, inputs map[string]committedMatchingInput) (result resourceReconciliation) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	keys := make([]string, 0, len(inputs))
+	for key, input := range inputs {
+		if input.agent == "codex" {
+			keys = append(keys, key)
 		}
 	}
-	return failure
+	sort.Strings(keys)
+	if len(keys) != 0 {
+		// Rotate the bounded pass so a stale source cannot consistently
+		// use the first slots while newer sources wait behind it.
+		shift := int(time.Now().Unix() / 180 % int64(len(keys)))
+		keys = append(keys[shift:], keys[:shift:shift]...)
+	}
+	for _, key := range keys {
+		input := inputs[key]
+		if ctx.Err() != nil {
+			result.Deferred++
+			result.Reason = "resource_pass_time_limit"
+			continue
+		}
+		sourceCtx, stop := context.WithTimeout(ctx, 7*time.Second)
+		err := refreshCommittedCodexSource(sourceCtx, store, root, input)
+		stop()
+		if err == nil {
+			result.Refreshed++
+			continue
+		}
+		result.Deferred++
+		if result.Source == "" {
+			result.Source = input.id[:min(len(input.id), 12)]
+			result.Reason = "native_proof_or_resource_write_failed"
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				result.Reason = "native_resource_time_limit"
+			case errors.Is(err, activitycollect.ErrNativeResourceDeferred):
+				result.Reason = "conflicting_native_usage"
+			}
+		}
+	}
+	return result
+}
+
+func reconcileBackgroundResources(ctx context.Context, root string, report collectionReport) resourceReconciliation {
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "resource_ledger_unavailable"}
+	}
+	defer store.Close()
+	active, err := store.LinkedJSONLSources(ctx, "codex")
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "resource_link_inventory_unavailable"}
+	}
+	if len(active) == 0 {
+		return resourceReconciliation{}
+	}
+	inputs := map[string]committedMatchingInput{}
+	if _, _, err := automaticCollectMatchingInputs(ctx, root, report, map[string]bool{"codex": true}, inputs); err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "resource_source_inventory_unavailable"}
+	}
+	for key, input := range inputs {
+		if !active[input.id] {
+			delete(inputs, key)
+			continue
+		}
+		input.path = strings.TrimPrefix(key, "codex\x00")
+		input.agent = "codex"
+		inputs[key] = input
+	}
+	return reconcileCommittedResources(ctx, store, root, inputs)
 }
 
 func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store, root string, input committedMatchingInput) error {

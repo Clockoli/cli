@@ -84,6 +84,7 @@ type ReconciliationCaseSnapshot struct {
 	InstructionDigest string `json:"-"`
 	State             string `json:"-"`
 	Retired           bool   `json:"-"`
+	MissingDecisions  bool   `json:"-"`
 }
 
 type ReconciliationActiveEngine struct {
@@ -112,7 +113,12 @@ func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evi
 	}
 	var retired int
 	var packetContext, caseContext string
-	err := s.db.QueryRowContext(ctx, `SELECT version,context_id,case_context_id,instruction_digest,semantic_state,retired FROM reconciliation_publications WHERE scope_id=? AND evidence_id=? AND algorithm_version=? AND model_id=? AND prompt_version=?`, scopeID, evidenceID, algorithm, model, prompt).Scan(&v.Version, &packetContext, &caseContext, &v.InstructionDigest, &v.State, &retired)
+	err := s.db.QueryRowContext(ctx, `SELECT p.version,p.context_id,p.case_context_id,p.instruction_digest,p.semantic_state,p.retired,
+ p.row_count != (SELECT count(*) FROM reconciliation_decisions d WHERE d.scope_id=p.scope_id AND d.evidence_id=p.evidence_id
+ AND d.algorithm_version=p.algorithm_version AND d.model_id=p.model_id AND d.prompt_version=p.prompt_version
+ AND d.candidate_set_id=p.candidate_set_id AND d.context_id=p.context_id)
+ FROM reconciliation_publications p WHERE p.scope_id=? AND p.evidence_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=?`,
+		scopeID, evidenceID, algorithm, model, prompt).Scan(&v.Version, &packetContext, &caseContext, &v.InstructionDigest, &v.State, &retired, &v.MissingDecisions)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, false, nil
 	}

@@ -191,6 +191,7 @@ type ReconciliationCaseSnapshot struct {
 	InstructionDigest string `json:"-"`
 	State             string `json:"-"`
 	Retired           bool   `json:"-"`
+	MissingDecisions  bool   `json:"-"`
 }
 type ReconciliationActiveEngine struct {
 	Algorithm, Model, Prompt string `json:"-"`
@@ -529,3 +530,7 @@ func (*Store) RebindVerifiedCodex(context.Context, string, string, CursorState, 
 	return errUnsupported
 }
 func (*Store) SourcePathID(string, string, string) (string, error) { return "", errUnsupported }
+
+func (*Store) LinkedJSONLSources(context.Context, string) (map[string]bool, error) {
+	return nil, errUnsupported
+}

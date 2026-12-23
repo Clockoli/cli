@@ -18,6 +18,7 @@ type strategyCaseSelection struct {
 	Versions                        map[string]int64
 	Prior                           map[string]activitystore.ReconciliationCaseSnapshot
 	RetryIDs                        map[string]string
+	Repair                          map[string]bool
 	New, Reviewed, Deferred, Reused int
 }
 
@@ -37,28 +38,10 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 	if windowStart >= asOf || depth < 0 || depth > 1000 || reviewDelayMS < 0 {
 		return out, errors.New("invalid incremental selection")
 	}
-	point, err := d.PrepareChronological(nil, records, windowStart, asOf, asOf)
+	catalogID, err := strategyCatalogIdentity(store, records, windowStart, asOf)
 	if err != nil {
 		return out, err
 	}
-	available := map[string]bool{}
-	for _, key := range point.Keys {
-		available[key] = true
-	}
-	var catalogParts []string
-	for _, r := range records {
-		if r.Known > asOf || r.Start >= asOf || r.End <= windowStart || !available[r.Key] {
-			continue
-		}
-		end := fmt.Sprint(r.End)
-		if r.Open {
-			end = "open"
-		}
-		encoded, _ := json.Marshal([]string{r.Key, r.Title, r.Description, fmt.Sprint(r.Start), end})
-		catalogParts = append(catalogParts, string(encoded))
-	}
-	sort.Strings(catalogParts)
-	catalogID := store.ScopedID("strategy-d-catalog-v1", catalogParts...)
 	events = append([]d.Event(nil), events...)
 	sort.SliceStable(events, func(i, j int) bool {
 		a, b := events[i], events[j]
@@ -82,6 +65,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 	out.Versions = map[string]int64{}
 	out.Prior = map[string]activitystore.ReconciliationCaseSnapshot{}
 	out.RetryIDs = map[string]string{}
+	out.Repair = map[string]bool{}
 	type session struct{ agent, root string }
 	history := map[session][]d.Event{}
 	seen := map[string]bool{}
@@ -134,6 +118,11 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		case prior.InstructionDigest != "" && prior.InstructionDigest != instructionID:
 			out.Selected[e.Evidence] = true
 			out.Reviewed++
+		case prior.MissingDecisions && hasVerifiedSemanticCase(prior):
+			// A publication envelope can outlive decision rows on old
+			// ledgers. Restore it from its exact receipt, never pay for a
+			// new classification merely to repair the resource ledger.
+			out.Repair[e.Evidence] = true
 		case prior.State == d.TechnicalFailure:
 			// A receipt, rather than elapsed time alone, is needed to retry.
 			out.RetryIDs[e.Evidence] = store.ScopedID("strategy-d-technical-retry-v1", scope, model, e.Evidence, instructionID)
@@ -147,4 +136,29 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		}
 	}
 	return out, nil
+}
+
+func strategyCatalogIdentity(store *activitystore.Store, records []d.Record, windowStart, asOf int64) (string, error) {
+	point, err := d.PrepareChronological(nil, records, windowStart, asOf, asOf)
+	if err != nil {
+		return "", err
+	}
+	available := map[string]bool{}
+	for _, key := range point.Keys {
+		available[key] = true
+	}
+	var catalogParts []string
+	for _, r := range records {
+		if r.Known > asOf || r.Start >= asOf || r.End <= windowStart || !available[r.Key] {
+			continue
+		}
+		end := fmt.Sprint(r.End)
+		if r.Open {
+			end = "open"
+		}
+		encoded, _ := json.Marshal([]string{r.Key, r.Title, r.Description, fmt.Sprint(r.Start), end})
+		catalogParts = append(catalogParts, string(encoded))
+	}
+	sort.Strings(catalogParts)
+	return store.ScopedID("strategy-d-catalog-v1", catalogParts...), nil
 }

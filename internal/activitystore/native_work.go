@@ -102,6 +102,25 @@ func (s *Store) LinkedRequests(ctx context.Context, source string, generation, l
 	return out, rows.Err()
 }
 
+// LinkedJSONLSources bounds the resource-only pass to sources that can
+// currently add measurements. It uses the same proof and scope gates as export.
+func (s *Store) LinkedJSONLSources(ctx context.Context, harness string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT source_id FROM (`+currentWorkLinks+`) WHERE harness=?`, harness)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // Only replace operations of verified requests. Lost short-lived runner
 // logs do not erase measurements already saved for the same generation.
 func (s *Store) SaveExecutions(ctx context.Context, id string, generation int64, requests map[string]string, ops []NativeExecution) error {
@@ -518,6 +537,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	owners := map[string]*workAccumulator{}
 	requests := map[string]int{}
 	overrides := map[[3]string]bool{}
+	sharedEvidence := map[[3]string][]string{}
 	modelOf := map[*WorkSample]string{}
 	parentUsage := map[int]bool{}
 	for rows.Next() {
@@ -554,11 +574,12 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			overrides[lookup] = blocked
 		}
 		if basis == "shared-turn" && !blocked && !checked {
-			ok, err := s.sharedTurn(ctx, tx, op.String, scope, task)
+			dependencies, err := s.sharedTurn(ctx, tx, op.String, scope, task)
 			if err != nil {
 				return nil, err
 			}
-			blocked = !ok
+			blocked = len(dependencies) < 2
+			sharedEvidence[lookup] = dependencies
 			overrides[lookup] = blocked
 		}
 		if blocked {
@@ -578,8 +599,14 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			p := publication[0]
 			p.recordRequest(ev, agent, task, at)
 			p.Sessions[ev] = session
+			dependencies := sharedEvidence[lookup]
+			if len(dependencies) == 0 {
+				dependencies = []string{ev}
+			}
 			if op.Valid {
-				p.recordMeasurement("operation", op.String, basis, ev, task, "", finished, dur, [6]sql.NullInt64{})
+				for _, request := range dependencies {
+					p.recordMeasurement("operation", op.String, basis, request, task, "", finished, dur, [6]sql.NullInt64{})
+				}
 			}
 			if usage.Valid {
 				usageBasis := basis
@@ -589,8 +616,10 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 						usageBasis = "native-response"
 					}
 				}
-				p.recordMeasurement("usage", usage.String, usageBasis, ev, task, model, finished, sql.NullInt64{},
-					[6]sql.NullInt64{in, cached, write, output, reason, tokens})
+				for _, request := range dependencies {
+					p.recordMeasurement("usage", usage.String, usageBasis, request, task, model, finished, sql.NullInt64{},
+						[6]sql.NullInt64{in, cached, write, output, reason, tokens})
+				}
 			}
 		}
 		if byTask[task] == nil {
@@ -952,31 +981,31 @@ func (s *Store) workBlocked(ctx context.Context, tx *sql.Tx, scope, ev, task str
 
 // A physical turn is counted once, only while every constituent input
 // still has the same single authorized owner, including overrides.
-func (s *Store) sharedTurn(ctx context.Context, tx *sql.Tx, op, scope, task string) (bool, error) {
+func (s *Store) sharedTurn(ctx context.Context, tx *sql.Tx, op, scope, task string) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `WITH linked AS (`+currentWorkLinks+` AND d.scope_id=?1)
  SELECT j.value,coalesce(min(l.task_id),''),count(distinct l.task_id)
  FROM codex_turn_proofs p,json_each(p.dependencies) j LEFT JOIN linked l
  ON l.evidence_id=j.value AND l.source_id=p.source_id
  WHERE p.operation_id=?2 GROUP BY j.value`, scope, op)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
-	n := 0
+	var dependencies []string
 	for rows.Next() {
 		var ev, t string
 		var count int
 		if err = rows.Scan(&ev, &t, &count); err != nil {
-			return false, err
+			return nil, err
 		}
 		if count != 1 || t != task {
-			return false, nil
+			return nil, nil
 		}
 		blocked, err := s.workBlocked(ctx, tx, scope, ev, task)
 		if err != nil || blocked {
-			return false, err
+			return nil, err
 		}
-		n++
+		dependencies = append(dependencies, ev)
 	}
-	return n > 1, rows.Err()
+	return dependencies, rows.Err()
 }
