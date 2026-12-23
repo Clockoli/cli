@@ -119,7 +119,7 @@ type resourceReconciliation struct {
 }
 
 func reconcileCommittedResources(ctx context.Context, store *activitystore.Store, root string, inputs map[string]committedMatchingInput) (result resourceReconciliation) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	keys := make([]string, 0, len(inputs))
 	for key, input := range inputs {
@@ -141,7 +141,7 @@ func reconcileCommittedResources(ctx context.Context, store *activitystore.Store
 			result.Reason = "resource_pass_time_limit"
 			continue
 		}
-		sourceCtx, stop := context.WithTimeout(ctx, 7*time.Second)
+		sourceCtx, stop := context.WithTimeout(ctx, committedResourceDeadline(input.cursor.Offset))
 		err := refreshCommittedCodexSource(sourceCtx, store, root, input)
 		stop()
 		if err == nil {
@@ -163,8 +163,16 @@ func reconcileCommittedResources(ctx context.Context, store *activitystore.Store
 	return result
 }
 
+func committedResourceDeadline(bytes int64) time.Duration {
+	// The authenticated prefix can be large even when the append is small.
+	// Allow for sequential decoding and the ledger transaction, with a
+	// bounded slice of the resource pass for any single native source.
+	const bytesPerSecond = 24 << 20
+	return min(30*time.Second, 7*time.Second+time.Duration(max(0, bytes)/bytesPerSecond)*time.Second)
+}
+
 func reconcileBackgroundResources(ctx context.Context, root string, report collectionReport) resourceReconciliation {
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if err != nil {
