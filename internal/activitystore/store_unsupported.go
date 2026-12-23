@@ -241,6 +241,10 @@ func (*Store) ReconciliationManualProtected(context.Context, string, string) (bo
 func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
 	return 0, errUnsupported
 }
+func (*Store) ReconciliationCaseCandidates(context.Context, string, string, string, string, string, int64) (map[string]bool, error) {
+	return nil, errUnsupported
+}
+
 func (*Store) ReadReconciliationCaseSnapshot(context.Context, string, string, string, string, string) (ReconciliationCaseSnapshot, bool, error) {
 	return ReconciliationCaseSnapshot{}, false, errUnsupported
 }

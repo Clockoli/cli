@@ -189,7 +189,7 @@ func TestStrategyIncrementalManualCorrectionAfterSavedResponse(t *testing.T) {
 				f.records[0].Description = "Revised release requirements"
 				f.asOf = f.at.Add(73 * time.Hour)
 			}
-			selection, err := strategySelectCases(f.ctx, f.store, f.scope, model, f.events, f.records, f.at.Add(-time.Hour).UnixMilli(), f.asOf.UnixMilli(), 2, (72 * time.Hour).Milliseconds())
+			selection, err := strategySelectCases(f.ctx, f.store, f.scope, model, f.events, f.records, f.taskIDs, f.at.Add(-time.Hour).UnixMilli(), f.asOf.UnixMilli(), 2, (72 * time.Hour).Milliseconds())
 			if err != nil || len(selection.Selected) != 2 {
 				t.Fatalf("selection: %+v %v", selection, err)
 			}

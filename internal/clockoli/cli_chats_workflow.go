@@ -165,7 +165,11 @@ func previewChatClassification(ctx context.Context, store *activitystore.Store, 
 		}
 		p := flags.prepare
 		scope := store.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
-		caseSelection, err := strategySelectCases(ctx, store, scope, model, ordered, records, start.UnixMilli(), end.UnixMilli(), 2, (72 * time.Hour).Milliseconds())
+		_, taskIDs, err := strategyIncrementalCatalog(store, scope, transport.Snapshot)
+		if err != nil {
+			return result, err
+		}
+		caseSelection, err := strategySelectCases(ctx, store, scope, model, ordered, records, taskIDs, start.UnixMilli(), end.UnixMilli(), 2, (72 * time.Hour).Milliseconds())
 		if err != nil {
 			return result, err
 		}

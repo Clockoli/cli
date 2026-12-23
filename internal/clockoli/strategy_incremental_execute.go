@@ -37,7 +37,7 @@ func strategySelectionSubset(all strategyCaseSelection, chosen map[string]bool) 
 // unchanged. A validated but unpublished packet is replayed per case first;
 // uncertain attempts are held back without delaying independent fresh work.
 func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store, scope, model, root string, runner ap.StructuredRunner, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf time.Time, depth int, reviewDelay time.Duration, verify ...func() error) (strategyIncrementalSummary, error) {
-	selection, err := strategySelectCases(ctx, store, scope, model, events, records, windowStart.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+	selection, err := strategySelectCases(ctx, store, scope, model, events, records, taskIDs, windowStart.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
 	if err != nil {
 		return strategyIncrementalSummary{}, err
 	}
@@ -86,7 +86,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 					summary.RepairDeferred++
 					continue
 				}
-				old, err = strategySelectCases(ctx, store, scope, model, events, records, repairStart.UnixMilli(), repairEnd.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+				old, err = strategySelectCases(ctx, store, scope, model, events, records, nil, repairStart.UnixMilli(), repairEnd.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
 				if err != nil {
 					return summary, err
 				}

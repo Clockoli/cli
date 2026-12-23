@@ -33,15 +33,22 @@ func (s strategyCaseSelection) attemptID(evidence string) string {
 // digest covers the current native instruction, preceding native user turns,
 // and the authorized catalog known at this processing point. Resource changes
 // and later messages cannot alter an existing case identity.
-func strategySelectCases(ctx context.Context, store *activitystore.Store, scope, model string, events []d.Event, records []d.Record, windowStart, asOf, depth, reviewDelayMS int64) (strategyCaseSelection, error) {
+func strategySelectCases(ctx context.Context, store *activitystore.Store, scope, model string, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf, depth, reviewDelayMS int64) (strategyCaseSelection, error) {
 	var out strategyCaseSelection
 	if windowStart >= asOf || depth < 0 || depth > 1000 || reviewDelayMS < 0 {
 		return out, errors.New("invalid incremental selection")
 	}
-	catalogID, err := strategyCatalogIdentity(store, records, windowStart, asOf)
+	catalogID, activeKeys, err := strategyCatalogIdentity(store, records, windowStart, asOf)
 	if err != nil {
 		return out, err
 	}
+	activeTasks := map[string]bool{}
+	for key := range activeKeys {
+		if id := taskIDs[key]; id != "" {
+			activeTasks[id] = true
+		}
+	}
+	phrases := strategyReviewPhrases(records, taskIDs, activeKeys, asOf)
 	events = append([]d.Event(nil), events...)
 	sort.SliceStable(events, func(i, j int) bool {
 		a, b := events[i], events[j]
@@ -68,6 +75,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 	out.Repair = map[string]bool{}
 	type session struct{ agent, root string }
 	history := map[session][]d.Event{}
+	reviewHistory := map[session]strategyReviewAnchor{}
 	seen := map[string]bool{}
 	for _, e := range events {
 		if e.At >= asOf {
@@ -78,6 +86,9 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		}
 		seen[e.Evidence] = true
 		k := session{e.Agent, e.Root}
+		anchor := reviewHistory[k]
+		relevant := anchor.observe(e, phrases, depth)
+		reviewHistory[k] = anchor
 		instructionID := store.ScopedID("strategy-d-instruction-v1", e.Text)
 		parts := []string{scope, e.Evidence, instructionID, catalogID, model, "session-d"}
 		parts = append(parts, e.Titles...)
@@ -128,20 +139,42 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 			out.RetryIDs[e.Evidence] = store.ScopedID("strategy-d-technical-retry-v1", scope, model, e.Evidence, instructionID)
 		case prior.ContextID == contextID:
 			out.Reused++
-		case asOf-e.At >= reviewDelayMS:
-			out.Selected[e.Evidence] = true
-			out.Reviewed++
 		default:
-			out.Deferred++
+			due := asOf-e.At >= reviewDelayMS
+			if prior.State == "unrelated" && len(activeTasks) > 0 {
+				previous, err := store.ReconciliationCaseCandidates(ctx, scope, e.Evidence, "strategy-d", model, "session-d", prior.Version)
+				if err != nil {
+					return out, err
+				}
+				added, plausible := false, false
+				for task := range activeTasks {
+					if !previous[task] {
+						added = true
+						plausible = plausible || relevant[task]
+					}
+				}
+				if added && !plausible {
+					// A wider catalog alone must not resubmit unrelated work.
+					out.Reused++
+					continue
+				}
+				due = due || plausible
+			}
+			if due {
+				out.Selected[e.Evidence] = true
+				out.Reviewed++
+			} else {
+				out.Deferred++
+			}
 		}
 	}
 	return out, nil
 }
 
-func strategyCatalogIdentity(store *activitystore.Store, records []d.Record, windowStart, asOf int64) (string, error) {
+func strategyCatalogIdentity(store *activitystore.Store, records []d.Record, windowStart, asOf int64) (string, map[string]bool, error) {
 	point, err := d.PrepareChronological(nil, records, windowStart, asOf, asOf)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	available := map[string]bool{}
 	for _, key := range point.Keys {
@@ -160,5 +193,5 @@ func strategyCatalogIdentity(store *activitystore.Store, records []d.Record, win
 		catalogParts = append(catalogParts, string(encoded))
 	}
 	sort.Strings(catalogParts)
-	return store.ScopedID("strategy-d-catalog-v1", catalogParts...), nil
+	return store.ScopedID("strategy-d-catalog-v1", catalogParts...), available, nil
 }

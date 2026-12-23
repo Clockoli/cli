@@ -134,6 +134,42 @@ func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evi
 	return v, true, nil
 }
 
+// ReconciliationCaseCandidates returns the exact candidate identities from
+// the current publication. Callers must keep the publication version for CAS.
+func (s *Store) ReconciliationCaseCandidates(ctx context.Context, scope, evidence, algorithm, model, prompt string, version int64) (map[string]bool, error) {
+	if !digest(scope) || !digest(evidence) || !validLabel(algorithm) || !validLabel(model) || !validLabel(prompt) || version <= 0 {
+		return nil, errors.New("activitystore: invalid reconciliation case key")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT p.row_count,d.task_id FROM reconciliation_publications p
+ LEFT JOIN reconciliation_decisions d ON d.scope_id=p.scope_id AND d.evidence_id=p.evidence_id
+ AND d.algorithm_version=p.algorithm_version AND d.model_id=p.model_id AND d.prompt_version=p.prompt_version
+ AND d.candidate_set_id=p.candidate_set_id AND d.context_id=p.context_id
+ WHERE p.scope_id=? AND p.evidence_id=? AND p.algorithm_version=? AND p.model_id=? AND p.prompt_version=?
+ AND p.version=? AND p.retired=0`, scope, evidence, algorithm, model, prompt, version)
+	if err != nil {
+		return nil, errors.New("activitystore: reconciliation candidates read failed")
+	}
+	defer rows.Close()
+	tasks := map[string]bool{}
+	expected := -1
+	for rows.Next() {
+		var task sql.NullString
+		if err := rows.Scan(&expected, &task); err != nil || task.Valid && !digest(task.String) {
+			return nil, errors.New("activitystore: reconciliation candidate read failed")
+		}
+		if task.Valid {
+			tasks[task.String] = true
+		}
+	}
+	if rows.Err() != nil {
+		return nil, errors.New("activitystore: reconciliation candidates read failed")
+	}
+	if len(tasks) != expected {
+		return nil, ErrConflict
+	}
+	return tasks, nil
+}
+
 // ListCurrentReconciliationPublications returns all versioned publications for
 // live evidence owned by the exact complete source and complete time scope.
 // It reads in a single snapshot, pages by evidence ID, and fails (without a

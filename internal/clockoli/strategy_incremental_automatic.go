@@ -77,7 +77,7 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 	// leave the durable receipts for the next wake instead of retrying.
 	for attempts := 0; ; attempts++ {
 		check := func() error { return verifyCommittedInputs(ctx, store, inputs) }
-		selection, failure := strategySelectCases(ctx, store, scopeID, model, events, records, start.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+		selection, failure := strategySelectCases(ctx, store, scopeID, model, events, records, tasks, start.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
 		var pass strategyIncrementalSummary
 		if failure == nil {
 			if len(receiptOnly) > 0 && receiptOnly[0] {

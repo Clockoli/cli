@@ -56,7 +56,7 @@ func TestStrategyCaseSelectionStableAcrossBatchesAndReview(t *testing.T) {
 	r := d.Record{Key: "task-1", Title: "Feature", Start: base + 1000, End: base + 10_000}
 	selectAt := func(events []d.Event, records []d.Record, start, now, delay int64) strategyCaseSelection {
 		t.Helper()
-		got, e := strategySelectCases(ctx, store, scopeID, "test-model", events, records, start, now, 2, delay)
+		got, e := strategySelectCases(ctx, store, scopeID, "test-model", events, records, nil, start, now, 2, delay)
 		if e != nil {
 			t.Fatal(e)
 		}
