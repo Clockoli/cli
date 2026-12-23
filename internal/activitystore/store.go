@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 36
+const schemaVersion = 37
 
 type Options struct {
 	ConfigDir string
@@ -1405,6 +1405,11 @@ func (s *Store) migrate(ctx context.Context) error {
 		// physical identity on the source and its already-proven decisions.
 		if _, e = tx.ExecContext(ctx, codexRecoveryMigration); e != nil {
 			return errors.New("activitystore: Codex recovery migration failed")
+		}
+	}
+	if v < 37 {
+		if _, e = tx.ExecContext(ctx, jsonlRebindingMigration); e != nil {
+			return errors.New("activitystore: JSONL rebind migration failed")
 		}
 	}
 	var verifier string

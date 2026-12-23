@@ -106,9 +106,6 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 		return Outcome{Status: "unavailable", ErrorCode: "unknown"}, err
 	}
 	version, supported := fileVersion(store, source.Path)
-	if !supported && source.Harness != "codex" {
-		return collectWithReaderPolicy(ctx, store, source, reader, windowed)
-	}
 	id, err := store.SourceID(source.Harness, source.Type, source.Path)
 	if err != nil {
 		return Outcome{Status: "unavailable", ErrorCode: "invalid_data"}, err
@@ -128,9 +125,8 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 	blocked := windowed && previous.Status == "partial"
 	if supported && exists && !staged && (previous.Status == "complete" || blocked) && previous.Offset == previous.SourceSize {
 		cacheVersion := version
-		if blocked && source.Harness == "codex" {
-			// Proofs cached by older collectors rejected identical replacements.
-			cacheVersion = store.ScopedID("codex-recovery-rejected-v1", version)
+		if blocked {
+			cacheVersion = rejectedReplacementVersion(store, source.Harness, version)
 		}
 		verified, err := store.VerifiedSourceVersion(ctx, id, previous, cacheVersion)
 		if err != nil {
@@ -148,7 +144,7 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 		}
 	}
 	if exists && !staged {
-		rebound, err := recoverCodexPhysical(ctx, store, source, id, previous)
+		rebound, err := recoverKnownJSONLPhysical(ctx, store, source, id, previous)
 		if err != nil {
 			return Outcome{Status: "partial", ErrorCode: "io"}, err
 		}
@@ -174,10 +170,8 @@ func collectPhysical(ctx context.Context, store *activitystore.Store, source ai.
 	if windowed && !staged && errors.Is(readErr, errWindowReplacement) && previous.Offset == previous.SourceSize {
 		previous.Status = "partial"
 		if now, ok := fileVersion(store, source.Path); ok && now == version {
-			if source.Harness == "codex" {
-				version = store.ScopedID("codex-recovery-rejected-v1", version)
-			}
-			_ = store.RecordVerifiedSourceVersion(ctx, id, previous, version)
+			cacheVersion := rejectedReplacementVersion(store, source.Harness, version)
+			_ = store.RecordVerifiedSourceVersion(ctx, id, previous, cacheVersion)
 		}
 	}
 	if readErr != nil || out.Status != "complete" {
@@ -220,4 +214,10 @@ func VerifiedJSONLSource(ctx context.Context, store *activitystore.Store, source
 	}
 	after, ok := fileVersion(store, source.Path)
 	return ok && after == version, nil
+}
+
+// Older Claude collectors incorrectly cached identical physical replacements
+// as rejected. Reprove those entries once without invalidating Codex proofs.
+func rejectedReplacementVersion(store *activitystore.Store, harness, version string) string {
+	return store.ScopedID(harness+"-recovery-rejected-v1", version)
 }

@@ -74,8 +74,8 @@ func RankCodexSource(ctx context.Context, store *activitystore.Store, source ai.
 	return 2
 }
 
-func recoverCodexPhysical(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, id string, previous activitystore.CursorState) (bool, error) {
-	if source.Harness != "codex" || previous.Generation == 0 || previous.Offset <= 0 || previous.Offset != previous.SourceSize {
+func recoverKnownJSONLPhysical(ctx context.Context, store *activitystore.Store, source ai.LocalActivitySource, id string, previous activitystore.CursorState) (bool, error) {
+	if (source.Harness != "codex" && source.Harness != "claude") || previous.Generation == 0 || previous.Offset <= 0 || previous.Offset != previous.SourceSize {
 		return false, nil
 	}
 	identity, err := ai.JSONLPhysicalIdentity(source.Path)
@@ -90,6 +90,9 @@ func recoverCodexPhysical(ctx context.Context, store *activitystore.Store, sourc
 	}
 	if err := ai.VerifyRelocatedJSONL(ctx, source.Path, jsonlCursor(previous), identity); err != nil {
 		return false, ctx.Err()
+	}
+	if source.Harness == "claude" {
+		return true, store.RebindVerifiedClaude(ctx, id, previous, identity)
 	}
 	return true, store.RebindVerifiedCodex(ctx, id, "", previous, identity, true)
 }

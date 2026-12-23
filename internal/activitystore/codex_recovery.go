@@ -14,6 +14,9 @@ const codexRecoveryMigration = `
    source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE, generation INTEGER NOT NULL,
    offset INTEGER NOT NULL, fingerprint TEXT NOT NULL, prior_identity TEXT NOT NULL, current_identity TEXT NOT NULL,
    PRIMARY KEY(source_id,generation,offset,fingerprint,prior_identity,current_identity));
+ PRAGMA user_version=36;`
+
+const jsonlRebindingMigration = `
  DROP TRIGGER IF EXISTS reconciliation_source_changed;
  CREATE TRIGGER reconciliation_source_changed AFTER UPDATE OF generation,offset,fingerprint,status,source_size,source_identity ON sources
  WHEN new.status='complete' AND (old.generation!=new.generation OR old.offset!=new.offset OR old.fingerprint!=new.fingerprint OR old.source_size!=new.source_size OR old.source_identity!=new.source_identity)
@@ -23,11 +26,14 @@ const codexRecoveryMigration = `
     AND new.generation=source_generation AND new.offset=new.source_size AND (
      (new.offset>source_size AND EXISTS(SELECT 1 FROM codex_append_proofs a WHERE a.decision_id=reconciliation_decisions.id
        AND a.fingerprint=new.fingerprint AND a.size=new.offset))
-     OR (new.harness='codex' AND old.source_identity!=new.source_identity
+     OR (old.source_identity!=new.source_identity
        AND old.generation=new.generation AND old.offset=new.offset AND old.fingerprint=new.fingerprint
-       AND source_offset=new.offset AND source_size=new.source_size AND source_fingerprint=new.fingerprint)));
+       AND source_offset=new.offset AND source_size=new.source_size AND source_fingerprint=new.fingerprint
+       AND EXISTS(SELECT 1 FROM codex_source_rebindings r WHERE r.source_id=old.source_id AND r.generation=new.generation
+         AND r.offset=new.offset AND r.fingerprint=new.fingerprint AND r.prior_identity=old.source_identity
+         AND r.current_identity=new.source_identity))));
  END;
- PRAGMA user_version=36;`
+ PRAGMA user_version=37;`
 
 // CodexSessionSources locates possible copies by their keyed native session.
 // A match here is only a search hint; the caller still verifies the full prefix.
@@ -56,6 +62,16 @@ func (s *Store) CodexSessionSources(ctx context.Context, nativeSession string) (
 // alternate path can be registered without changing the bound identity when
 // the original is present. No evidence is copied or projected.
 func (s *Store) RebindVerifiedCodex(ctx context.Context, sourceID, pathID string, prior CursorState, identity string, bind bool) error {
+	return s.rebindVerifiedJSONL(ctx, "codex", sourceID, pathID, prior, identity, bind)
+}
+
+// RebindVerifiedClaude restores a known path only after the collector has
+// authenticated the existing prefix against the replacement's identity.
+func (s *Store) RebindVerifiedClaude(ctx context.Context, sourceID string, prior CursorState, identity string) error {
+	return s.rebindVerifiedJSONL(ctx, "claude", sourceID, "", prior, identity, true)
+}
+
+func (s *Store) rebindVerifiedJSONL(ctx context.Context, harness, sourceID, pathID string, prior CursorState, identity string, bind bool) error {
 	if !digest(sourceID) || pathID != "" && !digest(pathID) || !digest(identity) || !digest(prior.SourceIdentity) ||
 		prior.Generation < 1 || prior.Offset <= 0 || prior.Offset != prior.SourceSize || !digest(prior.Fingerprint) ||
 		!oneOf(prior.Status, "complete", "partial", "missing") {
@@ -68,7 +84,7 @@ func (s *Store) RebindVerifiedCodex(ctx context.Context, sourceID, pathID string
 	defer tx.Rollback()
 	var live CursorState
 	if err = tx.QueryRowContext(ctx, `SELECT generation,offset,fingerprint,status,source_size,source_identity FROM sources
- WHERE source_id=? AND harness='codex' AND type='jsonl'`, sourceID).Scan(&live.Generation, &live.Offset,
+ WHERE source_id=? AND harness=? AND type='jsonl'`, sourceID, harness).Scan(&live.Generation, &live.Offset,
 		&live.Fingerprint, &live.Status, &live.SourceSize, &live.SourceIdentity); err != nil || live != prior {
 		return ErrConflict
 	}

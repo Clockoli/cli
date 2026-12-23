@@ -522,6 +522,9 @@ func (*Store) ChatGPTLinks(context.Context, string, string) ([]ChatGPTLinkReport
 func (*Store) CodexSessionSources(context.Context, string) ([]StoredSource, error) {
 	return nil, errUnsupported
 }
+func (*Store) RebindVerifiedClaude(context.Context, string, CursorState, string) error {
+	return errUnsupported
+}
 func (*Store) RebindVerifiedCodex(context.Context, string, string, CursorState, string, bool) error {
 	return errUnsupported
 }
