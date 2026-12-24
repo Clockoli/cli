@@ -100,17 +100,17 @@ func ReadHermesExecutions(ctx context.Context, path string, start, end time.Time
 }
 
 type HermesInterval struct {
-	Delegated  [][2]int64
-	Usage      *HermesOwnedUsage
-	SessionID  string
-	Model      string
-	Evidence   string
-	Background string
-	Start, End int64
-	Partial    bool
-	Related    []string
-	receipt    bool
-	logTurn    bool
+	Delegated    [][2]int64
+	Usage        *HermesOwnedUsage
+	SessionID    string
+	Model        string
+	PrimaryModel string
+	Evidence     string
+	Start, End   int64
+	Partial      bool
+	Related      []string
+	receipt      bool
+	logTurn      bool
 }
 
 func ReadHermesWork(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, error) {
@@ -118,13 +118,13 @@ func ReadHermesWork(ctx context.Context, path string, start, end time.Time, matc
 	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, nil, nil)
 	return workers, spans, err
 }
-func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage, history io.Reader) ([]HermesExecution, error) {
+func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage, history io.Reader, primary ...map[string]string) ([]HermesExecution, error) {
 	var out []HermesExecution
-	var backgrounds []HermesInterval
 	direct := map[string]map[int64]string{}
 	localOwner := map[string]bool{}
 	seen := map[string]bool{}
 	charged := map[int64]bool{}
+	archivedModels := map[string]string{}
 	inspect := func(tx *sql.Tx, m LocalHermesDateMessage) error {
 		ev := match(m)
 		if ev == "" {
@@ -154,6 +154,17 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			}
 			direct[m.SessionID][m.ID] = ev
 		}
+		if len(primary) != 0 {
+			name, found := archivedModels[m.SessionID]
+			if !found {
+				name = hermesArchivedPrimaryModel(ctx, tx, m.SessionID, end)
+				archivedModels[m.SessionID] = name
+			}
+			if name != "" {
+				primary[0][ev] = name
+			}
+		}
+
 		ops, e := hermesChildren(ctx, tx, path, m, ev, end)
 		if e != nil {
 			return e
@@ -181,14 +192,6 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			}
 			if !restored && len(spans) == 1 && !spans[0].Partial && len(resumed) == 0 {
 				spans[0].Usage = hermesOwnedUsage(ctx, tx, m.SessionID, &m, end)
-			}
-			background, err := hermesBackground(ctx, tx, path, m, end)
-			if err != nil {
-				return err
-			}
-			for _, span := range background {
-				span.Evidence = ev
-				backgrounds = append(backgrounds, span)
 			}
 			for _, span := range append(spans, resumed...) {
 				span.Evidence = ev
@@ -334,7 +337,6 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 	}
 	if parents != nil {
 		applyHermesTurnModels(ctx, path, *parents)
-		*parents = append(*parents, backgrounds...)
 	}
 	// An ambiguous owner is excluded even if two tasks share a goal.
 	children, operations := map[string]int{}, map[string]int{}
@@ -423,6 +425,25 @@ var hermesResume = regexp.MustCompile(`^\[ASYNC DELEGATION BATCH COMPLETE — ([
 // Attribute the runtime of a parent interval only when the native session
 // model is corroborated by every recorded main-stream model call. Auxiliary
 // calls and delegated sessions do not describe the parent's runtime.
+// An archived session can establish stable addressed context when its
+// recorded configuration is corroborated by the complete main-call ledger.
+func hermesArchivedPrimaryModel(ctx context.Context, tx *sql.Tx, session string, end time.Time) string {
+	var supported bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM pragma_table_info('sessions') WHERE name IN ('model','api_call_count','ended_at'))=3
+ AND (SELECT count(*) FROM pragma_table_info('session_model_usage') WHERE name IN ('session_id','task','api_call_count','model'))=4`).Scan(&supported); err != nil || !supported {
+		return ""
+	}
+	var model string
+	_ = tx.QueryRowContext(ctx, `SELECT s.model FROM sessions s JOIN session_model_usage u
+ ON u.session_id=s.id AND u.task='' AND u.api_call_count>0
+ WHERE s.id=? AND s.ended_at IS NOT NULL AND s.ended_at<? AND s.model<>''
+ GROUP BY s.id HAVING min(u.model)=s.model AND max(u.model)=s.model
+ AND count(*)=count(u.model) AND sum(u.api_call_count)=s.api_call_count`, session,
+		float64(end.UnixMilli())/1000).Scan(&model)
+	return model
+}
+
 func hermesParentModel(ctx context.Context, tx *sql.Tx, session string) (string, error) {
 	var supported bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='model')

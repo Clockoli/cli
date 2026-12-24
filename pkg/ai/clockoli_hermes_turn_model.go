@@ -26,6 +26,7 @@ type hermesTurnModel struct {
 	calls      int
 	lastCall   int
 	invalid    bool
+	mixed      bool
 }
 
 // The log corroborates a completed SQLite interval. It never supplies
@@ -33,7 +34,7 @@ type hermesTurnModel struct {
 func applyHermesTurnModels(ctx context.Context, path string, spans []HermesInterval) {
 	eligible := map[string][]int{}
 	for i, span := range spans {
-		if span.Model == "" && span.logTurn && len(span.Related) == 0 {
+		if span.logTurn && len(span.Related) == 0 {
 			eligible[span.SessionID] = append(eligible[span.SessionID], i)
 		}
 	}
@@ -85,7 +86,10 @@ func applyHermesTurnModels(ctx context.Context, path string, spans []HermesInter
 	}
 	for i, turn := range matches {
 		if !ambiguous[i] && !turn.invalid {
-			spans[i].Model = turn.model
+			spans[i].PrimaryModel = turn.model
+			if !turn.mixed {
+				spans[i].Model = turn.model
+			}
 		}
 	}
 }
@@ -126,7 +130,8 @@ func readHermesTurnModels(ctx context.Context, r io.Reader, zone *time.Location,
 				// even though Turn ended reports a count for this turn only.
 				call, err := strconv.Atoi(m[1])
 				turn.invalid = turn.invalid || err != nil || call <= 0 ||
-					turn.calls > 0 && call-1 != turn.lastCall || m[2] != turn.model
+					turn.calls > 0 && call-1 != turn.lastCall
+				turn.mixed = turn.mixed || m[2] != turn.model
 				turn.lastCall = call
 			}
 			turn.calls++
@@ -141,7 +146,8 @@ func readHermesTurnModels(ctx context.Context, r io.Reader, zone *time.Location,
 			at, err := time.ParseInLocation("2006-01-02 15:04:05,000", line[:23], zone)
 			if m != nil && m[3] == session && err == nil && at.UnixMilli() > turn.start {
 				turn.end = at.UnixMilli()
-				turn.invalid = turn.invalid || turn.calls == 0 || m[1] != turn.model || m[2] != strconv.Itoa(turn.calls)
+				turn.invalid = turn.invalid || turn.calls == 0 || m[2] != strconv.Itoa(turn.calls)
+				turn.mixed = turn.mixed || m[1] != turn.model
 				emit(session, turn)
 			}
 		}

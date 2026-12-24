@@ -53,6 +53,7 @@ type Record struct {
 	ID           string        `json:"id"`
 	SourceKey    string        `json:"source_key"`
 	Agent        string        `json:"agent"`
+	PrimaryModel string        `json:"primary_model,omitempty"`
 	Date         string        `json:"date"`
 	Timezone     string        `json:"timezone"`
 	ObservedMS   int64         `json:"observed_ms"`
@@ -81,9 +82,15 @@ var (
 	taskSlug     = regexp.MustCompile(`^(?:[A-Z][A-Z0-9]{1,15}-[1-9][0-9]{0,9}|[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$`)
 	githubTask   = regexp.MustCompile(`^https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/(issues|pull)/[1-9][0-9]*(/changes)?$`)
 	legacyTask   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[1-9][0-9]*-[A-Za-z0-9][A-Za-z0-9_.-]{0,175}$`)
-	modelPattern = regexp.MustCompile(`^(gpt-[0-9]o?|o[134]|claude|gemini|deepseek|grok|qwen[0-9]|llama|mistral)([.-]([0-9]{1,8}|[rv][0-9]{1,2}|opus|sonnet|haiku|mini|nano|flash|lite|turbo|astra|sol|codex|chat|latest|preview|fast|thinking|reasoner|large|small|instruct))*$`)
+	modelPattern = regexp.MustCompile(`^(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.:+-]*$`)
 	allowedBasis = map[string]bool{"": true, "native-turn": true, "event-turn": true, "derived-worker": true, "derived-parent": true, "derived-prefix": true, "background-tool": true, "shared-turn": true, "hermes-session": true, "hermes-session-snapshot": true, "native-counter": true, "native-response": true}
 )
+
+// ValidModel accepts native identifiers, including custom and provider-qualified
+// names. Paths, URLs and free-form labels cannot cross the Git boundary.
+func ValidModel(value string) bool {
+	return len(value) <= 128 && value != "mixed" && !strings.Contains(value, "..") && modelPattern.MatchString(value)
+}
 
 func TaskOrder(a, b Task) int {
 	if v := strings.Compare(a.Kind, b.Kind); v != 0 {
@@ -151,7 +158,7 @@ func validTasks(t []Task) bool {
 func (r Record) Validate() error {
 	bad := errors.New("invalid AI record shape or field")
 	if r.Version != 1 || !ulidPattern.MatchString(r.ID) || !keyPattern.MatchString(r.SourceKey) || !agentPattern.MatchString(r.Agent) || !validTasks(r.Tasks) ||
-		!validMS(r.CreatedMS) || !validMS(r.UpdatedMS) || r.UpdatedMS < r.CreatedMS {
+		r.PrimaryModel != "" && !ValidModel(r.PrimaryModel) || !validMS(r.CreatedMS) || !validMS(r.UpdatedMS) || r.UpdatedMS < r.CreatedMS {
 		return bad
 	}
 	if date, err := CanonicalDate(r.ObservedMS, r.Timezone); err != nil || date != r.Date {
@@ -164,7 +171,7 @@ func (r Record) Validate() error {
 		return bad
 	}
 	for i, m := range r.Measurements {
-		if !keyPattern.MatchString(m.Key) || i > 0 && r.Measurements[i-1].Key >= m.Key || !validMS(m.AtMS) || !allowedBasis[m.Basis] || !validTasks(m.Tasks) || len(m.Model) > 80 || m.Model != "" && !modelPattern.MatchString(m.Model) && !(m.Kind == "operation" && m.Model == "mixed") {
+		if !keyPattern.MatchString(m.Key) || i > 0 && r.Measurements[i-1].Key >= m.Key || !validMS(m.AtMS) || !allowedBasis[m.Basis] || !validTasks(m.Tasks) || m.Model != "" && !ValidModel(m.Model) && !(m.Kind == "operation" && m.Model == "mixed") {
 			return bad
 		}
 		for j, q := range m.Requests {

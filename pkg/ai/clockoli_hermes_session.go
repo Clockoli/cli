@@ -30,10 +30,10 @@ func ReadHermesResources(ctx context.Context, path string, start, end time.Time,
 
 // ReadHermesResourcesWithHistory uses explicitly supplied TUI provenance.
 // The default SQLite-only path remains closed to unverified steering.
-func ReadHermesResourcesWithHistory(ctx context.Context, path string, start, end time.Time, history io.Reader, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, []HermesSessionUsage, error) {
+func ReadHermesResourcesWithHistory(ctx context.Context, path string, start, end time.Time, history io.Reader, match func(LocalHermesDateMessage) string, primary ...map[string]string) ([]HermesExecution, []HermesInterval, []HermesSessionUsage, error) {
 	var spans []HermesInterval
 	var sessions []HermesSessionUsage
-	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, &sessions, history)
+	workers, err := readHermesExecutions(ctx, path, start, end, match, &spans, &sessions, history, primary...)
 	return workers, spans, sessions, err
 }
 

@@ -7,11 +7,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
+
+	"github.com/Clockoli/cli/internal/agentrecord"
 )
 
 // A link must still belong to the active publication, source revision and
@@ -42,13 +44,9 @@ const linkCatalog = `
  AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=o.id AND
  ((m.action='reject' AND m.task_id=l.task_id) OR (m.action='confirm' AND m.task_id<>l.task_id)))`
 
-// Only public model families cross the metadata boundary. Custom endpoints,
-// aliases, paths and user-controlled free text stay out of the work report.
-var publicModel = regexp.MustCompile(`^(?:(?:openai|anthropic|google|deepseek|xai|mistralai|meta-llama|qwen)/)?((?:gpt-[0-9]o?|o[134]|claude|gemini|deepseek|grok|qwen[0-9]|llama|mistral)(?:[.-](?:[0-9]{1,8}|[rv][0-9]{1,2}|opus|sonnet|haiku|mini|nano|pro|flash|lite|turbo|astra|sol|codex|chat|latest|preview|fast|thinking|reasoner|large|small|instruct)){0,8})$`)
-
 func modelName(raw string) string {
-	if m := publicModel.FindStringSubmatch(raw); m != nil {
-		return m[1]
+	if agentrecord.ValidModel(raw) {
+		return raw
 	}
 	return ""
 }
@@ -208,83 +206,40 @@ type CodexResponse struct {
 }
 
 type InstructionSpan struct {
-	Dependencies             []string // indivisible turn, checked against live links on each read
-	InitialOrdinal           int64
-	Interrupted              bool
-	Proof                    *HermesProof
-	Responses                []CodexResponse
-	Evidence, Basis, Process string
-	Model                    string
-	Start, End, First, Last  int64
-}
-
-// Background observations survive retention of Hermes terminal receipts while
-// the current verified launch and owner still exist in the source.
-func (s *Store) reconcileHermesProcesses(ctx context.Context, tx *sql.Tx, source string, generation int64, requests map[string]string, spans []InstructionSpan) error {
-	keep := map[string]InstructionSpan{}
-	for _, span := range spans {
-		if span.Process == "" {
-			continue
-		}
-		if span.Basis != "background-tool" || span.Proof != nil || !digest(span.Process) || requests[span.Evidence] == "" {
-			return ErrConflict
-		}
-		keep[span.Process] = span
-	}
-	for ev := range requests {
-		rows, err := tx.QueryContext(ctx, "SELECT operation_id FROM instruction_spans WHERE source_id=? AND evidence_id=? AND basis='background-tool'", source, ev)
-		if err != nil {
-			return err
-		}
-		var removed []string
-		for rows.Next() {
-			var op string
-			if err := rows.Scan(&op); err != nil {
-				rows.Close()
-				return err
-			}
-			if keep[op].Evidence != ev {
-				removed = append(removed, op)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, op := range removed {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND operation_id=?", source, op); err != nil {
-				return err
-			}
-		}
-	}
-	for op, span := range keep {
-		if span.Start <= 0 || span.End <= span.Start {
-			if _, err := tx.ExecContext(ctx, "UPDATE instruction_spans SET generation=? WHERE source_id=? AND operation_id=? AND evidence_id=? AND basis='background-tool'", generation, source, op, span.Evidence); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans(source_id,generation,evidence_id,operation_id,start_ms,end_ms,basis,first_offset,last_offset,usage_id) VALUES(?,?,?,?,?,?,?,0,0,NULL)
- ON CONFLICT(source_id,operation_id) DO UPDATE SET generation=excluded.generation
- WHERE instruction_spans.evidence_id=excluded.evidence_id AND instruction_spans.basis='background-tool'`,
-			source, generation, span.Evidence, op, span.Start, span.End, span.Basis); err != nil {
-			return err
-		}
-	}
-	return nil
+	Dependencies            []string // indivisible turn, checked against live links on each read
+	InitialOrdinal          int64
+	Interrupted             bool
+	Proof                   *HermesProof
+	Responses               []CodexResponse
+	Evidence, Basis         string
+	Model                   string
+	Start, End, First, Last int64
 }
 
 func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated ...string) error {
-	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated, nil)
 }
 func (s *Store) SaveWindowSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions ...HermesSessionProof) error {
 	if requests == nil {
 		return ErrConflict
 	}
-	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil, nil)
 }
-func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof, unallocated []string) error {
+
+// SaveCodexResources binds the model evidence and resource rows to the same
+// authenticated prefix. Model evidence needs no associated resource row.
+func (s *Store) SaveCodexResources(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated []string, models map[string]string) error {
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated, models)
+}
+
+func (s *Store) SaveHermesResources(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests, models map[string]string, sessions ...HermesSessionProof) error {
+	if requests == nil {
+		return ErrConflict
+	}
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil, models)
+}
+
+func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof, unallocated []string, models map[string]string) error {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -294,6 +249,26 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 	if e = tx.QueryRowContext(ctx, "SELECT harness FROM sources WHERE source_id=? AND status='complete' AND generation=? AND source_size=? AND offset=? AND fingerprint=? AND source_identity=?", id, cursor.Generation, cursor.SourceSize, cursor.Offset, cursor.Fingerprint, cursor.SourceIdentity).Scan(&harness); e != nil {
 		return ErrConflict
 	}
+	if models != nil {
+		if (harness != "codex" || cursor.Offset != cursor.SourceSize) && (harness != "hermes" || requests == nil) {
+			return ErrConflict
+		}
+		if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_models WHERE source_id=? AND generation<>?", id, cursor.Generation); e != nil {
+			return e
+		}
+		for evidence, model := range models {
+			if !digest(evidence) || !agentrecord.ValidModel(model) {
+				continue
+			}
+			if _, e = tx.ExecContext(ctx, `INSERT INTO instruction_models(evidence_id,source_id,generation,model)
+ SELECT id,source_id,?,? FROM observations WHERE id=? AND source_id=? AND role='user'
+ ON CONFLICT(evidence_id) DO UPDATE SET model=excluded.model,generation=excluded.generation`,
+				cursor.Generation, model, evidence, id); e != nil {
+				return e
+			}
+		}
+	}
+
 	// A completed multi-message turn has no per-message duration. Bind
 	// only the existing links to the authenticated prefix, without a span.
 	for _, ev := range unallocated {
@@ -320,9 +295,6 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		if harness != "hermes" {
 			return ErrConflict
 		}
-		if e = s.reconcileHermesProcesses(ctx, tx, id, cursor.Generation, requests, spans); e != nil {
-			return e
-		}
 		// Rotated native logs need not remain available after a model has
 		// been verified. Keep it only for the same complete, unchanged span.
 		priorHermesModels = map[hermesSpanKey]string{}
@@ -346,7 +318,7 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		}
 		rows.Close()
 		for ev := range requests {
-			if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND evidence_id=? AND basis<>'background-tool'", id, ev); e != nil {
+			if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND evidence_id=?", id, ev); e != nil {
 				return e
 			}
 		}
@@ -354,9 +326,6 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		return e
 	}
 	for _, v := range spans {
-		if v.Process != "" && v.Basis == "background-tool" && requests != nil {
-			continue // Reconciled separately with a stable process identity.
-		}
 		if requests != nil && requests[v.Evidence] == "" || !digest(v.Evidence) || v.Start <= 0 || v.End < v.Start {
 			return ErrConflict
 		}
@@ -573,7 +542,7 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,CASE WHEN json_array_length(proof.dependencies)>1 THEN 'shared-turn' ELSE i.basis END,i.first_offset,i.last_offset,coalesce(i.model,'')
  FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
  LEFT JOIN codex_turn_proofs proof ON proof.operation_id=i.operation_id AND proof.source_id=i.source_id
- WHERE i.end_ms>=?1 AND i.end_ms<?2
+ WHERE i.basis<>'background-tool' AND i.end_ms>=?1 AND i.end_ms<?2
  UNION ALL
  SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0,'' FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
  WHERE a.harness IN ('codex','kimi')
@@ -638,6 +607,15 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	sharedEvidence := map[[3]string][]string{}
 	modelOf := map[*WorkSample]string{}
 	parentUsage := map[int]bool{}
+	softFailures := map[string]bool{}
+	deferNative := func(agent, evidence, id, reason string) {
+		if !softFailures[id] {
+			softFailures[id] = true
+			if len(softFailures) <= 5 {
+				slog.Warn("native resource deferred", "stage", "resource_reconciliation", "harness", agent, "observation", evidence[:min(12, len(evidence))], "reason", reason)
+			}
+		}
+	}
 	for rows.Next() {
 		var scope, ev, task, agent, basis, model, session, executionModel string
 		var responseUsage bool
@@ -683,16 +661,21 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 		if blocked {
 			continue
 		}
+		if dur.Valid && (dur.Int64 < 0 || dur.Int64 > finished) {
+			deferNative(agent, ev, op.String, "invalid_native_interval")
+			dur = sql.NullInt64{}
+		}
 		var tokens sql.NullInt64
 		if usage.Valid {
 			tokens, e = tokenTotal(agent, in, cached, write, &output, reason, native)
 			if e != nil {
-				return nil, e
-			}
-			if model = modelName(model); model == "" {
+				deferNative(agent, ev, usage.String, "invalid_native_usage")
+				usage = sql.NullString{}
+			} else if model = modelName(model); model == "" {
 				model = "unknown"
 			}
 		}
+
 		if len(publication) != 0 {
 			p := publication[0]
 			p.recordRequest(ev, agent, task, at)
@@ -768,9 +751,6 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 				a.operations[op.String] = true
 				m.Operations++
 				if dur.Valid {
-					if dur.Int64 > finished {
-						return nil, errors.New("invalid native interval")
-					}
 					m.Timed++
 					if basis != "" && basis != "native-turn" {
 						m.Derived++
@@ -796,6 +776,13 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			}
 		}
 	}
+	if len(softFailures) > 0 {
+		slog.Warn("native resource pass continued", "stage", "resource_reconciliation", "deferred_measurements", len(softFailures))
+		if len(publication) != 0 {
+			publication[0].DeferredResources = len(softFailures)
+		}
+	}
+
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}

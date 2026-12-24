@@ -15,7 +15,7 @@ import (
 func (p *PublicationWork) recordRequest(ev, agent, task string, at int64) {
 	r := p.Requests[ev]
 	if r == nil {
-		r = &PublicationRequest{agent, at, map[string]bool{}}
+		r = &PublicationRequest{Agent: agent, Observed: at, Tasks: map[string]bool{}}
 		p.Requests[ev] = r
 	}
 	r.Tasks[task] = true
@@ -64,7 +64,30 @@ func (s *Store) GitPublicationWork(ctx context.Context, scope string, to int64) 
 		p.Total = report.Total
 		p.Tasks = report.Tasks
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT p.evidence_id
+	rows, err := tx.QueryContext(ctx, `SELECT m.evidence_id,m.model FROM instruction_models m
+ JOIN sources s ON s.source_id=m.source_id AND s.generation=m.generation
+ WHERE EXISTS (SELECT 1 FROM reconciliation_publications p
+ WHERE p.scope_id=? AND p.evidence_id=m.evidence_id AND p.retired=0)`, scope)
+	if err != nil {
+		return p, err
+	}
+	for rows.Next() {
+		var evidence, model string
+		if err = rows.Scan(&evidence, &model); err != nil {
+			rows.Close()
+			return p, err
+		}
+		if request := p.Requests[evidence]; request != nil {
+			request.PrimaryModel = modelName(model)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return p, err
+	}
+
+	rows, err = tx.QueryContext(ctx, `SELECT DISTINCT p.evidence_id
  FROM reconciliation_publications p JOIN reconciliation_active_engines a
  ON p.scope_id=a.scope_id AND p.evidence_id=a.evidence_id AND p.model_id=a.model_id
  AND p.prompt_version=a.prompt_version AND p.algorithm_version=a.algorithm_version
@@ -228,6 +251,9 @@ func (s *Store) GitWorkRevision(ctx context.Context) (string, error) {
    FROM observations o WHERE o.session_id IN sessions ORDER BY 1`,
 		prefix + ` SELECT json_array(s.source_id,s.source_identity,s.status)
    FROM sources s WHERE s.source_id IN selected_sources ORDER BY 1`,
+		prefix + ` SELECT json_array(m.evidence_id,m.model,s.generation=m.generation)
+   FROM instruction_models m JOIN reconciliation_publications p ON p.evidence_id=m.evidence_id AND p.retired=0 JOIN sources s ON s.source_id=m.source_id ORDER BY 1`,
+
 		prefix + ` SELECT json_array(t.session_id,t.id,t.started_ms,t.ended_ms,t.status)
    FROM turns t WHERE t.session_id IN sessions ORDER BY 1`,
 		prefix + ` SELECT json_array(x.operation_id,x.evidence_id,x.completed_ms,x.duration_ms,x.usage_id,x.derived,x.child_session_id,s.generation=x.source_generation)
@@ -248,6 +274,7 @@ func (s *Store) GitWorkRevision(ctx context.Context) (string, error) {
     JOIN reconciliation_links l ON l.decision_id=p.decision_id ORDER BY 1`,
 	}
 	h := sha256.New()
+	io.WriteString(h, "agent-lifecycle-v1\x00")
 	for _, q := range queries {
 		rows, err := tx.QueryContext(ctx, q)
 		if err != nil {

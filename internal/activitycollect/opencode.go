@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/agentrecord"
 	"github.com/Clockoli/cli/pkg/ai"
 )
 
@@ -215,6 +216,13 @@ func sqliteIdentity(s string) bool {
 	return true
 }
 
+func primaryModel(record ai.LocalActivityRecord) string {
+	if record.Role == "user" && agentrecord.ValidModel(record.Model) {
+		return record.Model
+	}
+	return ""
+}
+
 // OpenCode messages own their token event. Input/cache and output/reasoning
 // are separate native counters; no additive total is inferred here.
 func projectOpenCode(store *activitystore.Store, sourceID string, records []ai.LocalActivityRecord, b *activitystore.Batch) error {
@@ -246,7 +254,7 @@ func projectOpenCode(store *activitystore.Store, sourceID string, records []ai.L
 			}
 		}
 		sessions[sid] = true
-		b.Observations = append(b.Observations, activitystore.Observation{CompletedMS: r.CompletedMS, ID: store.ScopedID("observation", sourceID, key), SessionID: sid, TurnID: tid, Kind: "message", Role: r.Role, TimestampMS: r.Timestamp.UnixMilli()})
+		b.Observations = append(b.Observations, activitystore.Observation{PrimaryModel: primaryModel(r), CompletedMS: r.CompletedMS, ID: store.ScopedID("observation", sourceID, key), SessionID: sid, TurnID: tid, Kind: "message", Role: r.Role, TimestampMS: r.Timestamp.UnixMilli()})
 		if u := r.Usage; u != nil {
 			for _, counter := range []*int64{u.Input, u.CachedInput, u.CacheWrite, u.Output, u.Reasoning} {
 				if counter != nil && *counter < 0 {

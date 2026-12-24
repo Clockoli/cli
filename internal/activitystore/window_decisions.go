@@ -56,7 +56,8 @@ func restoreWindowDecisions(ctx context.Context, tx *sql.Tx, id string, lo, hi i
 	// Outside-window operations were not revisited. In-window operations are
 	// revalidated by CollectLinkedHermes, including previously saved durations.
 	for _, q := range []string{`UPDATE native_executions SET source_generation=?1 WHERE source_id=?2 AND source_generation=?3 AND evidence_id IN (SELECT id FROM observations WHERE source_id=?2 AND (timestamp_ms<?4 OR timestamp_ms>=?5))`,
-		`UPDATE instruction_spans SET generation=?1 WHERE source_id=?2 AND generation=?3 AND evidence_id IN (SELECT id FROM observations WHERE source_id=?2 AND (timestamp_ms<?4 OR timestamp_ms>=?5))`} {
+		`UPDATE instruction_spans SET generation=?1 WHERE source_id=?2 AND generation=?3 AND evidence_id IN (SELECT id FROM observations WHERE source_id=?2 AND (timestamp_ms<?4 OR timestamp_ms>=?5))`,
+		`UPDATE instruction_models SET generation=?1 WHERE source_id=?2 AND generation=?3 AND evidence_id IN (SELECT id FROM observations WHERE source_id=?2 AND (timestamp_ms<?4 OR timestamp_ms>=?5))`} {
 		if _, err := tx.ExecContext(ctx, q, c.Generation, id, st.Base.Generation, lo, hi); err != nil {
 			return err
 		}

@@ -242,7 +242,7 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 			return p, err
 		}
 		key := sourceKey(ev)
-		p.Records[key] = agentrecord.Record{Version: 1, SourceKey: key, Agent: req.Agent, Date: date, Timezone: zone, ObservedMS: req.Observed, Tasks: tasks}
+		p.Records[key] = agentrecord.Record{Version: 1, SourceKey: key, Agent: req.Agent, PrimaryModel: req.PrimaryModel, Date: date, Timezone: zone, ObservedMS: req.Observed, Tasks: tasks}
 	}
 	for ev := range work.Unrelated {
 		p.Unrelated[sourceKey(ev)] = true
@@ -264,7 +264,7 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 		}
 		slices.SortFunc(p.Assigned[key], agentrecord.TaskOrder)
 	}
-	names := [6]string{agentrecord.Input, agentrecord.Cached, agentrecord.CacheWrite, agentrecord.Output, agentrecord.Reasoning, agentrecord.Total}
+	names := [6]string{agentrecord.Input, agentrecord.Cached, agentrecord.CacheWrite, agentrecord.Output, "", agentrecord.Total}
 	for identity, row := range work.Measurements {
 		m := agentrecord.Measurement{Key: "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, identity[0], identity[1]), Kind: row.Kind, Basis: row.Basis, AtMS: row.At, Model: row.Model, Metrics: map[string]agentrecord.Metric{}}
 		if row.SessionGroup != "" {
@@ -297,7 +297,7 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 			m.Metrics[agentrecord.Execution] = agentrecord.NewMetric(agentrecord.Execution, *row.Duration)
 		}
 		for i, v := range row.Counters {
-			if v != nil {
+			if v != nil && names[i] != "" {
 				m.Metrics[names[i]] = agentrecord.NewMetric(names[i], *v)
 			}
 		}
@@ -355,7 +355,7 @@ func sessionModelKey(anchor, model string) string {
 }
 
 func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report *aiResult) (clockoligit.AIChanges, error) {
-	changes := clockoligit.AIChanges{Files: map[string][]byte{}, UnprovenAssignments: p.Coverage.Exclusions["assignment_without_current_proof"]}
+	changes := clockoligit.AIChanges{Files: map[string][]byte{}, DeferredMeasurements: p.Coverage.DeferredResources, UnprovenAssignments: p.Coverage.Exclusions["assignment_without_current_proof"]}
 	previous := map[string]agentrecord.Record{}
 	records := make(map[string]agentrecord.Record, len(p.Records)+len(existing.Records))
 	for key, record := range p.Records {
@@ -370,6 +370,9 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 	}
 	measures := make(map[string]agentrecord.Measurement, len(p.Measurements))
 	for key, m := range p.Measurements {
+		if m.Basis == "background-tool" {
+			continue
+		}
 		if len(m.Requests) == 0 {
 			changes.DeferredMeasurements++
 			continue
@@ -470,6 +473,9 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 	}
 	for _, old := range existing.Records {
 		for _, m := range old.Measurements {
+			if m.Basis == "background-tool" {
+				continue
+			}
 			lawful := true
 			for _, q := range m.Requests {
 				if _, ok := records[q]; !ok {
@@ -547,7 +553,14 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 		// Missing metrics have one canonical representation. An empty map
 		// is omitted on the wire and decoded as nil, so keep that form for
 		// equality checks before advancing the modification timestamp.
+		if _, ok := m.Metrics[agentrecord.Reasoning]; ok {
+			m.Metrics = maps.Clone(m.Metrics)
+			delete(m.Metrics, agentrecord.Reasoning)
+		}
 		if len(m.Metrics) == 0 {
+			if m.Kind != "operation" {
+				continue
+			}
 			m.Metrics = nil
 		}
 		owner := m.Requests[0]
@@ -708,7 +721,7 @@ func aiTotalsEqual(t *agentrecord.Totals, n *activitystore.NativeWork) bool {
 		return false
 	}
 	for key, n := range map[string]*int64{agentrecord.Execution: n.Duration, agentrecord.Total: n.Tokens, agentrecord.Input: n.Input,
-		agentrecord.Cached: n.Cached, agentrecord.CacheWrite: n.CacheWrite, agentrecord.Output: n.Output, agentrecord.Reasoning: n.Reasoning} {
+		agentrecord.Cached: n.Cached, agentrecord.CacheWrite: n.CacheWrite, agentrecord.Output: n.Output} {
 		if !aiMetricEquals(t.Metrics, key, n) {
 			return false
 		}

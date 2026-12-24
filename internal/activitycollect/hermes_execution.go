@@ -37,6 +37,7 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 	if e != nil || len(requests) == 0 {
 		return e
 	}
+	models := map[string]string{}
 	ops, parents, sessions, e := ai.ReadHermesResourcesWithHistory(ctx, path, start, end, history, func(row ai.LocalHermesDateMessage) string {
 		ev := store.ScopedID("observation", id, row.SessionID, "id:"+strconv.FormatInt(row.ID, 10))
 		if row.MessageUID != "" {
@@ -46,7 +47,7 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 			return ""
 		}
 		return ev
-	})
+	}, models)
 	if e != nil {
 		return e
 	}
@@ -73,11 +74,8 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 	}
 	var spans []activitystore.InstructionSpan
 	for _, parent := range parents {
-		if parent.Background != "" {
-			spans = append(spans, activitystore.InstructionSpan{Evidence: parent.Evidence, Basis: "background-tool",
-				Process: store.ScopedID("hermes-background-process", id, parent.SessionID, parent.Background),
-				Start:   parent.Start, End: parent.End})
-			continue
+		if parent.PrimaryModel != "" {
+			models[parent.Evidence] = parent.PrimaryModel
 		}
 		basis := "derived-parent"
 		if parent.Partial {
@@ -104,7 +102,7 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS, SnapshotMS: v.SnapshotMS,
 			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
 	}
-	return store.SaveWindowSpans(ctx, id, cursor, spans, requests, proofs...)
+	return store.SaveHermesResources(ctx, id, cursor, spans, requests, models, proofs...)
 }
 
 // Worker durations remain cumulative across distinct parallel agents.

@@ -213,7 +213,7 @@ func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store
 	}
 	sort.Strings(parts)
 	parts = append(parts, input.id, input.cursor.Fingerprint, strconv.FormatInt(input.cursor.Generation, 10))
-	revision := store.ScopedID("strategy-d-codex-spans-v1", parts...)
+	revision := store.ScopedID("strategy-d-codex-spans-v2", parts...)
 	dir := filepath.Join(root, "strategy-d-map")
 	if err := automaticMapRoot(dir); err != nil {
 		return err

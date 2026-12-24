@@ -433,6 +433,18 @@ func TestCodexResponseUsageReplacesLegacyStreamOnReplay(t *testing.T) {
 			}
 		}
 	}
+	// One invalid response total must not withhold the instruction,
+	// the verified lifecycle, or the independent valid response.
+	large := int64(9223372036854775807)
+	span.Responses[1].Input = &large
+	if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
+		t.Fatal(e)
+	}
+	work, err := s.GitPublicationWork(ctx, p.ScopeID, 2000)
+	if err != nil || work.DeferredResources != 1 || len(work.Requests) != 1 || work.Total.Timed != 1 || work.Total.TokenEvents != 1 || *work.Total.Tokens != 9 {
+		t.Fatalf("invalid usage blocked independently verified work: %+v %v", work.Total, err)
+	}
+
 	span.Dependencies = []string{d.EvidenceID, s.ScopedID("absent", "other")}
 	if e := s.SaveInstructionSpans(ctx, source, c, []InstructionSpan{span}); e != nil {
 		t.Fatal(e)
@@ -772,7 +784,7 @@ func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
 			t.Fatalf("duplicate usage %+v", m)
 		}
 	}
-	if modelName("/Users/name/model") != "" || modelName("user@host") != "" || modelName("gpt-5-private-project") != "" || modelName("anthropic/claude-sonnet-4") != "claude-sonnet-4" {
+	if modelName("/Users/name/model") != "" || modelName("user@host") != "" || modelName("vendor/custom-model-v7") != "vendor/custom-model-v7" || modelName("anthropic/claude-sonnet-4") != "anthropic/claude-sonnet-4" {
 		t.Fatal("model label privacy")
 	}
 }

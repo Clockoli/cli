@@ -53,17 +53,18 @@ func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path
 			records = append(records, r)
 		}
 	}
-	spans, unallocated := codexSpans(store, id, linked, records)
+	models := map[string]string{}
+	spans, unallocated := codexSpans(store, id, linked, records, models)
 	resourceWarning := bindResponses(store, spans, records, responses)
 	if err := prefix.Verify(ctx); err != nil {
 		return err
 	}
-	if err := store.SaveInstructionSpans(ctx, id, cursor, spans, unallocated...); err != nil {
+	if err := store.SaveCodexResources(ctx, id, cursor, spans, unallocated, models); err != nil {
 		return err
 	}
 	return resourceWarning
 }
-func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) ([]activitystore.InstructionSpan, []string) {
+func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord, models ...map[string]string) ([]activitystore.InstructionSpan, []string) {
 	records = orderedCodex(records)
 	var events []activitysegment.Event
 	for _, r := range records {
@@ -78,6 +79,13 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 	turns := map[string]*run{}
 	var out []activitystore.InstructionSpan
 	var unallocated []string
+	if len(models) > 0 {
+		codexPrimaryModels(store, id, linked, records, models[0])
+		for evidence := range models[0] {
+			unallocated = append(unallocated, evidence)
+		}
+	}
+
 	for i, event := range measuredSegments(events) {
 		r := records[i]
 		if (event.Status != "complete" && event.Status != "aborted") || r.SessionID == "" || r.OwnerID != "" && r.OwnerID != r.SessionID {
@@ -147,6 +155,87 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 		out = append(out, activitystore.InstructionSpan{Dependencies: dependencies, InitialOrdinal: a.initial, Interrupted: interrupted, Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
 	}
 	return out, unallocated
+}
+
+// Use native turn context without requiring a complete execution interval.
+// An explicit user receipt may prove a message's turn even when a prior
+// lifecycle aborted or its terminal event was delayed.
+func codexPrimaryModels(store *activitystore.Store, source string, linked map[string]string, records []ai.LocalActivityRecord, out map[string]string) {
+	type contextState struct {
+		turn, model  string
+		ambiguous    bool
+		responded    bool
+		withoutModel []string
+	}
+	starts := map[string]int{}
+	key := func(r ai.LocalActivityRecord) string { return r.SessionID + "\x00" + r.TurnID }
+	for _, r := range records {
+		if r.Kind == "task_started" {
+			starts[key(r)]++
+		}
+	}
+	active := map[string]*contextState{}
+	for i, r := range records {
+		if r.SessionID == "" || r.OwnerID != "" && r.OwnerID != r.SessionID {
+			continue
+		}
+		state := active[r.SessionID]
+		switch r.Kind {
+		case "task_started":
+			if starts[key(r)] != 1 {
+				delete(active, r.SessionID)
+			} else {
+				active[r.SessionID] = &contextState{turn: r.TurnID, ambiguous: state != nil}
+			}
+			continue
+		case "task_complete", "turn_aborted":
+			if state != nil && r.TurnID == state.turn {
+				delete(active, r.SessionID)
+			}
+			continue
+		}
+		if state == nil || r.TurnID != "" && r.TurnID != state.turn {
+			continue
+		}
+		if r.Kind == "turn_context" {
+			// Some formats flush the first model context after submitting
+			// the user event. Never use a later context after the agent replied.
+			if !state.responded && state.model == "" {
+				for _, evidence := range state.withoutModel {
+					out[evidence] = r.Model
+				}
+			}
+			state.withoutModel = nil
+			state.model = r.Model
+		}
+		if r.Role == "assistant" || r.Kind == "token_count" {
+			state.responded = true
+		}
+		if r.Role != "user" {
+			continue
+		}
+		// A confirmed human reply may arrive in a context envelope. Require
+		// the native UserMessage receipt before binding that envelope.
+		if r.ContextOnly || state.ambiguous && r.TurnID == "" {
+			if i+1 >= len(records) || !codexUserReceiptMatches(r, records[i+1], state.turn) {
+				continue
+			}
+		}
+		evidence := store.ScopedID("observation", source, strconv.FormatInt(r.Offset, 10), "message", "user")
+		if linked[evidence] != store.ScopedID("session", "codex", r.SessionID) {
+			continue
+		}
+		if state.model != "" {
+			out[evidence] = state.model
+		} else if !state.responded {
+			state.withoutModel = append(state.withoutModel, evidence)
+		}
+	}
+}
+
+func codexUserReceiptMatches(message, receipt ai.LocalActivityRecord, turn string) bool {
+	return receipt.Kind == "user_receipt" && receipt.SessionID == message.SessionID &&
+		receipt.TurnID == turn && message.NodeID != "" && receipt.NodeID == message.NodeID
 }
 
 // A response must be physically inside its own completed turn. Never

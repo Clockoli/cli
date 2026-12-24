@@ -65,6 +65,26 @@ func TestAIHistoricalUpsertPreservesMeasurementsAndRemovalRequiresEvidence(t *te
 		after.Measurements[0].Metrics[agentrecord.Total].Value != 90 || after.Measurements[0].Metrics[agentrecord.Cached].Value != 73 {
 		t.Fatal("correction lost stable identity or verified metrics")
 	}
+	// A historical detached tool measurement must be retired even when
+	// the source is unavailable on this pass. Keep the native usage.
+	bg := agentrecord.Measurement{Key: key("c"), Kind: "operation", Basis: "background-tool",
+		AtMS: at.Add(time.Hour).UnixMilli(), Requests: []string{q.SourceKey}, Tasks: q.Tasks,
+		Metrics: map[string]agentrecord.Metric{agentrecord.Execution: agentrecord.NewMetric(agentrecord.Execution, 450)}}
+	tree.Records[0].Measurements = append(tree.Records[0].Measurements, bg)
+	path := agentrecord.Path(q.Date)
+	tree.Files[path], e = agentrecord.Encode(path, tree.Records)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q.PrimaryModel = "local/previously-unseen-model"
+	p.Records[q.SourceKey] = q
+	correctedLifecycle, tree := merge(tree, p, at.Add(5*time.Hour))
+	after = tree.Records[0]
+	if correctedLifecycle.Updated != 1 || after.PrimaryModel != q.PrimaryModel || len(after.Measurements) != 1 ||
+		after.ID != first.ID || after.Measurements[0].Metrics[agentrecord.Total].Value != 90 {
+		t.Fatal("retiring detached lifetime changed retained native work")
+	}
+
 	p.Records, p.Measurements = nil, nil
 	empty, tree := merge(tree, p, at.Add(5*time.Hour))
 	if len(empty.Files) != 0 || !reflect.DeepEqual(tree.Records[0], after) {

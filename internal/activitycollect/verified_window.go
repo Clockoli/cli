@@ -26,7 +26,7 @@ func windowVersion(ctx context.Context, store *activitystore.Store, source ai.Lo
 	parts := []string{id, c.SourceIdentity, c.Fingerprint, strconv.FormatInt(c.Generation, 10)}
 	if source.Harness == "hermes" {
 		// Revalidate native billing coverage once after upgrading the collector.
-		parts = append(parts, "session-usage-v1", "background-tool-v1")
+		parts = append(parts, "session-usage-v1", "agent-lifecycle-v1")
 	}
 	for _, suffix := range []string{"", "-wal", "-journal"} {
 		path := source.Path + suffix

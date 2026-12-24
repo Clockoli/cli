@@ -335,7 +335,8 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 		query += `, CASE WHEN ` + guard + ` THEN 1 ELSE 0 END,
    CASE WHEN ` + guard + ` THEN CASE WHEN json_type(data,'$.parentID')='text' AND octet_length(json_extract(data,'$.parentID')) BETWEEN 1 AND 256
    THEN json_extract(data,'$.parentID') END END,
-    CASE WHEN ` + guard + ` THEN CASE WHEN json_type(data,'$.modelID')='text' AND octet_length(json_extract(data,'$.modelID'))<=128 THEN json_extract(data,'$.modelID') END END,
+    CASE WHEN ` + guard + ` THEN CASE WHEN json_type(data,'$.model.modelID')='text' AND octet_length(json_extract(data,'$.model.modelID'))<=128 THEN json_extract(data,'$.model.modelID')
+         WHEN json_type(data,'$.modelID')='text' AND octet_length(json_extract(data,'$.modelID'))<=128 THEN json_extract(data,'$.modelID') END END,
     CASE WHEN ` + guard + ` THEN CASE WHEN json_extract(data,'$.finish')='stop' AND json_type(data,'$.time.completed')='integer' AND json_extract(data,'$.time.completed') BETWEEN time_created AND 253402300799999 THEN json_extract(data,'$.time.completed') END END,
     CASE WHEN ` + guard + ` THEN CASE WHEN json_type(data,'$.tokens.total')='integer' AND json_extract(data,'$.tokens.total')>=0 THEN json_extract(data,'$.tokens.total') END END FROM "` + table + `"`
 		args := make([]any, 0, 8)
@@ -421,6 +422,10 @@ func readLocalOpenCodeSQLiteSnapshot(ctx context.Context, source LocalActivitySo
 				continue
 			}
 			record := LocalActivityRecord{SessionID: sid.String, NativeKey: id.String, Kind: "message", Role: role.String, Timestamp: time.UnixMilli(created.Int64)}
+			if role.String == "user" {
+				record.Model = model.String
+			}
+
 			if role.String == "assistant" {
 				record.TurnID = parent.String
 				record.CompletedMS = completed.Int64

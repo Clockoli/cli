@@ -231,7 +231,7 @@ func (s *Store) writeStage(ctx context.Context, b StageBatch, restart bool) erro
 			}
 			continue
 		}
-		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET node_id=excluded.node_id,completed_ms=excluded.completed_ms,request_digest=excluded.request_digest,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE stage_observations.session_id=excluded.session_id AND stage_observations.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS, nullID(v.RequestDigest), nullID(v.NodeID), nullableUsageTimestamp(v.CompletedMS))
+		r, writeErr := tx.ExecContext(ctx, `INSERT INTO stage_observations(source_id,id,session_id,turn_id,kind,role,timestamp_ms,request_digest,node_id,completed_ms,primary_model) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET primary_model=excluded.primary_model,node_id=excluded.node_id,completed_ms=excluded.completed_ms,request_digest=excluded.request_digest,kind=excluded.kind,role=excluded.role,timestamp_ms=excluded.timestamp_ms WHERE stage_observations.session_id=excluded.session_id AND stage_observations.turn_id IS excluded.turn_id`, id, v.ID, v.SessionID, nullID(v.TurnID), v.Kind, v.Role, v.TimestampMS, nullID(v.RequestDigest), nullID(v.NodeID), nullableUsageTimestamp(v.CompletedMS), nullID(modelName(v.PrimaryModel)))
 		if writeErr != nil {
 			return errors.New("activitystore: stage observation failed")
 		}
@@ -536,6 +536,12 @@ func (s *Store) promoteStage(ctx context.Context, st StagedReplacement, lo, hi i
 			return errors.New("activitystore: promotion failed")
 		}
 	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO instruction_models(evidence_id,source_id,generation,model)
+ SELECT id,source_id,?,primary_model FROM stage_observations WHERE source_id=? AND role='user' AND primary_model IS NOT NULL
+ ON CONFLICT(evidence_id) DO UPDATE SET generation=excluded.generation,model=excluded.model`, st.Cursor.Generation, id); err != nil {
+		return errors.New("activitystore: promotion model write failed")
+	}
+
 	if err = reconcileSourceObservations(ctx, tx, id, true); err != nil {
 		return err
 	}

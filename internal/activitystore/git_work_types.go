@@ -3,25 +3,26 @@ package activitystore
 // PublicationWork is the unaggregated counterpart to the work report. Its
 // handles are private to the ledger; the publisher rekeys them for storage.
 type PublicationWork struct {
-	Requests     map[string]*PublicationRequest
-	Measurements map[[2]string]*PublicationMeasurement
-	Unrelated    map[string]bool
-	Rejected     map[string][]string
-	Assigned     map[string][]string
-	Sessions     map[string]string
-	Excluded     int
-	Exclusions   map[string]int
-	RequestsSeen int
-	SessionsSeen int
-	DecisionRows int
-	LinksSeen    int
-	Total        NativeWork
-	Tasks        map[string]*NativeWork
+	Requests          map[string]*PublicationRequest
+	Measurements      map[[2]string]*PublicationMeasurement
+	Unrelated         map[string]bool
+	Rejected          map[string][]string
+	Assigned          map[string][]string
+	Sessions          map[string]string
+	Excluded          int
+	DeferredResources int
+	Exclusions        map[string]int
+	RequestsSeen      int
+	SessionsSeen      int
+	DecisionRows      int
+	LinksSeen         int
+	Total             NativeWork
+	Tasks             map[string]*NativeWork
 }
 type PublicationRequest struct {
-	Agent    string
-	Observed int64
-	Tasks    map[string]bool
+	Agent, PrimaryModel string
+	Observed            int64
+	Tasks               map[string]bool
 }
 type PublicationMeasurement struct {
 	Kind, Basis, Model string

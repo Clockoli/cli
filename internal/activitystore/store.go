@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 40
+const schemaVersion = 41
 
 type Options struct {
 	ConfigDir string
@@ -79,6 +79,7 @@ type Turn struct {
 	Status    string
 }
 type Observation struct {
+	PrimaryModel  string `json:"primary_model,omitempty"`
 	NodeID        string `json:"node_id,omitempty"`
 	CompletedMS   int64  `json:"completed_ms,omitempty"`
 	RequestDigest string // Optional keyed native instruction proof for window reconciliation.
@@ -1455,6 +1456,29 @@ func (s *Store) migrate(ctx context.Context) error {
 			return errors.New("activitystore: Hermes session model migration failed")
 		}
 	}
+	if v < 41 {
+		var exists int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('stage_observations') WHERE name='primary_model'`).Scan(&exists); e != nil {
+			return errors.New("activitystore: instruction model migration failed")
+		}
+		if exists == 0 {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE stage_observations ADD COLUMN primary_model TEXT`); e != nil {
+				return errors.New("activitystore: instruction model migration failed")
+			}
+		}
+
+		if _, e = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS instruction_models (
+ evidence_id TEXT PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
+ source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL,
+ model TEXT NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS idx_instruction_model_source ON instruction_models(source_id);
+ PRAGMA user_version=41`); e != nil {
+			return errors.New("activitystore: instruction model migration failed")
+		}
+	}
+
 	var verifier string
 	if e = tx.QueryRowContext(ctx, `SELECT verifier FROM key_verifier WHERE id=1`).Scan(&verifier); e != nil || !hmac.Equal([]byte(verifier), []byte(s.ScopedID("activitystore-key-verifier"))) {
 		return errors.New("activitystore: identity key does not match database")
@@ -1937,6 +1961,16 @@ func (s *Store) apply(ctx context.Context, b Batch, verifiedAppend bool) error {
 			}
 		}
 	}
+	for _, v := range b.Observations {
+		if model := modelName(v.PrimaryModel); v.Role == "user" && model != "" {
+			if _, e = tx.ExecContext(ctx, `INSERT INTO instruction_models(evidence_id,source_id,generation,model) VALUES(?,?,?,?)
+ ON CONFLICT(evidence_id) DO UPDATE SET generation=excluded.generation,model=excluded.model`,
+				v.ID, b.Source.ID, b.Source.Generation, model); e != nil {
+				return errors.New("activitystore: observation model write failed")
+			}
+		}
+	}
+
 	for id := range affected {
 		if e = materializeTurn(ctx, tx, id); e != nil {
 			return e

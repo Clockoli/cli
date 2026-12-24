@@ -320,6 +320,12 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 					}
 				}
 			}
+		case event.Type == "turn_context" && len(committed) > 0 && committed[0]:
+			if event.Payload.TurnID == "" || string(event.Payload.Model) == "" || owner != session.id {
+				return nil
+			}
+			record.Kind, record.TurnID, record.Model = "turn_context", event.Payload.TurnID, string(event.Payload.Model)
+
 		case event.Type == "token_usage_record" && len(committed) > 0 && committed[0]:
 			// Project response identifiers only in the authenticated measurement
 			// pass, never as additional events in the normal counter stream.

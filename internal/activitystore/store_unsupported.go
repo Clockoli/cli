@@ -62,6 +62,7 @@ type Turn struct {
 	Status    string
 }
 type Observation struct {
+	PrimaryModel  string `json:"primary_model,omitempty"`
 	NodeID        string `json:"node_id,omitempty"`
 	CompletedMS   int64  `json:"completed_ms,omitempty"`
 	RequestDigest string // Optional keyed native instruction proof for window reconciliation.
