@@ -10,7 +10,7 @@ import (
 // native evidence IDs explicitly due for classification. Earlier turns in the
 // same logical session are context, never another evaluation case. The caller
 // must supply records and native titles as they were known at asOf.
-func PrepareIncremental(events []Event, records []Record, selected map[string]bool, start, asOf int64, depth int) (Plan, error) {
+func PrepareIncremental(events []Event, records []Record, selected map[string]bool, start, asOf int64, depth int, anchors ...map[string]Event) (Plan, error) {
 	p := Plan{Events: map[string]Event{}, ContextEvents: map[string]Event{}, Withheld: []string{}, WithheldContext: []string{}, Reduced: map[string]Reduction{}}
 	if start >= asOf || depth < 0 || depth > 1000 {
 		return p, errors.New("invalid incremental window or context depth")
@@ -99,10 +99,20 @@ func PrepareIncremental(events []Event, records []Record, selected map[string]bo
 			} else {
 				if current == nil {
 					current = &Session{ID: fmt.Sprint("S", len(sessions)+1), Titles: append([]string(nil), e.Titles...), Context: []Turn{}}
-					for _, h := range history {
+					addContext := func(h Event) {
 						id := fmt.Sprint("H", len(p.ContextEvents)+1)
 						current.Context = append(current.Context, Turn{id, h.At, h.Text})
 						p.ContextEvents[id] = h
+					}
+					if len(anchors) > 0 {
+						anchor := anchors[0][e.Evidence]
+						if anchor.At < e.At && anchor.Root == e.Root && anchor.Agent == e.Agent &&
+							(len(history) == 0 || anchor.At < history[0].At) {
+							addContext(anchor)
+						}
+					}
+					for _, h := range history {
+						addContext(h)
 					}
 				}
 				id := fmt.Sprint("Q", len(p.Events)+1)

@@ -54,7 +54,7 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
  SELECT 1 FROM source_sessions s JOIN instruction_spans i ON s.source_id=i.source_id
  WHERE s.source_id=? AND s.session_id=? AND s.status='completed' AND s.ended_ms=?
  AND i.generation=? AND i.start_ms>=s.started_ms AND i.end_ms<=s.ended_ms
- AND i.end_ms>i.start_ms AND i.usage_id IS NULL AND i.evidence_id IN (SELECT value FROM json_each(?)))`,
+ AND i.end_ms>i.start_ms AND i.basis<>'background-tool' AND i.usage_id IS NULL AND i.evidence_id IN (SELECT value FROM json_each(?)))`,
 				id, v.Session, v.ClosedMS, generation, string(deps)).Scan(&local); err != nil {
 				return err
 			}
@@ -94,7 +94,7 @@ const hermesSessions = `SELECT u.id,u.session_id,coalesce(p.snapshot_ms,p.closed
  EXISTS(SELECT 1 FROM source_sessions ss JOIN instruction_spans i ON ss.source_id=i.source_id
  WHERE ss.source_id=u.source_id AND ss.session_id=u.session_id AND ss.status='completed' AND ss.ended_ms=p.closed_ms
  AND i.generation=p.generation AND i.start_ms>=ss.started_ms AND i.end_ms<=ss.ended_ms
- AND i.end_ms>i.start_ms AND i.usage_id IS NULL AND i.evidence_id IN (SELECT value FROM json_each(p.evidence)))
+ AND i.end_ms>i.start_ms AND i.basis<>'background-tool' AND i.usage_id IS NULL AND i.evidence_id IN (SELECT value FROM json_each(p.evidence)))
  FROM hermes_session_proofs p JOIN usage_events u ON u.id=p.usage_id
  JOIN sources s ON s.source_id=u.source_id AND s.generation=p.generation AND s.harness='hermes' AND s.status='complete'
  WHERE u.scope_kind='session' AND u.semantics='cumulative'

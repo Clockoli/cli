@@ -158,6 +158,7 @@ func previewChatClassification(ctx context.Context, store *activitystore.Store, 
 	}
 	result.CandidateTasks = len(point.Keys)
 	selected := map[string]bool{}
+	var reviewAnchor map[string]d.Event
 	if store != nil {
 		flags, err := automaticSyncScopeForWindow(transport, activityWindow{Start: start, End: end})
 		if err != nil {
@@ -173,7 +174,7 @@ func previewChatClassification(ctx context.Context, store *activitystore.Store, 
 		if err != nil {
 			return result, err
 		}
-		selected = caseSelection.Selected
+		selected, reviewAnchor = caseSelection.Selected, caseSelection.ReviewAnchor
 		result.New, result.Reviewed, result.Reused, result.Deferred = caseSelection.New, caseSelection.Reviewed, caseSelection.Reused, caseSelection.Deferred
 	} else {
 		for _, e := range ordered {
@@ -187,7 +188,7 @@ func previewChatClassification(ctx context.Context, store *activitystore.Store, 
 	if len(selected) == 0 {
 		return result, nil
 	}
-	plan, err := d.PrepareIncremental(ordered, records, selected, start.UnixMilli(), end.UnixMilli(), 2)
+	plan, err := d.PrepareIncremental(ordered, records, selected, start.UnixMilli(), end.UnixMilli(), 2, reviewAnchor)
 	if err != nil {
 		return result, err
 	}

@@ -52,14 +52,12 @@ func strategyReviewWords(text string) []string {
 }
 
 type strategyReviewAnchor struct {
-	task      string
-	at        int64
-	followups int
+	task  string
+	event d.Event
 }
 
 // A short continuation can be considered against the last unambiguous task
-// anchor in the same native conversation, for at most two context windows
-// within a four-hour work block. A different or ambiguous direct subject
+// anchor in the same native conversation within a four-hour work block. A different or ambiguous direct subject
 // replaces the anchor. Inherited candidates never extend the lifetime.
 func (a *strategyReviewAnchor) observe(e d.Event, phrases map[string]string, depth int64) map[string]bool {
 	if e.Unsafe {
@@ -77,7 +75,7 @@ func (a *strategyReviewAnchor) observe(e d.Event, phrases map[string]string, dep
 		}
 	}
 	if len(direct) != 0 {
-		*a = strategyReviewAnchor{at: e.At}
+		*a = strategyReviewAnchor{event: e}
 		if len(direct) == 1 {
 			for id := range direct {
 				a.task = id
@@ -85,11 +83,10 @@ func (a *strategyReviewAnchor) observe(e d.Event, phrases map[string]string, dep
 		}
 		return direct
 	}
-	a.followups++
 	if len(words) == 0 || len(words) > 24 || len(e.Text) > 512 {
 		*a = strategyReviewAnchor{}
 	}
-	if a.task != "" && int64(a.followups) <= 2*min(depth, 4) && e.At-a.at <= (4*time.Hour).Milliseconds() {
+	if a.task != "" && depth > 0 && e.At-a.event.At <= (4*time.Hour).Milliseconds() {
 		return map[string]bool{a.task: true}
 	}
 	return nil

@@ -207,13 +207,70 @@ type CodexResponse struct {
 }
 
 type InstructionSpan struct {
-	Dependencies            []string // indivisible turn, checked against live links on each read
-	InitialOrdinal          int64
-	Interrupted             bool
-	Proof                   *HermesProof
-	Responses               []CodexResponse
-	Evidence, Basis         string
-	Start, End, First, Last int64
+	Dependencies             []string // indivisible turn, checked against live links on each read
+	InitialOrdinal           int64
+	Interrupted              bool
+	Proof                    *HermesProof
+	Responses                []CodexResponse
+	Evidence, Basis, Process string
+	Start, End, First, Last  int64
+}
+
+// Background observations survive retention of Hermes terminal receipts while
+// the current verified launch and owner still exist in the source.
+func (s *Store) reconcileHermesProcesses(ctx context.Context, tx *sql.Tx, source string, generation int64, requests map[string]string, spans []InstructionSpan) error {
+	keep := map[string]InstructionSpan{}
+	for _, span := range spans {
+		if span.Process == "" {
+			continue
+		}
+		if span.Basis != "background-tool" || span.Proof != nil || !digest(span.Process) || requests[span.Evidence] == "" {
+			return ErrConflict
+		}
+		keep[span.Process] = span
+	}
+	for ev := range requests {
+		rows, err := tx.QueryContext(ctx, "SELECT operation_id FROM instruction_spans WHERE source_id=? AND evidence_id=? AND basis='background-tool'", source, ev)
+		if err != nil {
+			return err
+		}
+		var removed []string
+		for rows.Next() {
+			var op string
+			if err := rows.Scan(&op); err != nil {
+				rows.Close()
+				return err
+			}
+			if keep[op].Evidence != ev {
+				removed = append(removed, op)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, op := range removed {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND operation_id=?", source, op); err != nil {
+				return err
+			}
+		}
+	}
+	for op, span := range keep {
+		if span.Start <= 0 || span.End <= span.Start {
+			if _, err := tx.ExecContext(ctx, "UPDATE instruction_spans SET generation=? WHERE source_id=? AND operation_id=? AND evidence_id=? AND basis='background-tool'", generation, source, op, span.Evidence); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans VALUES(?,?,?,?,?,?,?,0,0,NULL)
+ ON CONFLICT(source_id,operation_id) DO UPDATE SET generation=excluded.generation
+ WHERE instruction_spans.evidence_id=excluded.evidence_id AND instruction_spans.basis='background-tool'`,
+			source, generation, span.Evidence, op, span.Start, span.End, span.Basis); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated ...string) error {
@@ -255,8 +312,11 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		if harness != "hermes" {
 			return ErrConflict
 		}
+		if e = s.reconcileHermesProcesses(ctx, tx, id, cursor.Generation, requests, spans); e != nil {
+			return e
+		}
 		for ev := range requests {
-			if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND evidence_id=?", id, ev); e != nil {
+			if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND evidence_id=? AND basis<>'background-tool'", id, ev); e != nil {
 				return e
 			}
 		}
@@ -264,6 +324,9 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		return e
 	}
 	for _, v := range spans {
+		if v.Process != "" && v.Basis == "background-tool" && requests != nil {
+			continue // Reconciled separately with a stable process identity.
+		}
 		if requests != nil && requests[v.Evidence] == "" || !digest(v.Evidence) || v.Start <= 0 || v.End < v.Start {
 			return ErrConflict
 		}

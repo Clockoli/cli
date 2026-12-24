@@ -164,7 +164,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		}
 	}
 	if len(recovered) > 0 {
-		plan, e := d.PrepareIncremental(events, records, recovered, windowStart.UnixMilli(), asOf.UnixMilli(), depth)
+		plan, e := d.PrepareIncremental(events, records, recovered, windowStart.UnixMilli(), asOf.UnixMilli(), depth, selection.ReviewAnchor)
 		if e != nil {
 			return summary, e
 		}
@@ -185,7 +185,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 	if len(pending) == 0 {
 		return summary, nil
 	}
-	plan, err := d.PrepareIncremental(events, records, pending, windowStart.UnixMilli(), asOf.UnixMilli(), depth)
+	plan, err := d.PrepareIncremental(events, records, pending, windowStart.UnixMilli(), asOf.UnixMilli(), depth, selection.ReviewAnchor)
 	if err != nil {
 		return summary, err
 	}
@@ -230,7 +230,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		for evidence := range results {
 			pending[evidence] = true
 		}
-		plan, err = d.PrepareIncremental(events, records, pending, windowStart.UnixMilli(), asOf.UnixMilli(), depth)
+		plan, err = d.PrepareIncremental(events, records, pending, windowStart.UnixMilli(), asOf.UnixMilli(), depth, selection.ReviewAnchor)
 		if err != nil {
 			return summary, err
 		}

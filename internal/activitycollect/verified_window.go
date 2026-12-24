@@ -26,7 +26,7 @@ func windowVersion(ctx context.Context, store *activitystore.Store, source ai.Lo
 	parts := []string{id, c.SourceIdentity, c.Fingerprint, strconv.FormatInt(c.Generation, 10)}
 	if source.Harness == "hermes" {
 		// Revalidate native billing coverage once after upgrading the collector.
-		parts = append(parts, "session-usage-v1")
+		parts = append(parts, "session-usage-v1", "background-tool-v1")
 	}
 	for _, suffix := range []string{"", "-wal", "-journal"} {
 		path := source.Path + suffix
@@ -56,6 +56,22 @@ func windowVersion(ctx context.Context, store *activitystore.Store, source ai.Lo
 		sort.Strings(keys)
 		parts = append(parts, keys...)
 		if len(links) > 0 {
+			// The native terminal result can appear without a SQLite change.
+			processes := filepath.Join(filepath.Dir(source.Path), "logs", "process-results")
+			entries, err := os.ReadDir(processes)
+			if err != nil && !os.IsNotExist(err) || len(entries) > 128 {
+				return ""
+			}
+			for _, entry := range entries {
+				if !strings.HasPrefix(entry.Name(), "proc_") || !strings.HasSuffix(entry.Name(), ".json") || !entry.Type().IsRegular() {
+					continue
+				}
+				version, ok := fileVersion(store, filepath.Join(processes, entry.Name()))
+				if !ok {
+					return ""
+				}
+				parts = append(parts, entry.Name(), version)
+			}
 			// Delegation duration can appear independently of SQLite. Check only
 			// shallow file metadata, never the contents of unrelated transcripts.
 			root := filepath.Dir(source.Path)

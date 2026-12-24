@@ -73,6 +73,12 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 	}
 	var spans []activitystore.InstructionSpan
 	for _, parent := range parents {
+		if parent.Background != "" {
+			spans = append(spans, activitystore.InstructionSpan{Evidence: parent.Evidence, Basis: "background-tool",
+				Process: store.ScopedID("hermes-background-process", id, parent.SessionID, parent.Background),
+				Start:   parent.Start, End: parent.End})
+			continue
+		}
 		basis := "derived-parent"
 		if parent.Partial {
 			basis = "derived-prefix"

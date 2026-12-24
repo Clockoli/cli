@@ -13,6 +13,7 @@ import (
 
 type strategyCaseSelection struct {
 	Selected                        map[string]bool
+	ReviewAnchor                    map[string]d.Event
 	ContextIDs                      map[string]string
 	InstructionDigests              map[string]string
 	Versions                        map[string]int64
@@ -67,6 +68,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		return a.Evidence < b.Evidence
 	})
 	out.Selected = map[string]bool{}
+	out.ReviewAnchor = map[string]d.Event{}
 	out.ContextIDs = map[string]string{}
 	out.InstructionDigests = map[string]string{}
 	out.Versions = map[string]int64{}
@@ -157,6 +159,9 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 					// A wider catalog alone must not resubmit unrelated work.
 					out.Reused++
 					continue
+				}
+				if plausible && anchor.event.Evidence != e.Evidence && anchor.event.Evidence != "" {
+					out.ReviewAnchor[e.Evidence] = anchor.event
 				}
 				due = due || plausible
 			}

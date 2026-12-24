@@ -82,7 +82,7 @@ var (
 	githubTask   = regexp.MustCompile(`^https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/(issues|pull)/[1-9][0-9]*(/changes)?$`)
 	legacyTask   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[1-9][0-9]*-[A-Za-z0-9][A-Za-z0-9_.-]{0,175}$`)
 	modelPattern = regexp.MustCompile(`^(gpt-[0-9]o?|o[134]|claude|gemini|deepseek|grok|qwen[0-9]|llama|mistral)([.-]([0-9]{1,8}|[rv][0-9]{1,2}|opus|sonnet|haiku|mini|nano|flash|lite|turbo|astra|sol|codex|chat|latest|preview|fast|thinking|reasoner|large|small|instruct))*$`)
-	allowedBasis = map[string]bool{"": true, "native-turn": true, "event-turn": true, "derived-worker": true, "derived-parent": true, "derived-prefix": true, "shared-turn": true, "hermes-session": true, "hermes-session-snapshot": true, "native-counter": true, "native-response": true}
+	allowedBasis = map[string]bool{"": true, "native-turn": true, "event-turn": true, "derived-worker": true, "derived-parent": true, "derived-prefix": true, "background-tool": true, "shared-turn": true, "hermes-session": true, "hermes-session-snapshot": true, "native-counter": true, "native-response": true}
 )
 
 func TaskOrder(a, b Task) int {

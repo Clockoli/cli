@@ -118,3 +118,31 @@ func TestStrategyIncrementalNewTaskReconsidersOnlyPlausibleUnrelated(t *testing.
 		}
 	}
 }
+
+func TestStrategyReviewLongContinuationAndIndependentTopic(t *testing.T) {
+	phrases := map[string]string{"export checksum": "first", "release work": "second"}
+	var anchor strategyReviewAnchor
+	at := time.Now().UnixMilli()
+	observe := func(i int, text string, unsafe bool) map[string]bool {
+		return anchor.observe(d.Event{At: at + int64(i)*time.Minute.Milliseconds(), Text: text, Unsafe: unsafe}, phrases, 2)
+	}
+	if !observe(0, "Repair the export checksum", false)["first"] {
+		t.Fatal("missing subject")
+	}
+	for i := 1; i <= 60; i++ {
+		if !observe(i, "Run the next case", false)["first"] {
+			t.Fatalf("lost the subject at follow-up %d", i)
+		}
+	}
+	if !observe(61, "Switch to release work", false)["second"] || observe(62, "Check it again", false)["first"] {
+		t.Fatal("previous task inherited after explicit switch")
+	}
+	if len(observe(63, strings.Repeat("Plan a weekend trip with my family. ", 6), false)) != 0 ||
+		len(observe(64, "What should I book next?", false)) != 0 {
+		t.Fatal("personal subject inherited a previous task")
+	}
+	if !observe(65, "Return to the export checksum", false)["first"] || len(observe(66, "unsafe", true)) != 0 ||
+		len(observe(67, "Try again", false)) != 0 {
+		t.Fatal("an unsafe context boundary carried task evidence")
+	}
+}

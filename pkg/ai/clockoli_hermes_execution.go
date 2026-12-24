@@ -104,6 +104,7 @@ type HermesInterval struct {
 	Usage      *HermesOwnedUsage
 	SessionID  string
 	Evidence   string
+	Background string
 	Start, End int64
 	Partial    bool
 	Related    []string
@@ -117,6 +118,7 @@ func ReadHermesWork(ctx context.Context, path string, start, end time.Time, matc
 }
 func readHermesExecutions(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string, parents *[]HermesInterval, sessions *[]HermesSessionUsage, history io.Reader) ([]HermesExecution, error) {
 	var out []HermesExecution
+	var backgrounds []HermesInterval
 	direct := map[string]map[int64]string{}
 	localOwner := map[string]bool{}
 	seen := map[string]bool{}
@@ -173,6 +175,14 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			}
 			if !restored && len(spans) == 1 && !spans[0].Partial && len(resumed) == 0 {
 				spans[0].Usage = hermesOwnedUsage(ctx, tx, m.SessionID, &m, end)
+			}
+			background, err := hermesBackground(ctx, tx, path, m, end)
+			if err != nil {
+				return err
+			}
+			for _, span := range background {
+				span.Evidence = ev
+				backgrounds = append(backgrounds, span)
 			}
 			for _, span := range append(spans, resumed...) {
 				span.Evidence = ev
@@ -315,6 +325,9 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 	err := streamHermesWindow(ctx, path, start, end, true, func([]LocalHermesDateMessage, []LocalHermesSessionRow) error { return nil }, inspect, returnWork)
 	if err != nil {
 		return nil, err
+	}
+	if parents != nil {
+		*parents = append(*parents, backgrounds...)
 	}
 	// An ambiguous owner is excluded even if two tasks share a goal.
 	children, operations := map[string]int{}, map[string]int{}
