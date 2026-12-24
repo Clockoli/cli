@@ -17,6 +17,7 @@ type strategyIncrementalSummary struct {
 	Awaiting, Withheld, Invalid      int
 	RepairDeferred                   int
 	Resources                        resourceReconciliation
+	Backlog                          strategyBacklogReport
 }
 
 type strategyCountingRunner struct {
@@ -80,6 +81,10 @@ func strategyExecuteIncremental(ctx context.Context, store *activitystore.Store,
 
 func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, scope, model, root string, runner ap.StructuredRunner, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf time.Time, depth int, reviewDelay time.Duration, selection strategyCaseSelection, verify ...func() error) (strategyIncrementalSummary, error) {
 	var summary strategyIncrementalSummary
+	retryAsOf := asOf
+	if selection.retryAsOf != 0 {
+		retryAsOf = time.UnixMilli(selection.retryAsOf)
+	}
 	check := func() error {
 		for _, f := range verify {
 			if err := f(); err != nil {
@@ -196,7 +201,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 			first, known, err := strategyRecoverCase(root, evidence, prior.ContextID, model, cache)
 			if err != nil || !known || first.Owner != d.TechnicalFailure ||
 				first.Invocation.ContextID != prior.PacketContextID ||
-				asOf.Before(time.UnixMilli(first.StartedMS).Add(reviewDelay)) {
+				retryAsOf.Before(time.UnixMilli(first.StartedMS).Add(reviewDelay)) {
 				summary.Deferred++
 				continue
 			}
@@ -247,7 +252,12 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 	results := map[string]strategyIncrementalResult{}
 	counted := &strategyCountingRunner{next: runner}
 	var invocationErr error
-	for _, packet := range plan.Packets {
+	limited := false
+	for i, packet := range plan.Packets {
+		if selection.packetLimit != 0 && i >= selection.packetLimit {
+			limited = true
+			break
+		}
 		// The disk marker precedes transmission. Even if the provider call
 		// fails, later packets are not automatically attempted this pass.
 		if e := check(); e != nil {
@@ -263,7 +273,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 			results[evidence] = result
 		}
 	}
-	if invocationErr != nil {
+	if invocationErr != nil || limited {
 		if len(results) == 0 {
 			return summary, invocationErr
 		}

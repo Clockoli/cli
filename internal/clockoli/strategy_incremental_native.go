@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/attributionopencode"
 	"github.com/Clockoli/cli/internal/attributionsource"
 	d "github.com/Clockoli/cli/internal/strategyd"
 	"github.com/Clockoli/cli/pkg/ai"
@@ -20,7 +21,7 @@ import (
 // strategyAutomaticNative projects the ordinary collector's committed records.
 // The uncollected suffix is outside the attribution pass. A source with
 // unverifiable evidence is deferred independently. Text stays in memory.
-func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, root string, collected collectionReport, selected map[string]bool, windowStart, asOf time.Time) ([]d.Event, map[string]committedMatchingInput, int, error) {
+func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, root string, collected collectionReport, selected map[string]bool, windowStart, asOf time.Time, only ...map[string]bool) ([]d.Event, map[string]committedMatchingInput, int, error) {
 	prefixes := map[string]committedMatchingInput{}
 	allowed, deferred, err := automaticCollectMatchingInputs(ctx, root, collected, selected, prefixes)
 	if err != nil {
@@ -40,7 +41,7 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 	}
 	var sources []ai.LocalActivitySource
 	for k, input := range prefixes {
-		if priorities[input.id] != 0 {
+		if priorities[input.id] != 0 && (len(only) == 0 || only[0][input.id]) {
 			agent, path, _ := strings.Cut(k, "\x00")
 			sources = append(sources, ai.LocalActivitySource{Harness: agent, Type: "jsonl", Path: path})
 		}
@@ -106,7 +107,33 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 		}
 		events = append(events, more...)
 	}
+	if selected["opencode"] {
+		openCodeCtx, stop := context.WithTimeout(ctx, automaticSourceMapDeadline)
+		defer stop()
+		openCode, e := ai.LocalOpenCodeSQLiteSources(ctx)
+		if e != nil {
+			deferred++
+		}
+		for _, source := range openCode {
+			if !allowed["opencode\x00"+source.Path] {
+				continue
+			}
+			id, e := store.SourceID("opencode", "sqlite", source.Path)
+			if e != nil || (len(only) != 0 && !only[0][id]) {
+				continue
+			}
+			more, input, e := strategyOpenCodeNative(openCodeCtx, store, source.Path, id, windowStart, projectionStart, asOf)
+			if e != nil {
+				deferred++
+				continue
+			}
+			events = append(events, more...)
+			verified[automaticSourceAlias("opencode", source.Path)] = input
+		}
+	}
 	if selected["hermes"] {
+		hermesCtx, stop := context.WithTimeout(ctx, automaticSourceMapDeadline)
+		defer stop()
 		sources, e := ai.LocalHermesSQLiteSources(ctx)
 		if e != nil {
 			deferred++
@@ -116,15 +143,40 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 			if !allowed["hermes\x00"+source.Path] {
 				continue
 			}
-			batches, _, e := automaticHermesEntries(ctx, source.Path, AttributionRunPreparation{CohortStartUTC: from, CutoffUTC: to}, nil)
+			if len(only) != 0 {
+				id, err := store.SourceID("hermes", "sqlite", source.Path)
+				if err != nil || !only[0][id] {
+					continue
+				}
+			}
+			batches, _, e := automaticHermesEntries(hermesCtx, source.Path, AttributionRunPreparation{CohortStartUTC: from, CutoffUTC: to}, nil)
 			if e != nil {
 				deferred++
 				continue
 			}
 			for _, batch := range batches {
-				more, e := strategyIncrementalEvents(ctx, store, attributionsource.Extraction{}, batch, windowStart, asOf)
+				more, e := strategyIncrementalEvents(hermesCtx, store, attributionsource.Extraction{}, batch, windowStart, asOf)
 				if e != nil {
-					deferred++
+					// The inventory packs independent lineages together.
+					// An incomplete join must not discard all of its siblings.
+					keys := make([]string, 0, len(batch))
+					for key := range batch {
+						keys = append(keys, key)
+					}
+					sort.Strings(keys)
+					for _, key := range keys {
+						if hermesCtx.Err() != nil {
+							deferred++
+							break
+						}
+						one := map[string]attributionsource.Entry{key: batch[key]}
+						projected, err := strategyIncrementalEvents(hermesCtx, store, attributionsource.Extraction{}, one, windowStart, asOf)
+						if err != nil {
+							deferred++
+							continue
+						}
+						events = append(events, projected...)
+					}
 					continue
 				}
 				events = append(events, more...)
@@ -155,6 +207,41 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 		}
 	}
 	return accepted, verified, deferred + len(conflicting), nil
+}
+
+func strategyOpenCodeNative(ctx context.Context, store *activitystore.Store, path, id string, start, contextStart, end time.Time) ([]d.Event, committedMatchingInput, error) {
+	cursor, found, err := store.Cursor(ctx, id)
+	if err != nil || !found || cursor.Status != "complete" {
+		return nil, committedMatchingInput{}, changedMatchingSource{id}
+	}
+	snapshot, err := attributionopencode.ReadRange(ctx, path, contextStart, end)
+	if err != nil {
+		return nil, committedMatchingInput{}, err
+	}
+	result := retrospective{store: store, contextLo: contextStart, start: start, end: end, cleanEvaluatedIDs: true}
+	for _, user := range snapshot.Users {
+		at, err := time.Parse(time.RFC3339Nano, user.Timestamp)
+		if err != nil {
+			return nil, committedMatchingInput{}, err
+		}
+		key := store.ScopedID("opencode-message", id, user.SessionID, user.MessageID)
+		e := d.Event{Agent: "opencode", Root: user.SessionID, Session: user.SessionID, Source: id,
+			Evidence: store.ScopedID("observation", id, key), At: at.UnixMilli(), Ordinal: user.Ordinal, Text: user.Text}
+		if err := result.add(ctx, e, false); err != nil {
+			return nil, committedMatchingInput{}, err
+		}
+	}
+	fingerprint := snapshot.Fingerprint
+	input := committedMatchingInput{agent: "opencode", path: path, id: id, cursor: cursor,
+		verify: func(ctx context.Context) error {
+			current, err := attributionopencode.ReadRange(ctx, path, contextStart, end)
+			if err != nil || attributionopencode.Verify(fingerprint, current) != nil {
+				return changedMatchingSource{id}
+			}
+			return nil
+		},
+	}
+	return result.events, input, nil
 }
 
 func recentCommittedSources(ctx context.Context, root string, from, to time.Time) (map[string]int64, error) {
@@ -196,7 +283,11 @@ func verifyCommittedInputs(ctx context.Context, store *activitystore.Store, inpu
 		if !found || current != input.cursor {
 			return changedMatchingSource{id: input.id}
 		}
-		if err := input.prefix.Verify(ctx); err != nil {
+		verify := input.verify
+		if verify == nil {
+			verify = input.prefix.Verify
+		}
+		if err := verify(ctx); err != nil {
 			if errors.Is(err, ai.ErrCommittedJSONLChanged) {
 				return changedMatchingSource{id: input.id}
 			}

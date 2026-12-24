@@ -874,6 +874,7 @@ type committedMatchingInput struct {
 	id          string
 	cursor      activitystore.CursorState
 	prefix      *ai.CommittedJSONL
+	verify      func(context.Context) error
 }
 
 func automaticCollectMatchingInputs(ctx context.Context, root string, report collectionReport, selected map[string]bool, prefixes map[string]committedMatchingInput, only ...string) (map[string]bool, int, error) {

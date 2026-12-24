@@ -66,7 +66,10 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 	if err != nil {
 		return summary, deferred, err
 	}
-	if generic != nil && generic.authorized(p) {
+	if generic != nil && !generic.authorized(p) {
+		generic = nil
+	}
+	if generic != nil {
 		more, extra, e := strategyGenericEvents(ctx, store, generic, start, asOf.UTC())
 		deferred += extra
 		if e != nil {
@@ -106,6 +109,21 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 		}
 		events = safeEvents
 		deferred++
+	}
+	if len(receiptOnly) == 0 || !receiptOnly[0] {
+		history, historyErr := strategyHistoricalPass(ctx, store, scopeID, model, root, collected, selected, generic,
+			records, tasks, start, asOf.UTC(), depth, reviewDelay, runner, err != nil)
+		summary.Backlog = history.Backlog
+		summary.Cases += history.Cases
+		summary.Calls += history.Calls
+		summary.Packets += history.Packets
+		summary.Published += history.Published
+		summary.Withheld += history.Withheld
+		summary.Invalid += history.Invalid
+		summary.RepairDeferred += history.RepairDeferred
+		if historyErr != nil && summary.Backlog.Reason == "" {
+			summary.Backlog.Reason = "historical_pass_deferred"
+		}
 	}
 	// Reconciliation reads committed links and native prefixes. A failed
 	// provider attempt must not withhold already confirmed resources.
@@ -216,6 +234,15 @@ func reconcileBackgroundHermesUsage(ctx context.Context, store *activitystore.St
 		}
 	}
 	return resourceReconciliation{}
+}
+
+func reconcilePublishedHistoricalHermes(ctx context.Context, root string, window activityWindow) resourceReconciliation {
+	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "hermes_usage_ledger_unavailable"}
+	}
+	defer store.Close()
+	return refreshCommittedHermesUsage(ctx, store, root, window)
 }
 
 func refreshCommittedHermesUsage(ctx context.Context, store *activitystore.Store, root string, window activityWindow) (result resourceReconciliation) {

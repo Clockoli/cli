@@ -134,7 +134,7 @@ func strategyRepairAfterUpgrade(d *dailyRun, report collectionReport, diag io.Wr
 
 // strategyBackgroundMatch is the ordinary semantic pass of the scheduler.
 // Native collection, consent, lock, bridge and calendar format are unchanged.
-func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockolitime.TransportSnapshot, root string, report collectionReport, selected map[string]bool, deferred int, generic *genericPass, _ activityWindow, model string, runner ap.StructuredRunner, out, diag io.Writer) int {
+func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockolitime.TransportSnapshot, root string, report collectionReport, selected map[string]bool, deferred int, generic *genericPass, collectionWindow activityWindow, model string, runner ap.StructuredRunner, out, diag io.Writer) int {
 	repo := transport.Repository
 	if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
 		d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
@@ -143,7 +143,16 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 	d.stage("matching")
 	result, extra, err := strategyAutomaticPassWithGeneric(ctx, transport, root, report, selected, generic, time.Now().UTC(), d.contextDepth, d.reviewAfter, model, runner)
 	deferred += extra
+	if result.Backlog.Published > 0 && selected["hermes"] && !collectionWindow.Start.IsZero() {
+		parents := reconcilePublishedHistoricalHermes(ctx, root, collectionWindow)
+		result.Resources.Refreshed += parents.Refreshed
+		result.Resources.Deferred += parents.Deferred
+		if result.Resources.Reason == "" {
+			result.Resources.Reason, result.Resources.Source = parents.Reason, parents.Source
+		}
+	}
 	d.applyResourceReconciliation(result.Resources, diag)
+	d.Backlog = result.Backlog
 	if err == nil {
 		d.EvidenceVersion = receiptReconciliationVersion
 	}
@@ -151,6 +160,15 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 	d.Calls, d.Deferred = &result.Calls, &deferred
 	d.Partial = d.Partial || report.State != "complete" || deferred > 0 || result.Withheld > 0 || result.Invalid > 0 || result.RepairDeferred > 0 || err != nil
 	d.Groups = map[string]dailyMatch{"session": {State: "complete", Cases: result.Cases, Calls: d.Calls, Published: result.Published, Deferred: d.Deferred, Withheld: result.Withheld, Invalid: result.Invalid}}
+	if b := result.Backlog; b.Historical > 0 || b.Recent > 0 || b.Reason != "" {
+		d.Partial = true
+		reason := b.Reason
+		if reason == "" {
+			reason = "collected_observations_awaiting_decision_or_native_proof"
+		}
+		waiting := b.Historical + b.Recent - b.Published
+		d.Groups["backlog"] = dailyMatch{State: "partial", Reason: reason, Published: b.Published, Deferred: &waiting}
+	}
 	if result.RepairDeferred > 0 {
 		d.Groups["ledger"] = dailyMatch{State: "partial", Reason: "confirmed_decision_receipt_replay_deferred", Deferred: &result.RepairDeferred}
 	}

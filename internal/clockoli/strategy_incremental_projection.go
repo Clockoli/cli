@@ -143,6 +143,7 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 			return nil, err
 		}
 		for _, turn := range turns {
+			turn.Source = storedSource
 			turn.Evidence = store.ScopedID("observation", storedSource, turn.Session, "id:"+strconv.FormatInt(turn.Ordinal, 10))
 			if turn.UID != "" {
 				turn.Evidence = store.ScopedID("observation", storedSource, "uid:"+turn.UID, "user", strconv.FormatInt(turn.At, 10))

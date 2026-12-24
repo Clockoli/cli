@@ -21,6 +21,13 @@ type strategyCaseSelection struct {
 	RetryIDs                        map[string]string
 	Repair                          map[string]bool
 	New, Reviewed, Deferred, Reused int
+	packetLimit                     int
+	retryAsOf                       int64
+}
+
+type strategyHistoricalSelection struct {
+	observations map[string]bool
+	now          int64
 }
 
 func (s strategyCaseSelection) attemptID(evidence string) string {
@@ -34,7 +41,7 @@ func (s strategyCaseSelection) attemptID(evidence string) string {
 // digest covers the current native instruction, preceding native user turns,
 // and the authorized catalog known at this processing point. Resource changes
 // and later messages cannot alter an existing case identity.
-func strategySelectCases(ctx context.Context, store *activitystore.Store, scope, model string, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf, depth, reviewDelayMS int64) (strategyCaseSelection, error) {
+func strategySelectCases(ctx context.Context, store *activitystore.Store, scope, model string, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf, depth, reviewDelayMS int64, historical ...strategyHistoricalSelection) (strategyCaseSelection, error) {
 	var out strategyCaseSelection
 	if windowStart >= asOf || depth < 0 || depth > 1000 || reviewDelayMS < 0 {
 		return out, errors.New("invalid incremental selection")
@@ -75,6 +82,11 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 	out.Prior = map[string]activitystore.ReconciliationCaseSnapshot{}
 	out.RetryIDs = map[string]string{}
 	out.Repair = map[string]bool{}
+	reviewAt := asOf
+	if len(historical) > 0 {
+		reviewAt = historical[0].now
+		out.retryAsOf = reviewAt
+	}
 	type session struct{ agent, root string }
 	history := map[session][]d.Event{}
 	reviewHistory := map[session]strategyReviewAnchor{}
@@ -105,6 +117,9 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 			if int64(len(history[k])) > depth {
 				history[k] = history[k][len(history[k])-int(depth):]
 			}
+		}
+		if len(historical) != 0 && !historical[0].observations[e.Evidence] {
+			continue
 		}
 		prior, found, err := store.ReadReconciliationCaseSnapshot(ctx, scope, e.Evidence, "strategy-d", model, "session-d")
 		if err != nil {
@@ -142,7 +157,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		case prior.ContextID == contextID:
 			out.Reused++
 		default:
-			due := asOf-e.At >= reviewDelayMS
+			due := reviewAt-e.At >= reviewDelayMS
 			if prior.State == "unrelated" && len(activeTasks) > 0 {
 				previous, err := store.ReconciliationCaseCandidates(ctx, scope, e.Evidence, "strategy-d", model, "session-d", prior.Version)
 				if err != nil {

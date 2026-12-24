@@ -54,6 +54,7 @@ type dailyRun struct {
 	Withheld        int                    `json:"withheld,omitempty"`
 	ResponsesReady  bool                   `json:"codex_refresh_complete"`
 	Resources       resourceReconciliation `json:"resources,omitempty"`
+	Backlog         strategyBacklogReport  `json:"observation_backlog,omitempty"`
 	Reason          string                 `json:"reason,omitempty"`
 	Calls           *int                   `json:"provider_calls"`
 	Cases           int                    `json:"provider_cases"`
