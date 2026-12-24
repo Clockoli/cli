@@ -830,6 +830,9 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 				links[ev] = s.ScopedID("prior", "session")
 			}
 			span := InstructionSpan{Evidence: d.EvidenceID, Start: 101, End: 200, Basis: "derived-parent"}
+			if mode == "mixed" {
+				span.Model = "gpt-6-sol"
+			}
 			if mode == "allocated" {
 				span.Proof = proof
 			}
@@ -844,6 +847,7 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 				if e := s.SaveWindowSpans(ctx, source, c, []InstructionSpan{span}, links, v); e != nil {
 					t.Fatal(e)
 				}
+				span.Model = "" // A later resource pass may no longer have the rotated log.
 			}
 			if mode == "lost-span" {
 				exec("DELETE FROM instruction_spans")
@@ -866,7 +870,7 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			if mode == "mixed" {
 				if b == nil || b.Total.TokenEvents != 1 || b.Total.SessionUsage != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil ||
 					len(b.Total.Models) != 2 || *b.Total.Models["gpt-6-sol"].Tokens != 8 || *b.Total.Models["gpt-6.2-sol"].Tokens != 20 ||
-					*a.Total.Duration != 99 || a.Total.Requests != 1 {
+					*a.Total.Duration != 99 || a.Total.Requests != 1 || *a.Total.Models["gpt-6-sol"].Duration != 99 {
 					t.Fatalf("mixed session accounting: %+v", b)
 				}
 				work, err := s.GitPublicationWork(ctx, p.ScopeID, 1000)

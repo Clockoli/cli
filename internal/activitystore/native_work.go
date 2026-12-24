@@ -310,6 +310,12 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		}
 	}
 	// One verified pass covers all current links for this source.
+	type hermesSpanKey struct {
+		evidence string
+		start    int64
+		end      int64
+	}
+	var priorHermesModels map[hermesSpanKey]string
 	if requests != nil {
 		if harness != "hermes" {
 			return ErrConflict
@@ -317,6 +323,28 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 		if e = s.reconcileHermesProcesses(ctx, tx, id, cursor.Generation, requests, spans); e != nil {
 			return e
 		}
+		// Rotated native logs need not remain available after a model has
+		// been verified. Keep it only for the same complete, unchanged span.
+		priorHermesModels = map[hermesSpanKey]string{}
+		rows, err := tx.QueryContext(ctx, `SELECT evidence_id,start_ms,end_ms,model FROM instruction_spans
+ WHERE source_id=? AND generation=? AND basis='derived-parent' AND model IS NOT NULL`, id, cursor.Generation)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var k hermesSpanKey
+			var model string
+			if err := rows.Scan(&k.evidence, &k.start, &k.end, &model); err != nil {
+				rows.Close()
+				return err
+			}
+			priorHermesModels[k] = model
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
 		for ev := range requests {
 			if _, e = tx.ExecContext(ctx, "DELETE FROM instruction_spans WHERE source_id=? AND evidence_id=? AND basis<>'background-tool'", id, ev); e != nil {
 				return e
@@ -355,10 +383,14 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 				return e
 			}
 		}
+		model := modelName(v.Model)
+		if model == "" && v.Basis == "derived-parent" {
+			model = priorHermesModels[hermesSpanKey{v.Evidence, v.Start, v.End}]
+		}
 		r, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans(source_id,generation,evidence_id,operation_id,start_ms,end_ms,basis,first_offset,last_offset,usage_id,model)
  SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(
   SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user' AND timestamp_ms<=?)`,
-			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, nullID(usage), nullID(modelName(v.Model)), v.Evidence, id, v.End)
+			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, nullID(usage), nullID(model), v.Evidence, id, v.End)
 		if err != nil {
 			return err
 		}

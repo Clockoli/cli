@@ -110,6 +110,7 @@ type HermesInterval struct {
 	Partial    bool
 	Related    []string
 	receipt    bool
+	logTurn    bool
 }
 
 func ReadHermesWork(ctx context.Context, path string, start, end time.Time, match func(LocalHermesDateMessage) string) ([]HermesExecution, []HermesInterval, error) {
@@ -165,6 +166,10 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			spans, e := hermesParent(ctx, tx, m, end, owned)
 			if e != nil {
 				return e
+			}
+			if !restored && !m.DisplayKind.Valid && len(spans) == 1 && !spans[0].Partial &&
+				!spans[0].receipt && spans[0].Start == m.Timestamp.UnixMilli() {
+				spans[0].logTurn = true
 			}
 			additional, resumed, err := compressedHermesWork(ctx, tx, path, m, ev, end, ops)
 			if err != nil {
@@ -328,6 +333,7 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 		return nil, err
 	}
 	if parents != nil {
+		applyHermesTurnModels(ctx, path, *parents)
 		*parents = append(*parents, backgrounds...)
 	}
 	// An ambiguous owner is excluded even if two tasks share a goal.
