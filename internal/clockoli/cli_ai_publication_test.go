@@ -258,3 +258,45 @@ func TestGitAIInvalidMeasurementDoesNotBlockIndependentRequests(t *testing.T) {
 		t.Fatalf("wrong measures: %+v %v", report.Analytics.Totals, err)
 	}
 }
+
+func TestPrimaryModelFromMainResponsesRequiresOneConsistentOperation(t *testing.T) {
+	const key = "request"
+	start := int64(1000)
+	operation := agentrecord.Measurement{Kind: "operation", Basis: "native-turn", StartMS: &start, AtMS: 2200, Requests: []string{key}}
+	response := agentrecord.Measurement{Kind: "usage", Basis: "native-response", Model: "custom/Model-1", AtMS: 2200, Requests: []string{key}}
+	tests := []struct {
+		name   string
+		modify func(*agentrecord.Record)
+		want   string
+	}{
+		{"codex main response", func(*agentrecord.Record) {}, "custom/Model-1"},
+		{"claude main response", func(r *agentrecord.Record) {
+			r.Agent = "claude"
+			r.Measurements[0].Basis = "event-turn"
+			r.Measurements[1].Basis = "event-turn"
+		}, "custom/Model-1"},
+		{"fallback", func(r *agentrecord.Record) {
+			second := response
+			second.Model = "other"
+			r.Measurements = append(r.Measurements, second)
+		}, ""},
+		{"delegated execution", func(r *agentrecord.Record) {
+			second := operation
+			second.Basis = "derived-worker"
+			r.Measurements = append(r.Measurements, second)
+		}, ""},
+		{"without native boundaries", func(r *agentrecord.Record) { r.Measurements[0].StartMS = nil }, ""},
+		{"outside the interval", func(r *agentrecord.Record) { r.Measurements[1].AtMS = 2400 }, ""},
+		{"shared response", func(r *agentrecord.Record) { r.Measurements[1].Requests = []string{key, "other"} }, ""},
+		{"fallback aggregate", func(r *agentrecord.Record) { r.Measurements[1].Basis = "native-counter" }, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := agentrecord.Record{SourceKey: key, Agent: "codex", Measurements: []agentrecord.Measurement{operation, response}}
+			tc.modify(&r)
+			if got := primaryModelFromMainResponses(r); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

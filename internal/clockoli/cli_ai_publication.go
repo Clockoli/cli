@@ -584,6 +584,9 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 	all := make([]agentrecord.Record, 0, len(records))
 	dirtyDays := map[string]bool{}
 	for key, r := range records {
+		if r.PrimaryModel == "" {
+			r.PrimaryModel = primaryModelFromMainResponses(r)
+		}
 		slices.SortFunc(r.Measurements, func(a, b agentrecord.Measurement) int { return strings.Compare(a.Key, b.Key) })
 		old, exists := previous[key]
 		if !exists {
@@ -665,6 +668,52 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 		}
 	}
 	return changes, nil
+}
+
+// The publisher can recover context from verified main-agent receipts even
+// when the original journal is no longer retained. Use one closed, directly
+// owned operation with an internally consistent response set.
+func primaryModelFromMainResponses(r agentrecord.Record) string {
+	var operationBasis, responseBasis string
+	switch r.Agent {
+	case "codex":
+		operationBasis, responseBasis = "native-turn", "native-response"
+	case "claude":
+		operationBasis, responseBasis = "event-turn", "event-turn"
+	default:
+		return ""
+	}
+	var operation *agentrecord.Measurement
+	var responses []agentrecord.Measurement
+	for i := range r.Measurements {
+		m := &r.Measurements[i]
+		switch m.Kind {
+		case "operation":
+			if operation != nil || len(m.Requests) != 1 || m.Requests[0] != r.SourceKey || m.StartMS == nil ||
+				m.Basis != operationBasis && !(r.Agent == "codex" && m.Basis == "event-turn") {
+				return ""
+			}
+			operation = m
+		case "usage":
+			if len(m.Requests) != 1 || m.Requests[0] != r.SourceKey || m.Basis != responseBasis || !agentrecord.ValidModel(m.Model) {
+				return ""
+			}
+			responses = append(responses, *m)
+		}
+	}
+	if operation == nil || len(responses) == 0 {
+		return ""
+	}
+	model := responses[0].Model
+	if operation.Model != "" && operation.Model != model {
+		return ""
+	}
+	for _, response := range responses {
+		if response.AtMS < *operation.StartMS || response.AtMS > operation.AtMS || response.Model != model {
+			return ""
+		}
+	}
+	return model
 }
 
 func aiTaskStillConfirmed(p aiProjection, key string, task agentrecord.Task) bool {

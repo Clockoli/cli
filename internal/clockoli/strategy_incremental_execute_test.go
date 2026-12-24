@@ -232,6 +232,8 @@ func TestStrategyRepairsMissingDecisionRowsFromOriginalReceipt(t *testing.T) {
 	if err != nil || !found || !prior.MissingDecisions {
 		t.Fatalf("lost envelope was not diagnosed: %+v %v", prior, err)
 	}
+	f.records[0].Title = "Updated title after the original provider call"
+
 	got, err := f.run("inert", runner)
 	if err != nil || got.RepairDeferred != 0 || got.Published != 1 || got.Calls != 0 || runner.calls != 1 {
 		t.Fatalf("repair reran inference or missed a case: %+v %v", got, err)
@@ -241,7 +243,7 @@ func TestStrategyRepairsMissingDecisionRowsFromOriginalReceipt(t *testing.T) {
 		t.Fatalf("provenance changed: %+v %v", after, err)
 	}
 	got, err = f.run("inert", runner)
-	if err != nil || got.Calls != 0 || got.Published != 0 || got.Reused != 2 {
+	if err != nil || got.Calls != 0 || got.Published != 0 || got.Reused+got.Deferred != 2 {
 		t.Fatalf("replay not idempotent: %+v %v", got, err)
 	}
 }

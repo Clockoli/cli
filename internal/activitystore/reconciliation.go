@@ -170,6 +170,49 @@ func (s *Store) ReconciliationCaseCandidates(ctx context.Context, scope, evidenc
 	return tasks, nil
 }
 
+// PacketRepairCandidates recovers a missing candidate list from another
+// complete, non-retired case validated against the same provider packet.
+func (s *Store) PacketRepairCandidates(ctx context.Context, scope, evidence, packet, model string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `WITH siblings AS (
+ SELECT p.evidence_id,p.candidate_set_id,p.row_count
+ FROM reconciliation_publications p JOIN reconciliation_publications target
+ ON p.scope_id=target.scope_id AND p.context_id=target.context_id AND p.model_id=target.model_id
+ AND p.algorithm_version=target.algorithm_version AND p.prompt_version=target.prompt_version
+ AND p.row_count=target.row_count
+ WHERE target.scope_id=?1 AND target.evidence_id=?2 AND target.context_id=?3 AND target.model_id=?4
+ AND target.algorithm_version='strategy-d' AND target.prompt_version='session-d'
+ AND target.retired=0 AND target.row_count>0 AND p.retired=0 AND p.evidence_id<>target.evidence_id
+ ), candidates AS (
+ SELECT p.evidence_id,p.row_count,d.task_id FROM siblings p JOIN reconciliation_decisions d
+ ON d.evidence_id=p.evidence_id AND d.candidate_set_id=p.candidate_set_id
+ WHERE d.scope_id=?1 AND d.context_id=?3 AND d.model_id=?4 AND d.algorithm_version='strategy-d' AND d.prompt_version='session-d'
+ ), complete AS (
+ SELECT evidence_id FROM candidates GROUP BY evidence_id HAVING count(DISTINCT task_id)=max(row_count)
+ )
+ SELECT DISTINCT c.task_id,c.row_count FROM candidates c JOIN complete k ON k.evidence_id=c.evidence_id ORDER BY c.task_id`,
+		scope, evidence, packet, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	var expected int
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id, &expected); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) != expected {
+		return nil, ErrConflict
+	}
+	return ids, nil
+}
+
 // ListCurrentReconciliationPublications returns all versioned publications for
 // live evidence owned by the exact complete source and complete time scope.
 // It reads in a single snapshot, pages by evidence ID, and fails (without a

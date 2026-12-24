@@ -3,6 +3,7 @@ package clockoli
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
@@ -26,6 +27,39 @@ type strategyCountingRunner struct {
 func (r *strategyCountingRunner) RunStructured(ctx context.Context, request ap.BatchRequest, schema []byte) (ap.StructuredResult, error) {
 	r.calls++
 	return r.next.RunStructured(ctx, request, schema)
+}
+
+// Candidate aliases are assigned in canonical key order. Complete siblings
+// from an identical saved packet preserve that ordering even after the
+// reporting catalog has changed. Publication still checks current authorization.
+func strategyPacketRepairPlan(ctx context.Context, store *activitystore.Store, scope, model string, event d.Event, prior activitystore.ReconciliationCaseSnapshot, instruction string, taskIDs map[string]string) (d.Plan, error) {
+	if event.Unsafe || instruction == "" || prior.InstructionDigest != instruction {
+		return d.Plan{}, nil
+	}
+	ids, err := store.PacketRepairCandidates(ctx, scope, event.Evidence, prior.PacketContextID, model)
+	if err != nil || len(ids) == 0 {
+		return d.Plan{}, err
+	}
+	var keys []string
+	mapped := map[string]bool{}
+	for key, id := range taskIDs {
+		if !slices.Contains(ids, id) {
+			continue
+		}
+		if mapped[id] {
+			return d.Plan{}, activitystore.ErrConflict
+		}
+		mapped[id] = true
+		keys = append(keys, key)
+	}
+	if len(keys) != len(ids) {
+		return d.Plan{}, activitystore.ErrConflict
+	}
+	slices.Sort(keys)
+	return d.Plan{
+		Keys: keys, Events: map[string]d.Event{"Q1": event},
+		Packets: []d.Packet{{Sessions: []d.Session{{Evaluate: []d.Turn{{ID: "Q1"}}}}}},
+	}, nil
 }
 
 func strategySelectionSubset(all strategyCaseSelection, chosen map[string]bool) strategyCaseSelection {
@@ -73,40 +107,47 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 			summary.RepairDeferred++
 			continue
 		}
-		repairStart, repairEnd := windowStart, asOf
-		if prior.ContextID != selection.ContextIDs[evidence] {
-			// The receipt predates today's catalog. Reproduce the original,
-			// keyed case identity before interpreting any packet-local T alias.
-			// A time record changed since that point can make this impossible.
-			repairEnd = time.UnixMilli(result.StartedMS)
-			repairStart = repairEnd.Add(windowStart.Sub(asOf))
-			old, ok := repairPoints[result.StartedMS]
-			if !ok {
-				if len(repairPoints) >= 8 {
+		selected := map[string]bool{evidence: true}
+		plan, err := strategyPacketRepairPlan(ctx, store, scope, model, event, prior, selection.InstructionDigests[evidence], taskIDs)
+		if err != nil && !errors.Is(err, activitystore.ErrConflict) {
+			return summary, err
+		}
+		if len(plan.Keys) == 0 {
+			repairStart, repairEnd := windowStart, asOf
+			if prior.ContextID != selection.ContextIDs[evidence] {
+				// The receipt predates today's catalog. Reproduce the original,
+				// keyed case identity before interpreting any packet-local T alias.
+				// A time record changed since that point can make this impossible.
+				repairEnd = time.UnixMilli(result.StartedMS)
+				repairStart = repairEnd.Add(windowStart.Sub(asOf))
+				old, ok := repairPoints[result.StartedMS]
+				if !ok {
+					if len(repairPoints) >= 8 {
+						summary.RepairDeferred++
+						continue
+					}
+					old, err = strategySelectCases(ctx, store, scope, model, events, records, nil, repairStart.UnixMilli(), repairEnd.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+					if err != nil {
+						return summary, err
+					}
+					repairPoints[result.StartedMS] = old
+				}
+				if old.ContextIDs[evidence] != prior.ContextID {
 					summary.RepairDeferred++
 					continue
 				}
-				old, err = strategySelectCases(ctx, store, scope, model, events, records, nil, repairStart.UnixMilli(), repairEnd.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
-				if err != nil {
-					return summary, err
-				}
-				repairPoints[result.StartedMS] = old
 			}
-			if old.ContextIDs[evidence] != prior.ContextID {
+			plan, err = d.PrepareIncremental(events, records, selected, repairStart.UnixMilli(), repairEnd.UnixMilli(), depth)
+			if err != nil {
+				return summary, err
+			}
+			plan, err = plan.IsolateUnsafe()
+			if err != nil || len(plan.Withheld) != 0 || len(plan.Packets) != 1 {
 				summary.RepairDeferred++
 				continue
 			}
 		}
-		selected := map[string]bool{evidence: true}
-		plan, err := d.PrepareIncremental(events, records, selected, repairStart.UnixMilli(), repairEnd.UnixMilli(), depth)
-		if err != nil {
-			return summary, err
-		}
-		plan, err = plan.IsolateUnsafe()
-		if err != nil || len(plan.Withheld) != 0 || len(plan.Packets) != 1 {
-			summary.RepairDeferred++
-			continue
-		}
+
 		if err := check(); err != nil {
 			return summary, err
 		}

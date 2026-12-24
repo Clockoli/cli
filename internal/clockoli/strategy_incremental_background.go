@@ -96,7 +96,7 @@ func (d *dailyRun) applyResourceReconciliation(result resourceReconciliation, di
 	d.Partial = d.Partial || result.Deferred > 0
 }
 
-const receiptReconciliationVersion = 6
+const receiptReconciliationVersion = 7
 
 // Upgrade previously published ledgers on an ordinary collection wake without
 // changing the semantic schedule or sending any new instructions.
