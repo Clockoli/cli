@@ -92,8 +92,18 @@ func localOpenCodeSQLiteSourcesWithStat(ctx context.Context, roots []string, pre
 		if err != nil {
 			return nil, failed
 		}
+		// Capture identity from a handle. On Windows a path-based Stat can
+		// defer loading the file ID until SameFile, after a replacement.
+		probe, err := os.Open(canonicalRoot)
+		if err != nil {
+			return nil, failed
+		}
+		original, statErr := probe.Stat()
+		if err := probe.Close(); statErr != nil || err != nil || !original.IsDir() {
+			return nil, failed
+		}
 		info, err = stat(canonicalRoot)
-		if err != nil || !info.IsDir() {
+		if err != nil || info == nil || !info.IsDir() {
 			return nil, failed
 		}
 		dir, err := os.Open(canonicalRoot)
@@ -101,7 +111,7 @@ func localOpenCodeSQLiteSourcesWithStat(ctx context.Context, roots []string, pre
 			return nil, failed
 		}
 		opened, err := dir.Stat()
-		if err != nil || !os.SameFile(info, opened) || info.Size() != opened.Size() || !info.ModTime().Equal(opened.ModTime()) {
+		if err != nil || !sameOpenCodeFileMetadata(original, opened) || !sameOpenCodeFileMetadata(info, opened) {
 			_ = dir.Close()
 			return nil, failed
 		}
