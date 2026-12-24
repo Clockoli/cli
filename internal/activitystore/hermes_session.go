@@ -66,6 +66,10 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
 			return e
 		}
 	}
+	return writeHermesSessionProofs(ctx, tx, id, generation, requests, sessions)
+}
+
+func writeHermesSessionProofs(ctx context.Context, tx *sql.Tx, id string, generation int64, requests map[string]string, sessions []HermesSessionProof) error {
 	for _, v := range sessions {
 		local := false
 		for _, ev := range v.Evidence {
@@ -108,11 +112,36 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
 		if err != nil {
 			return err
 		}
-		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms,model_counters) VALUES(?,?,?,?,nullif(?,0),?)", usage, generation, v.ClosedMS, string(deps), v.SnapshotMS, string(models)); e != nil {
+		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms,model_counters) VALUES(?,?,?,?,nullif(?,0),?)  ON CONFLICT(usage_id) DO UPDATE SET generation=excluded.generation,closed_ms=excluded.closed_ms,  evidence=excluded.evidence,snapshot_ms=excluded.snapshot_ms,model_counters=excluded.model_counters", usage, generation, v.ClosedMS, string(deps), v.SnapshotMS, string(models)); e != nil {
 			return e
 		}
 	}
 	return nil
+}
+
+// RefreshHermesSessionUsage saves only complete proofs from a verified
+// automatic collection snapshot. Previously verified receipts survive an
+// inconclusive re-read, and are still checked against live ownership on export.
+func (s *Store) RefreshHermesSessionUsage(ctx context.Context, id string, cursor CursorState, requests map[string]string, proofs ...HermesSessionProof) error {
+	if len(proofs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var valid int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM sources WHERE source_id=? AND harness='hermes'
+ AND status='complete' AND generation=? AND source_size=? AND offset=? AND fingerprint=? AND source_identity=?`,
+		id, cursor.Generation, cursor.SourceSize, cursor.Offset, cursor.Fingerprint, cursor.SourceIdentity).Scan(&valid)
+	if err != nil {
+		return ErrConflict
+	}
+	if err := writeHermesSessionProofs(ctx, tx, id, cursor.Generation, requests, proofs); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Never accept a partial set of owners. A revoked dependency, shared
@@ -120,6 +149,8 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
 // usage. A counter already allocated at finer granularity takes precedence.
 const hermesOwners = `WITH linked AS (` + currentWorkLinks + ` AND s.harness='hermes' AND (?1='' OR d.scope_id=?1))
  SELECT a.scope_id,a.evidence_id,a.task_id,a.session_id,a.timestamp_ms,
+ EXISTS(SELECT 1 FROM usage_events u WHERE u.source_id=a.source_id AND u.session_id=a.session_id AND u.scope_kind='session'
+ AND u.semantics='cumulative' AND (u.input_tokens>0 OR u.cached_tokens>0 OR u.cache_write_tokens>0 OR u.output_tokens>0)),
  EXISTS(SELECT 1 FROM instruction_spans i WHERE i.source_id=a.source_id AND i.generation=a.source_generation
  AND i.evidence_id=a.evidence_id AND i.usage_id IS NOT NULL)
  FROM linked a`
@@ -147,13 +178,14 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 	type owner struct{ scope, task, session string }
 	owners := map[string]owner{}
 	pending := map[owner]bool{}
+	observedBills := map[string]string{}
 	allocated := map[string]bool{}
 	for rows.Next() {
 		var ev string
 		var at int64
 		var o owner
-		var billed bool
-		if e = rows.Scan(&o.scope, &ev, &o.task, &o.session, &at, &billed); e != nil {
+		var billed, observed bool
+		if e = rows.Scan(&o.scope, &ev, &o.task, &o.session, &at, &observed, &billed); e != nil {
 			return e
 		}
 		blocked, err := s.workBlocked(ctx, tx, o.scope, ev, o.task)
@@ -167,6 +199,9 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 		}
 		if blocked {
 			continue
+		}
+		if observed {
+			observedBills[ev] = o.session
 		}
 		if billed {
 			allocated[o.session] = true
@@ -289,6 +324,13 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 	}
 	if e = rows.Err(); e != nil {
 		return e
+	}
+	if len(publication) != 0 {
+		for ev, session := range observedBills {
+			if req := publication[0].Requests[ev]; req != nil && !allocated[session] {
+				req.ParentUsagePending = true
+			}
+		}
 	}
 	unknown := map[string]bool{}
 	for o := range pending {

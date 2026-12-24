@@ -41,11 +41,11 @@ func TestCodexReconstructedBoundary(t *testing.T) {
 	for _, off := range []string{"1", "6"} {
 		links[s.ScopedID("observation", id, off, "message", "user")] = s.ScopedID("session", "codex", "s")
 	}
-	got, _ := codexSpans(s, id, links, rs)
+	got, _ := codexSpans(s, id, links, rs, nil)
 	if len(got) != 2 || got[0].Start != 2 || got[0].End != 4 || got[1].Start != 500001 || got[1].End != 800000 || got[0].Evidence == got[1].Evidence {
 		t.Fatal(got)
 	}
-	got, _ = codexSpans(s, id, links, rs[:10])
+	got, _ = codexSpans(s, id, links, rs[:10], nil)
 	if len(got) != 1 {
 		t.Fatal(got)
 	}
@@ -68,17 +68,17 @@ func TestCodexMultiReceipt(t *testing.T) {
 	for _, off := range []string{"2", "4"} {
 		links[s.ScopedID("observation", id, off, "message", "user")] = s.ScopedID("session", "codex", "s")
 	}
-	got, _ := codexSpans(s, id, links, rs)
+	got, _ := codexSpans(s, id, links, rs, nil)
 	if len(got) != 1 || len(got[0].Dependencies) != 2 {
 		t.Fatal(got)
 	}
 	rs[6].Kind = "turn_aborted"
-	got, _ = codexSpans(s, id, links, rs)
+	got, _ = codexSpans(s, id, links, rs, nil)
 	if len(got) != 1 || !got[0].Interrupted {
 		t.Fatal(got)
 	}
 	delete(links, got[0].Evidence)
-	if got, _ = codexSpans(s, id, links, rs); len(got) != 0 {
+	if got, _ = codexSpans(s, id, links, rs, nil); len(got) != 0 {
 		t.Fatal(got)
 	}
 }

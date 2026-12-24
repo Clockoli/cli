@@ -20,6 +20,16 @@ func CollectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 // CollectLinkedHermesWithHistory accepts an authorized local TUI stream.
 // Its contents are consumed by the provenance verifier and never persisted.
 func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.Store, path string, start, end time.Time, history io.Reader) error {
+	return collectLinkedHermes(ctx, store, path, start, end, history, false)
+}
+
+// RefreshLinkedHermesUsage retries verified bills without replacing measured
+// intervals or expiring saved worker evidence on a collection-only wake.
+func RefreshLinkedHermesUsage(ctx context.Context, store *activitystore.Store, path string, start, end time.Time, history io.Reader) error {
+	return collectLinkedHermes(ctx, store, path, start, end, history, true)
+}
+
+func collectLinkedHermes(ctx context.Context, store *activitystore.Store, path string, start, end time.Time, history io.Reader, usageOnly bool) error {
 	id, e := store.SourceID("hermes", "sqlite", path)
 	if e != nil {
 		return e
@@ -50,6 +60,15 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 	}, models)
 	if e != nil {
 		return e
+	}
+	var proofs []activitystore.HermesSessionProof
+	for _, v := range sessions {
+		proofs = append(proofs, activitystore.HermesSessionProof{
+			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS, SnapshotMS: v.SnapshotMS,
+			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
+	}
+	if usageOnly {
+		return store.RefreshHermesSessionUsage(ctx, id, cursor, requests, proofs...)
 	}
 	work := make([]activitystore.NativeExecution, 0, len(ops))
 	independent := map[string]bool{}
@@ -96,12 +115,7 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 			spans = append(spans, activitystore.InstructionSpan{Proof: proof, Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis, Model: parent.Model})
 		}
 	}
-	var proofs []activitystore.HermesSessionProof
-	for _, v := range sessions {
-		proofs = append(proofs, activitystore.HermesSessionProof{
-			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS, SnapshotMS: v.SnapshotMS,
-			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
-	}
+
 	return store.SaveHermesResources(ctx, id, cursor, spans, requests, models, proofs...)
 }
 

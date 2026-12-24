@@ -209,6 +209,7 @@ type InstructionSpan struct {
 	Dependencies            []string // indivisible turn, checked against live links on each read
 	InitialOrdinal          int64
 	Interrupted             bool
+	ResponseOnly            bool // collector guard, never needed by persisted receipt readers
 	Proof                   *HermesProof
 	Responses               []CodexResponse
 	Evidence, Basis         string
@@ -335,7 +336,8 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 				return ErrConflict
 			}
 		case "codex":
-			if v.Basis != "native-turn" && v.Basis != "event-turn" || v.First < 0 || v.Last <= v.First || v.Last >= cursor.Offset {
+			if v.Basis != "native-turn" && v.Basis != "event-turn" && v.Basis != "usage-only" ||
+				(v.ResponseOnly || v.Basis == "usage-only") && len(v.Responses) == 0 || v.First < 0 || v.Last <= v.First || v.Last >= cursor.Offset {
 				return ErrConflict
 			}
 		default:
@@ -539,7 +541,8 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,CASE WHEN json_array_length(proof.dependencies)>1 THEN 'shared-turn' ELSE i.basis END,i.first_offset,i.last_offset,coalesce(i.model,'')
+ SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 OR i.basis='usage-only' THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,
+ CASE WHEN json_array_length(proof.dependencies)>1 THEN CASE WHEN i.basis='usage-only' THEN 'shared-usage' ELSE 'shared-turn' END ELSE i.basis END,i.first_offset,i.last_offset,coalesce(i.model,'')
  FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
  LEFT JOIN codex_turn_proofs proof ON proof.operation_id=i.operation_id AND proof.source_id=i.source_id
  WHERE i.basis<>'background-tool' AND i.end_ms>=?1 AND i.end_ms<?2
@@ -638,7 +641,8 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 		// Placeholder rows have no operation. Their override result must
 		// never substitute for checking the dependencies of a shared turn.
 		lookup := [3]string{scope, ev, task}
-		if basis == "shared-turn" {
+		shared := basis == "shared-turn" || basis == "shared-usage"
+		if shared {
 			lookup[1] = op.String
 		}
 		blocked, checked := overrides[lookup]
@@ -649,7 +653,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			}
 			overrides[lookup] = blocked
 		}
-		if basis == "shared-turn" && !blocked && !checked {
+		if shared && !blocked && !checked {
 			dependencies, err := s.sharedTurn(ctx, tx, op.String, scope, task)
 			if err != nil {
 				return nil, err
@@ -676,6 +680,9 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			}
 		}
 
+		// A token-only envelope retains its physical key for ownership and
+		// deduplication, without inventing an operation measurement.
+		measuredOperation := op.Valid && basis != "usage-only" && basis != "shared-usage"
 		if len(publication) != 0 {
 			p := publication[0]
 			p.recordRequest(ev, agent, task, at)
@@ -684,7 +691,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			if len(dependencies) == 0 {
 				dependencies = []string{ev}
 			}
-			if op.Valid {
+			if measuredOperation {
 				for _, request := range dependencies {
 					p.recordMeasurement("operation", op.String, basis, request, task, executionModel, finished, dur, [6]sql.NullInt64{})
 				}
@@ -722,7 +729,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 		}
 		sample := samples[key]
 		if sample == nil {
-			sample = &WorkSample{Basis: basis, Request: requests[ev], Agent: agent, At: at, End: finished, Scope: scope, Operation: op.Valid}
+			sample = &WorkSample{Basis: basis, Request: requests[ev], Agent: agent, At: at, End: finished, Scope: scope, Operation: measuredOperation}
 			samples[key] = sample
 			owners[key] = accumulator(&sample.NativeWork)
 			out.Samples = append(out.Samples, sample)
@@ -747,7 +754,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 				a.requests[ev] = true
 				m.Requests++
 			}
-			if op.Valid && !a.operations[op.String] {
+			if measuredOperation && !a.operations[op.String] {
 				a.operations[op.String] = true
 				m.Operations++
 				if dur.Valid {

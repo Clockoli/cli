@@ -43,7 +43,7 @@ func ReadHermesResourcesWithHistory(ctx context.Context, path string, start, end
 // first direct request. Spans here still include delegated wait time.
 func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end time.Time, links map[string]map[int64]string, spans []HermesInterval) (*HermesSessionUsage, error) {
 	direct := links[sid]
-	if len(spans) == 0 {
+	if len(spans) == 0 && len(direct) == 0 {
 		return nil, nil
 	}
 	for _, v := range spans {
@@ -135,7 +135,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	filter := hermesOriginalRows(ctx, tx)
 	rows, err := tx.QueryContext(ctx, `SELECT id,timestamp,role,coalesce(finish_reason,''),coalesce(display_kind,''),coalesce(compacted,0),coalesce(_compressed_summary,0)
  FROM messages WHERE session_id=? AND ((role IN ('user','assistant') AND timestamp>=?) OR
- (role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0))`+filter, sid, born)
+ (role='user' AND display_kind IS NULL AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0))`+filter+` ORDER BY timestamp,id`, sid, born)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +143,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 
 	var responses, folded int64
 	users := 0
+	directOwner := ""
 	for rows.Next() {
 		var id int64
 		var ts float64
@@ -155,6 +156,9 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			return nil, nil
 		}
 		if role == "user" {
+			if kind == "async_delegation_complete" {
+				directOwner = ""
+			}
 			if summary || kind == "async_delegation_complete" {
 				continue
 			}
@@ -170,6 +174,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 				continue
 			}
 			if kind == "process_complete" || (kind == "" && direct[id] == "" && (hermesRetry(ctx, tx, id) || hermesRestated(ctx, tx, id))) {
+				directOwner = ""
 				// Only an interval established by the native lifecycle reader
 				// can absorb a system continuation.
 				if kind == "" && hermesFoldedRetry(ctx, tx, id, born) {
@@ -196,6 +201,10 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 				return nil, nil
 			}
 			deps[direct[id]] = true
+			directOwner = ""
+			if kind == "" {
+				directOwner = direct[id]
+			}
 			users++
 			continue
 		}
@@ -229,6 +238,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 		// Markers are not API responses. Incomplete model responses can
 		// be billed. Require exact call-count and ledger agreement below.
 		if finish == "" && (kind == "hidden" || kind == "failed_turn") {
+			directOwner = ""
 			continue
 		}
 		if finish != "stop" && finish != "tool_calls" && finish != "incomplete" {
@@ -261,6 +271,12 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			if previous.Valid {
 				owner = direct[previous.Int64]
 			}
+		}
+		if owner == "" && kind == "" {
+			// A linked direct input owns subsequent main responses before
+			// the next native user boundary. Timing coverage is not needed
+			// to prove this ordering. System resumes still need their own proof.
+			owner = directOwner
 		}
 		if owner == "" {
 			return nil, nil

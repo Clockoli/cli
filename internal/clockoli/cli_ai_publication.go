@@ -242,7 +242,7 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 			return p, err
 		}
 		key := sourceKey(ev)
-		p.Records[key] = agentrecord.Record{Version: 1, SourceKey: key, Agent: req.Agent, PrimaryModel: req.PrimaryModel, Date: date, Timezone: zone, ObservedMS: req.Observed, Tasks: tasks}
+		p.Records[key] = agentrecord.Record{Version: 1, SourceKey: key, Agent: req.Agent, PrimaryModel: req.PrimaryModel, ParentUsagePending: req.ParentUsagePending, Date: date, Timezone: zone, ObservedMS: req.Observed, Tasks: tasks}
 	}
 	for ev := range work.Unrelated {
 		p.Unrelated[sourceKey(ev)] = true

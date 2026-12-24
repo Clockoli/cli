@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/Clockoli/cli/internal/activitystore"
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/clockolitime"
+	"github.com/Clockoli/cli/pkg/ai"
 )
 
 // strategyAutomaticPass consumes the ordinary collector and bridge snapshot.
@@ -171,7 +173,7 @@ func committedResourceDeadline(bytes int64) time.Duration {
 	return min(30*time.Second, 7*time.Second+time.Duration(max(0, bytes)/bytesPerSecond)*time.Second)
 }
 
-func reconcileBackgroundResources(ctx context.Context, root string, report collectionReport) resourceReconciliation {
+func reconcileBackgroundResources(ctx context.Context, root string, report collectionReport, window activityWindow) resourceReconciliation {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
@@ -179,12 +181,13 @@ func reconcileBackgroundResources(ctx context.Context, root string, report colle
 		return resourceReconciliation{Deferred: 1, Reason: "resource_ledger_unavailable"}
 	}
 	defer store.Close()
+	hermes := reconcileBackgroundHermesUsage(ctx, store, root, report, window)
 	active, err := store.LinkedJSONLSources(ctx, "codex")
 	if err != nil {
 		return resourceReconciliation{Deferred: 1, Reason: "resource_link_inventory_unavailable"}
 	}
 	if len(active) == 0 {
-		return resourceReconciliation{}
+		return hermes
 	}
 	inputs := map[string]committedMatchingInput{}
 	if _, _, err := automaticCollectMatchingInputs(ctx, root, report, map[string]bool{"codex": true}, inputs); err != nil {
@@ -199,7 +202,86 @@ func reconcileBackgroundResources(ctx context.Context, root string, report colle
 		input.agent = "codex"
 		inputs[key] = input
 	}
-	return reconcileCommittedResources(ctx, store, root, inputs)
+	result := reconcileCommittedResources(ctx, store, root, inputs)
+	result.Refreshed += hermes.Refreshed
+	result.Deferred += hermes.Deferred
+	if result.Reason == "" {
+		result.Reason, result.Source = hermes.Reason, hermes.Source
+	}
+	return result
+}
+
+func reconcileBackgroundHermesUsage(ctx context.Context, store *activitystore.Store, root string, report collectionReport, window activityWindow) resourceReconciliation {
+	for _, item := range report.Harnesses {
+		if item.Harness == "hermes" && item.Sources != 0 {
+			return refreshCommittedHermesUsage(ctx, store, root, window)
+		}
+	}
+	return resourceReconciliation{}
+}
+
+func refreshCommittedHermesUsage(ctx context.Context, store *activitystore.Store, root string, window activityWindow) (result resourceReconciliation) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	sources, err := ai.LocalHermesSQLiteSources(ctx)
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "hermes_usage_inventory_unavailable"}
+	}
+	for _, source := range sources {
+		if err := refreshHermesUsageSource(ctx, store, root, source.Path, window); err != nil {
+			result.Deferred++
+			result.Reason = "hermes_usage_proof_deferred"
+		} else {
+			result.Refreshed++
+		}
+	}
+	return result
+}
+
+func refreshHermesUsageSource(ctx context.Context, store *activitystore.Store, root, path string, window activityWindow) error {
+	id, err := store.SourceID("hermes", "sqlite", path)
+	if err != nil {
+		return err
+	}
+	cursor, found, err := store.Cursor(ctx, id)
+	if err != nil || !found || cursor.Status != "complete" {
+		return err
+	}
+	if cursor.SourceIdentity != activitycollect.SQLiteWindowIdentity(store, "hermes", id, window.Start, window.End) {
+		return activitystore.ErrConflict
+	}
+	linked, err := store.LinkedRequests(ctx, id, cursor.Generation, window.Start.UnixMilli(), window.End.UnixMilli())
+	if err != nil || len(linked) == 0 {
+		return err
+	}
+	parts := make([]string, 0, len(linked)+5)
+	for evidence, session := range linked {
+		parts = append(parts, evidence+session)
+	}
+	sort.Strings(parts)
+	parts = append(parts, id, cursor.Fingerprint, cursor.SourceIdentity, strconv.FormatInt(cursor.Generation, 10))
+	if info, err := os.Stat(filepath.Join(filepath.Dir(path), ".hermes_history")); err == nil {
+		parts = append(parts, strconv.FormatInt(info.Size(), 10), strconv.FormatInt(info.ModTime().UnixNano(), 10))
+	}
+	revision := store.ScopedID("hermes-resource-proofs-v1", parts...)
+	dir := filepath.Join(root, "strategy-d-map")
+	if err := automaticMapRoot(dir); err != nil {
+		return err
+	}
+	marker := filepath.Join(dir, "hermes-usage-"+id+".json")
+	var saved string
+	if err := automaticMapLoad(marker, &saved); err != nil || saved == revision {
+		return err
+	}
+	history, closeHistory, err := historyFile(path)
+	if err != nil {
+		return err
+	}
+	defer closeHistory()
+	if err := activitycollect.RefreshLinkedHermesUsage(ctx, store, path, window.Start, window.End, history); err != nil {
+		return err
+	}
+	return automaticMapSave(dir, marker, revision)
 }
 
 func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store, root string, input committedMatchingInput) error {
@@ -213,7 +295,7 @@ func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store
 	}
 	sort.Strings(parts)
 	parts = append(parts, input.id, input.cursor.Fingerprint, strconv.FormatInt(input.cursor.Generation, 10))
-	revision := store.ScopedID("strategy-d-codex-spans-v2", parts...)
+	revision := store.ScopedID("strategy-d-codex-spans-v3", parts...)
 	dir := filepath.Join(root, "strategy-d-map")
 	if err := automaticMapRoot(dir); err != nil {
 		return err

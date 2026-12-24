@@ -54,8 +54,19 @@ func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path
 		}
 	}
 	models := map[string]string{}
-	spans, unallocated := codexSpans(store, id, linked, records, models)
+	spans, unallocated := codexSpans(store, id, linked, records, responses, models)
 	resourceWarning := bindResponses(store, spans, records, responses)
+	// A legacy input cohort or an unmeasured interval can authorize response
+	// receipts, but must never fall back to timing-dependent usage counters.
+	confirmed := spans[:0]
+	for _, span := range spans {
+		if span.ResponseOnly && len(span.Responses) == 0 {
+			unallocated = append(unallocated, span.Evidence)
+			continue
+		}
+		confirmed = append(confirmed, span)
+	}
+	spans = confirmed
 	if err := prefix.Verify(ctx); err != nil {
 		return err
 	}
@@ -64,8 +75,14 @@ func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path
 	}
 	return resourceWarning
 }
-func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord, models ...map[string]string) ([]activitystore.InstructionSpan, []string) {
+func codexSpans(store *activitystore.Store, id string, linked map[string]string, records, responses []ai.LocalActivityRecord, models ...map[string]string) ([]activitystore.InstructionSpan, []string) {
 	records = orderedCodex(records)
+	hasResponse := make(map[string]bool)
+	for _, response := range responses {
+		if response.Usage != nil {
+			hasResponse[response.SessionID+"\x00"+response.TurnID] = true
+		}
+	}
 	var events []activitysegment.Event
 	for _, r := range records {
 		events = append(events, activitysegment.Event{SourceID: id, SessionID: r.SessionID, Kind: r.Kind, Role: r.Role, TurnID: r.TurnID})
@@ -109,10 +126,18 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			}
 			a.lastUsage = r.Timestamp.UnixMilli()
 		}
-		if r.Role == "user" && !r.ContextOnly {
-			a.users++
+		// A Desktop envelope can include context alongside a real steer.
+		// A native receipt for this exact message distinguishes it from
+		// injected or restored context.
+		if r.Role == "user" {
 			ev := store.ScopedID("observation", id, strconv.FormatInt(r.Offset, 10), "message", "user")
-			if linked[ev] == store.ScopedID("session", "codex", r.SessionID) {
+			assigned := linked[ev] == store.ScopedID("session", "codex", r.SessionID)
+			verifiedSteer := assigned && i+1 < len(records) && codexUserReceiptMatches(r, records[i+1], event.TurnID)
+			if r.ContextOnly && !verifiedSteer {
+				continue
+			}
+			a.users++
+			if assigned {
 				a.evidence = append(a.evidence, ev)
 				a.at = r.Timestamp.UnixMilli()
 				if r.TurnID != "" && r.TurnID != event.TurnID {
@@ -128,11 +153,12 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			continue
 		}
 		end := r.Timestamp.UnixMilli()
-		if a.start <= 0 || a.at < a.start || end < a.at {
+		if a.at <= 0 || end < a.at {
 			continue
 		}
 		var dependencies []string
-		if a.users > 1 && a.users == len(a.evidence) && a.receipts == a.users {
+		legacyCohort := a.users > 1 && a.receipts == 0 && hasResponse[k]
+		if a.users > 1 && a.users == len(a.evidence) && (a.receipts == a.users || legacyCohort) {
 			dependencies = a.evidence
 			// Preserve each dependency across a verified append, including
 			// messages that do not anchor the physical span.
@@ -144,15 +170,27 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			continue
 		}
 		basis := "event-turn"
-		if d := r.DurationMS; d != nil {
-			// The wall timestamp and monotonic native duration may differ slightly.
+		if a.start <= 0 || a.at < a.start {
+			basis = "usage-only"
+		} else if d := r.DurationMS; d != nil {
+			// A bad monotonic duration does not invalidate authenticated
+			// response receipts within the source-order operation envelope.
 			if *d < 0 || *d > end || *d > end-a.start+1000 || *d < end-a.start-1000 {
+				basis = "usage-only"
+			} else {
+				a.start = end - *d
+				basis = "native-turn"
+			}
+		}
+		if basis == "usage-only" {
+			if !hasResponse[k] {
 				continue
 			}
-			a.start = end - *d
-			basis = "native-turn"
+			// The non-null database endpoint is only a receipt envelope
+			// anchor and is never projected as an execution interval.
+			a.start = end
 		}
-		out = append(out, activitystore.InstructionSpan{Dependencies: dependencies, InitialOrdinal: a.initial, Interrupted: interrupted, Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
+		out = append(out, activitystore.InstructionSpan{Dependencies: dependencies, InitialOrdinal: a.initial, Interrupted: interrupted, Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis, ResponseOnly: legacyCohort || basis == "usage-only"})
 	}
 	return out, unallocated
 }

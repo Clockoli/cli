@@ -320,6 +320,9 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			}
 		}
 		bySession := map[string][]HermesInterval{}
+		for sid := range direct {
+			bySession[sid] = nil
+		}
 		for _, v := range *parents {
 			bySession[v.SessionID] = append(bySession[v.SessionID], v)
 		}

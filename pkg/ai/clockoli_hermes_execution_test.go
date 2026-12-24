@@ -409,6 +409,14 @@ func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	if read(parts) == nil {
 		t.Fatal("closed legacy root not recovered")
 	}
+	if v := read(nil); v == nil || len(v.Evidence) != 2 {
+		t.Fatal("verified native inputs and main responses need no measured intervals")
+	}
+	delete(links["s"], 2)
+	if read(nil) != nil {
+		t.Fatal("incomplete native ownership charged a session bill")
+	}
+	links["s"][2] = "previous"
 	exec("UPDATE sessions SET source='subagent' WHERE id='s'")
 	if read(parts) != nil {
 		t.Fatal("child accepted as legacy root")

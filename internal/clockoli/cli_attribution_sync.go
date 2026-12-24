@@ -321,7 +321,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		operation.Collected = d.Collection
 		d.Partial = report.State != "complete" || d.Reason == "semantic_pass_failed" || d.Reason == "semantic_model_unavailable"
 		if d.autonomous && !matchNow && !strategyRepairAfterUpgrade(d, report, diag) {
-			d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report), diag)
+			d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report, window), diag)
 		}
 		if !matchNow {
 			strategyPublishAfterCollection(d, report, priorSources)
@@ -404,7 +404,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if providerErr != nil {
 		if d != nil {
 			if d.autonomous {
-				d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report), diag)
+				d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report, window), diag)
 			}
 			d.Phase, d.Reason, d.Partial, d.Retry = "partial", "semantic_model_unavailable", true, false
 			d.Calls = new(int)

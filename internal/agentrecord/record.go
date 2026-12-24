@@ -49,20 +49,21 @@ type Measurement struct {
 	Metrics  map[string]Metric `json:"metrics,omitempty"`
 }
 type Record struct {
-	Version      int           `json:"schema_version"`
-	ID           string        `json:"id"`
-	SourceKey    string        `json:"source_key"`
-	Agent        string        `json:"agent"`
-	PrimaryModel string        `json:"primary_model,omitempty"`
-	Date         string        `json:"date"`
-	Timezone     string        `json:"timezone"`
-	ObservedMS   int64         `json:"observed_ms"`
-	StartMS      *int64        `json:"start_ms,omitempty"`
-	EndMS        *int64        `json:"end_ms,omitempty"`
-	Tasks        []Task        `json:"tasks"`
-	Measurements []Measurement `json:"measurements,omitempty"`
-	CreatedMS    int64         `json:"created_ms"`
-	UpdatedMS    int64         `json:"updated_ms"`
+	Version            int           `json:"schema_version"`
+	ID                 string        `json:"id"`
+	SourceKey          string        `json:"source_key"`
+	Agent              string        `json:"agent"`
+	PrimaryModel       string        `json:"primary_model,omitempty"`
+	ParentUsagePending bool          `json:"parent_usage_pending,omitempty"`
+	Date               string        `json:"date"`
+	Timezone           string        `json:"timezone"`
+	ObservedMS         int64         `json:"observed_ms"`
+	StartMS            *int64        `json:"start_ms,omitempty"`
+	EndMS              *int64        `json:"end_ms,omitempty"`
+	Tasks              []Task        `json:"tasks"`
+	Measurements       []Measurement `json:"measurements,omitempty"`
+	CreatedMS          int64         `json:"created_ms"`
+	UpdatedMS          int64         `json:"updated_ms"`
 }
 
 const (

@@ -21,6 +21,7 @@ type PublicationWork struct {
 }
 type PublicationRequest struct {
 	Agent, PrimaryModel string
+	ParentUsagePending  bool
 	Observed            int64
 	Tasks               map[string]bool
 }

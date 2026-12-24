@@ -81,7 +81,7 @@ func TestCodexAddressedModelsWithSharedOrMissingResources(t *testing.T) {
 	unknown := add("message", "", "user", "")
 	add("task_complete", "unknown", "", "")
 	models := map[string]string{}
-	spans, _ := codexSpans(store, source, linked, records, models)
+	spans, _ := codexSpans(store, source, linked, records, nil, models)
 	if models[first] != "openai/requested" || models[steer] != "openai/requested" || models[followup] != "custom/next" || models[unknown] != "" {
 		t.Fatalf("addressed model evidence was lost or crossed a turn boundary: %v", models)
 	}
