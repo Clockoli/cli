@@ -246,7 +246,10 @@ func reconcilePublishedHistoricalHermes(ctx context.Context, root string, window
 }
 
 func refreshCommittedHermesUsage(ctx context.Context, store *activitystore.Store, root string, window activityWindow) (result resourceReconciliation) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	// Cold native scans can require both the callback dispatch lookup and
+	// the authenticated full-session proof. Keep this bounded independently
+	// of Codex and below the ordinary three-minute collection cadence.
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	sources, err := ai.LocalHermesSQLiteSources(ctx)
 	if err != nil {
