@@ -1,0 +1,233 @@
+package clockoli
+
+import (
+	"context"
+	"errors"
+	"math"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Clockoli/cli/internal/activitycollect"
+	"github.com/Clockoli/cli/internal/activitystore"
+	ap "github.com/Clockoli/cli/internal/attributionprovider"
+	"github.com/Clockoli/cli/internal/clockolitime"
+)
+
+// strategyAutomaticPass consumes the ordinary collector and bridge snapshot.
+// It creates no alternate activity database and never scans a source absent
+// from complete collector cursors. The scheduler retains the outer sync lock.
+func strategyAutomaticPass(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner) (strategyIncrementalSummary, int, error) {
+	return strategyAutomaticPassWithGeneric(ctx, transport, root, collected, selected, nil, asOf, depth, reviewDelay, model, runner)
+}
+
+func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitime.TransportSnapshot, root string, collected collectionReport, selected map[string]bool, generic *genericPass, asOf time.Time, depth int, reviewDelay time.Duration, model string, runner ap.StructuredRunner, receiptOnly ...bool) (strategyIncrementalSummary, int, error) {
+	var summary strategyIncrementalSummary
+	if transport.Snapshot.Completeness != clockolitime.Complete || len(transport.Actors) != 1 || transport.LedgerDestination() == "" || transport.Repository.Branch == "" || transport.Repository.StorageLogin == "" {
+		return summary, 0, errors.New("unverified task time scope")
+	}
+	actor := transport.Actors[0]
+	if actor.Name != transport.Repository.StorageLogin || actor.Kind == "" || actor.ID == "" {
+		return summary, 0, errors.New("ambiguous task actor")
+	}
+	for _, r := range transport.Snapshot.Records {
+		if r.ActorKind != actor.Kind || r.ActorID != actor.ID || r.StartUTC.IsZero() || r.EndUTC.Before(r.StartUTC) {
+			return summary, 0, errors.New("invalid task time record")
+		}
+	}
+	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return summary, 0, err
+	}
+	defer store.Close()
+	p := AttributionRunPreparation{Destination: transport.LedgerDestination(),
+		StorageLogin: transport.Repository.StorageLogin, ActorKind: actor.Kind, ActorID: actor.ID, AttestUnfiltered: true}
+	scopeID := store.ScopedID("clockoli-time-scope", p.Destination, p.StorageLogin, p.ActorKind, p.ActorID)
+	if err := store.ImportClockoliSnapshot(ctx, activitystore.TimeImportScope{Destination: p.Destination, StorageLogin: p.StorageLogin, ActorKind: p.ActorKind, ActorID: p.ActorID, CompleteIndexValidated: true}, transport.Snapshot); err != nil {
+		return summary, 0, err
+	}
+	graph, err := clockolitime.VerifiedRelationshipGraph(transport)
+	if err != nil {
+		return summary, 0, err
+	}
+	if err := runPreparationTasksWithGraph(ctx, store, p, transport.Snapshot, graph); err != nil {
+		return summary, 0, err
+	}
+	records, tasks, err := strategyIncrementalCatalog(store, scopeID, transport.Snapshot)
+	if err != nil {
+		return summary, 0, err
+	}
+	start := asOf.UTC().Add(-7 * 24 * time.Hour)
+	events, inputs, deferred, err := strategyAutomaticNative(ctx, store, root, collected, selected, start, asOf.UTC())
+	if err != nil {
+		return summary, deferred, err
+	}
+	if generic != nil && generic.authorized(p) {
+		more, extra, e := strategyGenericEvents(ctx, store, generic, start, asOf.UTC())
+		deferred += extra
+		if e != nil {
+			return summary, deferred, e
+		}
+		events = append(events, more...)
+	}
+	// A source that changed after preparation does not prevent a fresh
+	// preparation of independent evidence. If anything was already sent,
+	// leave the durable receipts for the next wake instead of retrying.
+	for attempts := 0; ; attempts++ {
+		check := func() error { return verifyCommittedInputs(ctx, store, inputs) }
+		selection, failure := strategySelectCases(ctx, store, scopeID, model, events, records, tasks, start.UnixMilli(), asOf.UnixMilli(), int64(depth), reviewDelay.Milliseconds())
+		var pass strategyIncrementalSummary
+		if failure == nil {
+			if len(receiptOnly) > 0 && receiptOnly[0] {
+				selection.Selected, selection.RetryIDs = nil, nil
+			}
+			pass, failure = strategyExecuteSelection(ctx, store, scopeID, model, root, runner, events, records, tasks, start, asOf.UTC(), depth, reviewDelay, selection, check)
+		}
+		pass.Published += summary.Published
+		summary, err = pass, failure
+		var changed changedMatchingSource
+		if !errors.As(err, &changed) || summary.Calls != 0 || attempts >= 3 {
+			break
+		}
+		for key, input := range inputs {
+			if input.id == changed.id {
+				delete(inputs, key)
+			}
+		}
+		safeEvents := events[:0]
+		for _, event := range events {
+			if event.Source != changed.id {
+				safeEvents = append(safeEvents, event)
+			}
+		}
+		events = safeEvents
+		deferred++
+	}
+	// Reconciliation reads committed links and native prefixes. A failed
+	// provider attempt must not withhold already confirmed resources.
+	summary.Resources = reconcileCommittedResources(ctx, store, root, inputs)
+	return summary, deferred, err
+}
+
+type resourceReconciliation struct {
+	Refreshed int    `json:"refreshed,omitempty"`
+	Deferred  int    `json:"deferred,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func reconcileCommittedResources(ctx context.Context, store *activitystore.Store, root string, inputs map[string]committedMatchingInput) (result resourceReconciliation) {
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	keys := make([]string, 0, len(inputs))
+	for key, input := range inputs {
+		if input.agent == "codex" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) != 0 {
+		// Rotate the bounded pass so a stale source cannot consistently
+		// use the first slots while newer sources wait behind it.
+		shift := int(time.Now().Unix() / 180 % int64(len(keys)))
+		keys = append(keys[shift:], keys[:shift:shift]...)
+	}
+	for _, key := range keys {
+		input := inputs[key]
+		if ctx.Err() != nil {
+			result.Deferred++
+			result.Reason = "resource_pass_time_limit"
+			continue
+		}
+		sourceCtx, stop := context.WithTimeout(ctx, committedResourceDeadline(input.cursor.Offset))
+		err := refreshCommittedCodexSource(sourceCtx, store, root, input)
+		stop()
+		if err == nil {
+			result.Refreshed++
+			continue
+		}
+		result.Deferred++
+		if result.Source == "" {
+			result.Source = input.id[:min(len(input.id), 12)]
+			result.Reason = "native_proof_or_resource_write_failed"
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				result.Reason = "native_resource_time_limit"
+			case errors.Is(err, activitycollect.ErrNativeResourceDeferred):
+				result.Reason = "conflicting_native_usage"
+			}
+		}
+	}
+	return result
+}
+
+func committedResourceDeadline(bytes int64) time.Duration {
+	// The authenticated prefix can be large even when the append is small.
+	// Allow for sequential decoding and the ledger transaction, with a
+	// bounded slice of the resource pass for any single native source.
+	const bytesPerSecond = 24 << 20
+	return min(30*time.Second, 7*time.Second+time.Duration(max(0, bytes)/bytesPerSecond)*time.Second)
+}
+
+func reconcileBackgroundResources(ctx context.Context, root string, report collectionReport) resourceReconciliation {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "resource_ledger_unavailable"}
+	}
+	defer store.Close()
+	active, err := store.LinkedJSONLSources(ctx, "codex")
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "resource_link_inventory_unavailable"}
+	}
+	if len(active) == 0 {
+		return resourceReconciliation{}
+	}
+	inputs := map[string]committedMatchingInput{}
+	if _, _, err := automaticCollectMatchingInputs(ctx, root, report, map[string]bool{"codex": true}, inputs); err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "resource_source_inventory_unavailable"}
+	}
+	for key, input := range inputs {
+		if !active[input.id] {
+			delete(inputs, key)
+			continue
+		}
+		input.path = strings.TrimPrefix(key, "codex\x00")
+		input.agent = "codex"
+		inputs[key] = input
+	}
+	return reconcileCommittedResources(ctx, store, root, inputs)
+}
+
+func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store, root string, input committedMatchingInput) error {
+	linked, err := store.LinkedRequests(ctx, input.id, input.cursor.Generation, 0, math.MaxInt64)
+	if err != nil || len(linked) == 0 {
+		return err
+	}
+	parts := make([]string, 0, len(linked)+3)
+	for evidence, session := range linked {
+		parts = append(parts, evidence+session)
+	}
+	sort.Strings(parts)
+	parts = append(parts, input.id, input.cursor.Fingerprint, strconv.FormatInt(input.cursor.Generation, 10))
+	revision := store.ScopedID("strategy-d-codex-spans-v1", parts...)
+	dir := filepath.Join(root, "strategy-d-map")
+	if err := automaticMapRoot(dir); err != nil {
+		return err
+	}
+	marker := filepath.Join(dir, "spans-"+input.id+".json")
+	var saved string
+	if err := automaticMapLoad(marker, &saved); err != nil {
+		return err
+	}
+	if saved == revision {
+		return nil
+	}
+	if err := activitycollect.CollectCommittedCodex(ctx, store, input.path, input.id, input.cursor, linked, input.prefix); err != nil {
+		return err
+	}
+	return automaticMapSave(dir, marker, revision)
+}

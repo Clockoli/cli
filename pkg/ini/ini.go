@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Clockoli/cli/internal/processlock"
 	"github.com/Clockoli/cli/pkg/log"
 	"github.com/Clockoli/cli/pkg/vipertools"
 
-	"github.com/juju/mutex"
 	"github.com/mitchellh/go-homedir"
 	"github.com/spf13/viper"
 	"gopkg.in/ini.v1"
@@ -69,8 +69,11 @@ func NewWriter(
 	}
 
 	logger := log.Extract(ctx)
+	if _, err := os.Stat(filepath.Dir(configFilepath)); os.IsNotExist(err) {
+		return nil, errors.New("failed creating file: parent directory does not exist")
+	}
 
-	lock, err := acquireConfigLock(ctx)
+	lock, err := acquireConfigLock(ctx, configFilepath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire config mutex: %w", err)
 	}
@@ -112,7 +115,7 @@ func (w *WriterConfig) Write(ctx context.Context, section string, keyValue map[s
 		return errors.New("got undefined wakatime config file instance")
 	}
 
-	releaser, err := acquireConfigLock(ctx)
+	releaser, err := acquireConfigLock(ctx, w.ConfigFilepath)
 	if err != nil {
 		logger.Debugf("failed to acquire mutex: %s", err)
 		return fmt.Errorf("failed to acquire config mutex: %w", err)
@@ -149,18 +152,23 @@ func (w *WriterConfig) Write(ctx context.Context, section string, keyValue map[s
 	return nil
 }
 
-func acquireConfigLock(ctx context.Context) (mutex.Releaser, error) {
-	return mutex.Acquire(mutex.Spec{
-		Name:    "wakatime-cli-config-mutex",
-		Delay:   time.Millisecond,
-		Timeout: defaultTimeout,
-		Cancel:  ctx.Done(),
-		Clock:   &mutexClock{},
-	})
+func acquireConfigLock(ctx context.Context, configFilepath string) (*processlock.Lock, error) {
+	return processlock.AcquireForFile(ctx, configFilepath, "config", defaultTimeout)
 }
 
 // ReadInConfig reads wakatime config file in memory.
 func ReadInConfig(v *viper.Viper, configFilePath string) error {
+	return ReadInConfigContext(context.Background(), v, configFilePath)
+}
+
+// ReadInConfigContext reads the config while honoring cancellation during lock acquisition.
+func ReadInConfigContext(ctx context.Context, v *viper.Viper, configFilePath string) error {
+	lock, err := acquireConfigLock(ctx, configFilePath)
+	if err != nil {
+		return fmt.Errorf("failed to acquire config mutex: %w", err)
+	}
+	defer lock.Release()
+
 	v.SetConfigType("ini")
 	v.SetConfigFile(configFilePath)
 
@@ -369,17 +377,6 @@ func WakaResourcesDir(ctx context.Context) (string, error) {
 	default:
 		return filepath.Join(home, defaultFolder), nil
 	}
-}
-
-// mutexClock is used to implement mutex.Clock interface.
-type mutexClock struct{}
-
-func (*mutexClock) After(d time.Duration) <-chan time.Time {
-	return time.After(d)
-}
-
-func (*mutexClock) Now() time.Time {
-	return time.Now()
 }
 
 // fileExists checks if a file or directory exist.

@@ -17,20 +17,11 @@ import (
 )
 
 const (
-	aiSQLiteTimeout = 5 * time.Second
 	// The byte budget is shared by every SQLite parser in one sync. Cursor alone
 	// can read 70 MB or more from its 5,000 most recent bubble rows plus joined
 	// file contents, so 64 MiB dropped all Cursor activity for heavy users.
 	aiSQLiteByteLimit = 256 * 1024 * 1024
 )
-
-type aiSQLiteBudgetKey struct{}
-
-type aiSQLiteBudget struct {
-	bytes  int64
-	spent  time.Duration
-	active bool
-}
 
 func openAISQLiteDB(ctx context.Context, path string) (*sql.DB, error) {
 	absolute, err := filepath.Abs(path)
@@ -76,6 +67,13 @@ func aiSQLiteBudgetContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, aiSQLiteBudgetKey{}, &aiSQLiteBudget{})
 }
 
+func aiSQLiteBudgetWithTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if budget, ok := ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget); ok {
+		budget.timeout = timeout
+	}
+	return ctx
+}
+
 // Share the work budget across SQLite parsers, without cancelling unrelated
 // parsers or the editor heartbeat when the SQLite time allowance runs out.
 func aiSQLiteContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -92,7 +90,11 @@ func aiSQLiteContext(ctx context.Context) (context.Context, context.CancelFunc) 
 	budget.active = true
 	started := time.Now()
 	// nolint:gosec // The returned closure cancels this context and accounts for elapsed parsing time.
-	ctx, cancel := context.WithTimeout(ctx, aiSQLiteTimeout-budget.spent)
+	timeout := aiSQLiteTimeout
+	if budget.timeout > 0 {
+		timeout = budget.timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout-budget.spent)
 	done := false
 
 	return ctx, func() {

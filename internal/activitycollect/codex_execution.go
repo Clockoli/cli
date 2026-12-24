@@ -1,0 +1,291 @@
+//go:build (!freebsd && !openbsd && !netbsd && !dragonfly) || (freebsd && (amd64 || arm64)) || (openbsd && (amd64 || arm64))
+
+package activitycollect
+
+import (
+	"context"
+	"math"
+	"reflect"
+	"strconv"
+
+	"github.com/Clockoli/cli/internal/activitysegment"
+	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/pkg/ai"
+)
+
+// A completed run can span many collection batches. Rebuild source-order
+// boundaries only for a matched file, against its committed prefix checksum.
+// Do not modify historical observations or trigger decision invalidation.
+func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path string) error {
+	id, e := store.SourceID("codex", "jsonl", path)
+	if e != nil {
+		return e
+	}
+	cursor, ok, e := store.Cursor(ctx, id)
+	if e != nil || !ok {
+		return e
+	}
+	if cursor.Status != "complete" {
+		return activitystore.ErrConflict
+	}
+	linked, e := store.LinkedRequests(ctx, id, cursor.Generation, 0, math.MaxInt64)
+	if e != nil || len(linked) == 0 {
+		return e
+	}
+	return CollectCommittedCodex(ctx, store, path, id, cursor, linked, ai.NewCommittedJSONL(path, jsonlCursor(cursor)))
+}
+
+// CollectCommittedCodex uses the same authenticated boundary as matching.
+func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path, id string, cursor activitystore.CursorState, linked map[string]string, prefix *ai.CommittedJSONL) error {
+	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}
+	if prefix == nil || cursor.Offset != cursor.SourceSize || prefix.Offset() != cursor.Offset || prefix.Digest() != cursor.Fingerprint {
+		return activitystore.ErrConflict
+	}
+	read, err := ai.ReadCodexCommittedPrefix(ctx, source, prefix)
+	if err != nil {
+		return err
+	}
+	var records, responses []ai.LocalActivityRecord
+	for _, r := range read.Records {
+		if r.Kind == "token_usage_record" {
+			responses = append(responses, r)
+		} else if r.Role != "" || r.TurnID != "" || r.Kind == "token_count" || r.Kind == "compacted" {
+			records = append(records, r)
+		}
+	}
+	spans, unallocated := codexSpans(store, id, linked, records)
+	resourceWarning := bindResponses(store, spans, records, responses)
+	if err := prefix.Verify(ctx); err != nil {
+		return err
+	}
+	if err := store.SaveInstructionSpans(ctx, id, cursor, spans, unallocated...); err != nil {
+		return err
+	}
+	return resourceWarning
+}
+func codexSpans(store *activitystore.Store, id string, linked map[string]string, records []ai.LocalActivityRecord) ([]activitystore.InstructionSpan, []string) {
+	records = orderedCodex(records)
+	var events []activitysegment.Event
+	for _, r := range records {
+		events = append(events, activitysegment.Event{SourceID: id, SessionID: r.SessionID, Kind: r.Kind, Role: r.Role, TurnID: r.TurnID})
+	}
+	type run struct {
+		start, at, first   int64
+		users, receipts    int
+		initial, lastUsage int64
+		evidence           []string
+	}
+	turns := map[string]*run{}
+	var out []activitystore.InstructionSpan
+	var unallocated []string
+	for i, event := range measuredSegments(events) {
+		r := records[i]
+		if (event.Status != "complete" && event.Status != "aborted") || r.SessionID == "" || r.OwnerID != "" && r.OwnerID != r.SessionID {
+			continue
+		}
+		k := r.SessionID + "\x00" + event.TurnID
+		if r.Kind == "task_started" {
+			turns[k] = &run{start: r.Timestamp.UnixMilli(), first: r.Offset}
+			continue
+		}
+		a := turns[k]
+		if a == nil {
+			continue
+		}
+		if r.Kind == "user_receipt" && r.TurnID == event.TurnID {
+			a.receipts++
+		}
+		if r.Kind == "token_count" && r.Usage != nil {
+			if r.Status == "initial-counter" && a.lastUsage == 0 {
+				a.initial = r.Offset
+			}
+			a.lastUsage = r.Timestamp.UnixMilli()
+		}
+		if r.Role == "user" && !r.ContextOnly {
+			a.users++
+			ev := store.ScopedID("observation", id, strconv.FormatInt(r.Offset, 10), "message", "user")
+			if linked[ev] == store.ScopedID("session", "codex", r.SessionID) {
+				a.evidence = append(a.evidence, ev)
+				a.at = r.Timestamp.UnixMilli()
+				if r.TurnID != "" && r.TurnID != event.TurnID {
+					a.users++
+				}
+			}
+		}
+		interrupted := r.Kind == "turn_aborted"
+		if interrupted && a.lastUsage < a.at {
+			continue
+		}
+		if (!interrupted && r.Kind != "task_complete") || len(a.evidence) == 0 {
+			continue
+		}
+		end := r.Timestamp.UnixMilli()
+		if a.start <= 0 || a.at < a.start || end < a.at {
+			continue
+		}
+		var dependencies []string
+		if a.users > 1 && a.users == len(a.evidence) && a.receipts == a.users {
+			dependencies = a.evidence
+			// Preserve each dependency across a verified append, including
+			// messages that do not anchor the physical span.
+			unallocated = append(unallocated, a.evidence[1:]...)
+		} else if a.users > 1 {
+			// Native completion seals the linked instructions. It cannot
+			// allocate the whole turn to any one of them.
+			unallocated = append(unallocated, a.evidence...)
+			continue
+		}
+		basis := "event-turn"
+		if d := r.DurationMS; d != nil {
+			// The wall timestamp and monotonic native duration may differ slightly.
+			if *d < 0 || *d > end || *d > end-a.start+1000 || *d < end-a.start-1000 {
+				continue
+			}
+			a.start = end - *d
+			basis = "native-turn"
+		}
+		out = append(out, activitystore.InstructionSpan{Dependencies: dependencies, InitialOrdinal: a.initial, Interrupted: interrupted, Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis})
+	}
+	return out, unallocated
+}
+
+// A response must be physically inside its own completed turn. Never
+// infer ownership from adjacent timestamps or combine parallel streams.
+func bindResponses(store *activitystore.Store, spans []activitystore.InstructionSpan, records, responses []ai.LocalActivityRecord) error {
+	starts := map[int64]ai.LocalActivityRecord{}
+	for _, r := range records {
+		if r.Kind == "task_started" {
+			starts[r.Offset] = r
+		}
+	}
+	byTurn := map[string]*activitystore.InstructionSpan{}
+	for i := range spans {
+		s := &spans[i]
+		r := starts[s.First]
+		byTurn[r.TurnID] = s
+	}
+	seen := map[string]ai.LocalActivityRecord{}
+	conflicting := map[string]bool{}
+	for _, r := range responses {
+		span := byTurn[r.TurnID]
+		if span == nil || r.Offset <= span.First || r.Offset >= span.Last || r.SessionID != starts[span.First].SessionID {
+			continue
+		}
+		if r.Usage == nil {
+			conflicting[r.TurnID] = true
+			continue
+		}
+		if prev, ok := seen[r.NativeKey]; ok {
+			if prev.TurnID != r.TurnID || prev.Model != r.Model || !reflect.DeepEqual(prev.Usage, r.Usage) {
+				conflicting[prev.TurnID], conflicting[r.TurnID] = true, true
+			}
+			continue
+		}
+		seen[r.NativeKey] = r
+		u := r.Usage
+		span.Responses = append(span.Responses, activitystore.CodexResponse{Model: r.Model, ID: store.ScopedID("codex-response", r.NativeKey), Input: u.Input, Cached: u.CachedInput, Write: u.CacheWrite, Output: u.Output, Reasoning: u.Reasoning})
+	}
+	if len(conflicting) != 0 {
+		for turn := range conflicting {
+			byTurn[turn].Responses = nil
+		}
+		return ErrNativeResourceDeferred
+	}
+	return nil
+}
+
+// Some reconstructed rollouts flush the previous completion on the next
+// submission. Require an explicit receipt in the new turn and the adjacent
+// physical message. A repeated text in another turn is not a locator.
+func orderedCodex(input []ai.LocalActivityRecord) []ai.LocalActivityRecord {
+	rs := append([]ai.LocalActivityRecord(nil), input...)
+	legacy := map[string]bool{}
+	for i := 1; i+1 < len(rs); i++ {
+		start, receipt := rs[i], rs[i+1]
+		if start.Kind != "task_started" || receipt.Kind != "user_receipt" || receipt.TurnID != start.TurnID || receipt.SessionID != start.SessionID || receipt.NodeID == "" {
+			continue
+		}
+		j := i - 1
+		if rs[j].Kind == "task_complete" || rs[j].Kind == "turn_aborted" {
+			j--
+		}
+		if j < 0 {
+			continue
+		}
+		msg := rs[j]
+		if msg.Role != "user" || msg.SessionID != start.SessionID || msg.NodeID != receipt.NodeID || msg.Timestamp.After(start.Timestamp) || (msg.TurnID != "" && msg.TurnID != start.TurnID) {
+			continue
+		}
+		if i > j+1 && rs[j+1].SessionID != start.SessionID {
+			continue
+		}
+		copy(rs[j:i], rs[j+1:i+1])
+		msg.Timestamp = start.Timestamp
+		msg.TurnID = start.TurnID
+		rs[i] = msg
+		legacy[start.TurnID] = true
+	}
+	// For reconstructed turns use the final observed work as a lower
+	// bound, never the delayed close. Keep real monotonic durations intact.
+	var last ai.LocalActivityRecord
+	for i, r := range rs {
+		switch r.Kind {
+		case "task_started", "turn_aborted":
+			last = ai.LocalActivityRecord{}
+		case "task_complete":
+			if legacy[r.TurnID] && r.DurationMS == nil {
+				if last.SessionID != r.SessionID || last.Timestamp.After(r.Timestamp) {
+					rs[i].Kind = "turn_aborted"
+				} else {
+					rs[i].Timestamp = last.Timestamp
+				}
+			}
+			last = ai.LocalActivityRecord{}
+		default:
+			if r.Role == "assistant" || r.Kind == "token_count" {
+				last = r
+			}
+		}
+	}
+	return rs
+}
+
+// A damaged lifecycle pair must not poison subsequent independent turns.
+// Resume only after a terminal record and a new, unique, explicitly receipted
+// turn. Overlapping or reused IDs remain unresolved.
+func measuredSegments(events []activitysegment.Event) []activitysegment.Event {
+	counts := map[string]int{}
+	for _, e := range events {
+		if e.Kind == "task_started" || e.Kind == "task_complete" || e.Kind == "turn_aborted" {
+			counts[e.TurnID]++
+		}
+	}
+	var out []activitysegment.Event
+	begin := 0
+	for i, e := range events {
+		if i == 0 || e.Kind != "task_started" || counts[e.TurnID] != 2 {
+			continue
+		}
+		prev := events[i-1].Kind
+		if prev != "task_complete" && prev != "turn_aborted" {
+			continue
+		}
+		for _, r := range events[i+1:] {
+			if r.Kind == "task_started" || r.Kind == "task_complete" || r.Kind == "turn_aborted" {
+				break
+			}
+			if r.Kind == "user_receipt" && r.TurnID == e.TurnID && r.SessionID == e.SessionID {
+				out = append(out, activitysegment.Codex(events[begin:i])...)
+				begin = i
+				break
+			}
+		}
+	}
+	out = append(out, activitysegment.Codex(events[begin:])...)
+	for i, r := range out {
+		if counts[r.TurnID] != 2 {
+			out[i].Status = "conflict"
+		}
+	}
+	return out
+}

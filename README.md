@@ -1,35 +1,22 @@
 # Clockoli CLI
 
-Local-first AI agent activity collector for Clockoli. GitHub remains the storage and synchronization backend; no Clockoli-hosted backend is required.
-
-## Bootstrap
-
-The repository was initialized from [WakaTime CLI](https://github.com/wakatime/wakatime-cli) at commit `7ab26b5db6fe233fd7ead543bf70ffae2dd7c188` (BSD-3-Clause). Preserve its original copyright, license and history.
-
-The upstream history and license are retained. Clockoli now has its own local-only entrypoint; the upstream packages remain in the tree for reuse. The Go module is github.com/Clockoli/cli; upstream history and copyright notices are retained. Do not use the inherited WakaTime installer or release scripts.
-
-## Development snapshot
+Clockoli matches local AI agent work to existing Clockoli tasks and stores confirmed analytics in your personal time-data branch.
 
 ```sh
-go build -o clockoli .
-./clockoli version
-./clockoli scan --since 2026-11-25T00:00:00Z
-./clockoli scan --harness hermes
+clockoli init
+clockoli start
+clockoli status
+clockoli stop
 ```
 
-The scan outputs allowlisted JSON observations from Codex, Claude Code, Hermes and OpenCode. Codex also has explicit lifecycle turns; Hermes also reads timestamped user, assistant and tool messages directly from its SQLite database (including committed WAL). These are evidence, not fabricated turn durations. Other sources currently expose observations only. Scans are snapshots with isolated temporary cursors and per-run pseudonymous IDs, not a durable daemon or synchronization format. No API key, network submission, WakaTime config changes, or raw prompt output is required. A partial scan exits nonzero while retaining its JSON report. Zero observations does not prove the agent is absent.
+`init` connects to your existing Clockoli time repository using Git and your GitHub SSH account. Enter a repository or personal-branch URL, or use `owner/repository`. Clockoli verifies branch ownership and access. An existing valid connection is reused.
 
-GitHub sync, durable identities, matching, daemon lifecycle and non-Codex turn reconstruction are not implemented yet.
+`start` starts the native background job. Clockoli reads local agent histories, uses the authenticated Codex CLI for task attribution, and publishes confirmed analytics to the connected personal branch. Ordinary collection runs every 3 minutes and semantic matching runs every 30 minutes when due. New confirmed resources also publish after collection-only cycles. The first start includes eligible historical work already confirmed in the local ledger.
 
-## Scope
+Native collection supports Codex, Claude Code, Hermes and OpenCode. Coverage depends on the available histories and their native measurements. Published records include confirmed task references, AI execution intervals, models when available and native resource measurements. Agent conversations, prompts, outputs and attribution receipts are kept out of the repository. Human time stays in its existing files. The CLI can operate with Chrome closed. The browser extension reads published results in AI Analytics from the same authorized Git repository, including from another computer.
 
-- One Go executable for macOS, Linux and Windows, including remote servers.
-- Automatic local discovery and read-only collection from Codex, Claude Code, Hermes and OpenCode.
-- Reuse upstream parsers, checkpointing, Git context and offline queue algorithms.
-- Preserve observed turn boundaries and distinguish uncertain timing; never infer human inactivity from absent agent events.
-- Match against actual Clockoli timer records locally, without mandatory paid LLM APIs.
-- Export only allowlisted metadata to private GitHub storage; no raw prompts, code, tool output, secrets or absolute paths.
-- Optional harness integrations may trigger collection; never require project instructions or MCP configuration.
-- Keep agent observations separate from human billing records.
+`status` shows the repository, scheduler, recent work, Git publication, and any action needed. If Git or SSH is temporarily unavailable, the background job keeps collecting locally and retries. `stop` safely finishes the in-flight cycle and pauses future work. Restarting keeps the connection, measured resources and pending work. Historical Git revisions retain records already published. If status is degraded, check the source and publication diagnostics before reconnecting an already initialized installation.
 
-The browser extension lives at https://github.com/Clockoli/clockoli.
+Requires Git, OpenSSH, an SSH key available to your user session and an authenticated Codex CLI. Background jobs use launchd on macOS, systemd on Linux and Task Scheduler on Windows.
+
+[AI Record v1](docs/git-ai-record-v1.md) · [Developer diagnostics](docs/cli-diagnostics.md) · [WakaTime parser reuse](docs/native-generic/phase5/README.md)

@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,12 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/Clockoli/cli/pkg/log"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/Clockoli/cli/pkg/log"
 )
 
 type panicParser struct{}
@@ -39,6 +42,14 @@ func (heartbeatsParser) Name() string {
 }
 
 type errorParser struct{}
+
+type mixedSQLitePanicParser struct{ provider genericAIProvider }
+
+func (p mixedSQLitePanicParser) Parse(ctx context.Context) (Heartbeats, error) {
+	return parseGenericAIProvider(ctx, p.provider)
+}
+
+func (mixedSQLitePanicParser) Name() string { return "mixed-sqlite-panic" }
 
 func (errorParser) Parse(context.Context) (Heartbeats, error) {
 	return nil, errors.New("failed")
@@ -82,6 +93,122 @@ func TestParseHeartbeats_Error(t *testing.T) {
 
 	require.EqualError(t, err, "failed")
 	assert.Nil(t, heartbeats)
+}
+
+// Exercise the collector boundary: file failure must not discard a committed
+// SQLite row or resend a valid prefix of an unchanged malformed file.
+func TestAISyncMixedGenericSourcesPartialRetry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("WAKATIME_HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	paths, err := kiloCodePaths(t.Context())
+	require.NoError(t, err)
+	root := paths.roots[0]
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "task"), 0o700))
+	file := filepath.Join(root, "task", "ui_messages.json")
+	line := `{"timestamp":"2026-09-06T12:02:00Z","session_id":"file","input_tokens":11}` + "\n"
+	require.NoError(t, os.WriteFile(file, []byte(line+strings.Repeat("x", maxTranscriptLineSize+1)), 0o600))
+	require.NoError(t, os.MkdirAll(paths.sqliteRoots[0], 0o700))
+	dbPath := filepath.Join(paths.sqliteRoots[0], "state.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"db","input_tokens":13}`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	badDB := filepath.Join(paths.sqliteRoots[0], "broken.db")
+	require.NoError(t, os.WriteFile(badDB, []byte("not a database"), 0o600))
+	v := viper.New()
+	v.Set("internal-config", filepath.Join(home, "internal.cfg"))
+	var logs bytes.Buffer
+	ctx := log.ToContext(t.Context(), log.New(&logs))
+	sync := func() Heartbeats {
+		t.Helper()
+		got, err := parseAIHeartbeats(ctx, time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC), nil, Config{V: v})
+		require.NoError(t, err)
+		var result Heartbeats
+		for _, h := range got {
+			if h.AISession == "file" || h.AISession == "db" || h.AISession == "db-new" {
+				result = append(result, h)
+			}
+		}
+		return result
+	}
+	first := sync()
+	require.Len(t, first, 2, "file prefix and independently committed SQLite row")
+	assert.ElementsMatch(t, []int64{11, 13}, []int64{first[0].AIInputTokens, first[1].AIInputTokens})
+	assert.NotContains(t, logs.String(), root)
+	assert.Empty(t, sync(), "unchanged malformed file must not duplicate prefix or cursor rows")
+	require.NoError(t, os.WriteFile(file, []byte(line+`{"timestamp":"2026-09-06T12:03:00Z","session_id":"file","input_tokens":17}`+"\n"), 0o600))
+	require.NoError(t, os.Remove(badDB))
+	db, err = sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO events VALUES (?)`, `{"timestamp":"2026-09-06T12:02:30Z","session_id":"db-new","input_tokens":19}`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	third := sync()
+	require.Len(t, third, 2, "successful file filtering must leave older SQLite rows intact")
+	assert.ElementsMatch(t, []int64{17, 19}, []int64{third[0].AIInputTokens, third[1].AIInputTokens})
+	assert.Empty(t, sync())
+}
+
+func TestMixedSQLiteCursorRowsSurviveLaterTablePanic(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WAKATIME_HOME", home)
+	dbPath := filepath.Join(home, "provider.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	for _, table := range []string{"first", "second"} {
+		_, err = db.Exec(`CREATE TABLE ` + table + ` (payload TEXT)`)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO `+table+` VALUES (?)`, `{"timestamp":"2026-09-06T12:01:00Z","session_id":"`+table+`","input_tokens":13}`)
+		require.NoError(t, err)
+	}
+	require.NoError(t, db.Close())
+	filePath := filepath.Join(home, "messages.json")
+	require.NoError(t, os.WriteFile(filePath, []byte(`{"timestamp":"2026-09-06T12:02:00Z","session_id":"file","input_tokens":7}`), 0o600))
+
+	panicSecond := true // Provider-local callback, never a process-global hook.
+	parser := mixedSQLitePanicParser{}
+	parser.provider = genericAIProvider{
+		parser: parser, roots: []string{filePath}, extensions: map[string]bool{".json": true},
+		sqliteRoots: []string{dbPath}, sqliteTables: []string{"first", "second"},
+		config: ParserConfig{After: time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC)},
+		sqliteEvents: func(table string, row map[string]any) []genericAIEvent {
+			if table == "second" && panicSecond {
+				panic("synthetic second table failure")
+			}
+			return []genericAIEvent{genericAIEventFromValue(genericAISQLiteDecodeRow(row))}
+		},
+	}
+	ctx := context.WithValue(t.Context(), genericAIResultKey{}, &genericAIResult{})
+	parsed, parseErr := parseHeartbeats(ctx, parser, nil)
+	require.ErrorContains(t, parseErr, "synthetic second table failure")
+	require.Empty(t, parsed, "panic boundary clears direct parser result")
+	cursorPath, err := genericAISQLiteCursorPath(ctx, parser.provider, dbPath, "first")
+	require.NoError(t, err)
+	cursor, err := readGenericAISQLiteCursor(cursorPath)
+	require.NoError(t, err)
+	require.NotNil(t, cursor.RowID, "first table has already committed its cursor")
+	got := collectAIParserHeartbeats(ctx, nil, parser, parsed, parseErr, nil, nil)
+	require.Len(t, got, 2, "file and cursor-backed first table row must survive later panic")
+	assert.Equal(t, "file", got[0].AISession)
+	assert.Equal(t, int64(7), got[0].AIInputTokens)
+	assert.Equal(t, "first", got[1].AISession)
+	assert.Equal(t, int64(13), got[1].AIInputTokens)
+
+	panicSecond = false
+	ctx = context.WithValue(t.Context(), genericAIResultKey{}, &genericAIResult{})
+	parsed, parseErr = parseHeartbeats(ctx, parser, nil)
+	require.NoError(t, parseErr)
+	got = collectAIParserHeartbeats(ctx, nil, parser, parsed, parseErr, nil, nil)
+	require.Len(t, got, 2, "uncheckpointed file repeats, but committed SQLite row does not")
+	assert.Equal(t, "file", got[0].AISession)
+	assert.Equal(t, "second", got[1].AISession)
 }
 
 func TestCaptureAIParsingLogsVerbose(t *testing.T) {

@@ -1,0 +1,4 @@
+Clockoli local fork of modernc.org/sqlite v1.60.1
+Copyright (c) 2026 Clockoli contributors.
+
+The additions in fcntl.go and opened_identity_{unix,windows,unsupported}.go expose the physical identity of SQLite's already-opened main database file through the driver's pinned connection. The original modernc.org/sqlite LICENSE and LICENSE-3RD-PARTY.md are retained; these additions are distributed under the same BSD-3-Clause terms. This notice does not imply endorsement by the upstream authors.

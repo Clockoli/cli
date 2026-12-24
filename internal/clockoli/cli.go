@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -127,13 +128,67 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && (args[0] == "init" || args[0] == "start" || args[0] == "stop" || args[0] == "status" && (len(args) == 1 || len(args) == 2 && (args[1] == "--help" || args[1] == "-h"))) {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			fmt.Fprintln(stdout, "Usage: clockoli "+args[0])
+			return 0
+		}
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "Usage: clockoli "+args[0])
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := runLifecycle(ctx, args[0], stdout); err != nil {
+			fmt.Fprintln(stderr, "Clockoli:", err)
+			return 1
+		}
+		return 0
+	}
+	if len(args) > 0 && args[0] == "import-chats" {
+		return runImportChats(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "match-chats" {
+		return runMatchChats(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "import-chatgpt" {
+		return runImportChatGPT(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "match-chatgpt" {
+		return runMatchChatGPT(args[1:], stdout, stderr)
+	}
+	if len(args) == 2 && args[0] == "help" && args[1] == "diagnostics" {
+		writeDiagnosticsHelp(stdout)
+		return 0
+	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli scan [--since RFC3339] [--harness all|codex|claude|hermes|opencode]\n       clockoli version")
+		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli init | start | stop | status")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {
 		fmt.Fprintln(stdout, Version)
 		return 0
+	}
+	if args[0] == "generic" {
+		return runGeneric(args[1:], stdout, stderr)
+	}
+	if args[0] == "attribution" {
+		return runAttribution(args, stdout, stderr)
+	}
+	if args[0] == "status" || args[0] == "stats" || args[0] == "diagnose" {
+		return runPersistentRead(args, stdout, stderr)
+	}
+	if args[0] == "collect" {
+		return runPersistentCollect(args, stdout, stderr)
+	}
+	if args[0] == "import" {
+		return runTimeImport(args, stdout, stderr)
+	}
+	if args[0] == "enrich" {
+		return runTimeEnrichment(args, stdout, stderr)
+	}
+	if args[0] == "match" || args[0] == "report" || args[0] == "candidates" || args[0] == "explain" || args[0] == "decide" {
+		return runTimeAttribution(args, stdout, stderr)
 	}
 	if args[0] != "scan" {
 		fmt.Fprintln(stderr, "Unknown Clockoli command. Run clockoli --help.")

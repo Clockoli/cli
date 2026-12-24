@@ -2,9 +2,13 @@
 
 package ai
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
-func aiSQLiteBudgetContext(ctx context.Context) context.Context { return ctx }
+func aiSQLiteBudgetContext(ctx context.Context) context.Context                      { return ctx }
+func aiSQLiteBudgetWithTimeout(ctx context.Context, _ time.Duration) context.Context { return ctx }
 
 func parseGenericAISQLite(context.Context, genericAIProvider) (Heartbeats, error) {
 	return Heartbeats{}, nil

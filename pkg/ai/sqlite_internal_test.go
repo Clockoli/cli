@@ -72,7 +72,7 @@ func TestGenericAISQLiteContinuesAfterCorruptDatabase(t *testing.T) {
 
 	provider := genericAIProvider{parser: ZCode{}, sqliteRoots: []string{corrupt, path}}
 	got, err := parseGenericAISQLite(t.Context(), provider)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "sqlite store read incomplete")
 	require.Len(t, got, 1)
 	assert.Equal(t, int64(10), got[0].AIInputTokens)
 	assert.Equal(t, "ZCode s", got[0].Entity)
@@ -316,6 +316,18 @@ func TestAISQLiteTimeBudgetDoesNotCancelOtherParsers(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
+func TestAISQLiteLocalTimeoutPreservesDefaultBudget(t *testing.T) {
+	ctx := aiSQLiteBudgetWithTimeout(aiSQLiteBudgetContext(t.Context()), 15*time.Second)
+	ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).spent = aiSQLiteTimeout
+	parseCtx, cancel := aiSQLiteContext(ctx)
+	defer cancel()
+	deadline, ok := parseCtx.Deadline()
+	require.True(t, ok)
+	require.Greater(t, time.Until(deadline), 8*time.Second)
+	require.NoError(t, parseCtx.Err())
+	require.NoError(t, ctx.Err())
+}
+
 func BenchmarkGenericAISQLiteUnchanged(b *testing.B) {
 	b.Setenv("WAKATIME_HOME", b.TempDir())
 	path := filepath.Join(b.TempDir(), "agent.sqlite")
@@ -460,7 +472,7 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
 		})
 	}
 	got, err := parseGenericAISQLiteDB(budget(), provider, path)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "byte budget")
 	require.Len(t, got, 1)
 
 	_, err = db.Exec(`UPDATE first SET payload = replace(payload, '10', '20')`)
@@ -468,7 +480,7 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
 
 	provider.config.After = time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC)
 	got, err = parseGenericAISQLiteDB(budget(), provider, path)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "byte budget")
 	require.Len(t, got, 1)
 	assert.Equal(t, int64(10), got[0].AIInputTokens)
 }
