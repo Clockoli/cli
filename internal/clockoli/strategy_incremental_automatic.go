@@ -174,20 +174,17 @@ func committedResourceDeadline(bytes int64) time.Duration {
 }
 
 func reconcileBackgroundResources(ctx context.Context, root string, report collectionReport, window activityWindow) resourceReconciliation {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	store, err := activitystore.OpenExistingWritable(ctx, activitystore.Options{DBPath: filepath.Join(root, "activity.sqlite"), ConfigDir: root})
 	if err != nil {
 		return resourceReconciliation{Deferred: 1, Reason: "resource_ledger_unavailable"}
 	}
 	defer store.Close()
-	hermes := reconcileBackgroundHermesUsage(ctx, store, root, report, window)
 	active, err := store.LinkedJSONLSources(ctx, "codex")
 	if err != nil {
 		return resourceReconciliation{Deferred: 1, Reason: "resource_link_inventory_unavailable"}
 	}
 	if len(active) == 0 {
-		return hermes
+		return reconcileBackgroundHermesUsage(ctx, store, root, report, window)
 	}
 	inputs := map[string]committedMatchingInput{}
 	if _, _, err := automaticCollectMatchingInputs(ctx, root, report, map[string]bool{"codex": true}, inputs); err != nil {
@@ -203,6 +200,7 @@ func reconcileBackgroundResources(ctx context.Context, root string, report colle
 		inputs[key] = input
 	}
 	result := reconcileCommittedResources(ctx, store, root, inputs)
+	hermes := reconcileBackgroundHermesUsage(ctx, store, root, report, window)
 	result.Refreshed += hermes.Refreshed
 	result.Deferred += hermes.Deferred
 	if result.Reason == "" {
@@ -221,7 +219,7 @@ func reconcileBackgroundHermesUsage(ctx context.Context, store *activitystore.St
 }
 
 func refreshCommittedHermesUsage(ctx context.Context, store *activitystore.Store, root string, window activityWindow) (result resourceReconciliation) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	sources, err := ai.LocalHermesSQLiteSources(ctx)
 	if err != nil {
@@ -230,7 +228,14 @@ func refreshCommittedHermesUsage(ctx context.Context, store *activitystore.Store
 	for _, source := range sources {
 		if err := refreshHermesUsageSource(ctx, store, root, source.Path, window); err != nil {
 			result.Deferred++
-			result.Reason = "hermes_usage_proof_deferred"
+			switch {
+			case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+				result.Reason = "hermes_usage_time_limit"
+			case errors.Is(err, activitystore.ErrConflict):
+				result.Reason = "hermes_usage_snapshot_changed"
+			default:
+				result.Reason = "hermes_usage_proof_deferred"
+			}
 		} else {
 			result.Refreshed++
 		}
