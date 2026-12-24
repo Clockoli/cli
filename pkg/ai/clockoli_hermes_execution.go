@@ -103,6 +103,7 @@ type HermesInterval struct {
 	Delegated  [][2]int64
 	Usage      *HermesOwnedUsage
 	SessionID  string
+	Model      string
 	Evidence   string
 	Background string
 	Start, End int64
@@ -413,12 +414,36 @@ func hermesChildren(ctx context.Context, tx *sql.Tx, path string, m LocalHermesD
 
 var hermesResume = regexp.MustCompile(`^\[ASYNC DELEGATION BATCH COMPLETE — ([a-zA-Z0-9_-]{1,128})\]`)
 
+// Attribute the runtime of a parent interval only when the native session
+// model is corroborated by every recorded main-stream model call. Auxiliary
+// calls and delegated sessions do not describe the parent's runtime.
+func hermesParentModel(ctx context.Context, tx *sql.Tx, session string) (string, error) {
+	var supported bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='model')
+ AND (SELECT count(*) FROM pragma_table_info('session_model_usage') WHERE name IN ('session_id','task','api_call_count','model'))=4`).Scan(&supported); err != nil || !supported {
+		return "", err
+	}
+	var model string
+	err := tx.QueryRowContext(ctx, `SELECT s.model FROM sessions s
+ JOIN session_model_usage u ON u.session_id=s.id AND u.task='' AND u.api_call_count>0
+ WHERE s.id=? AND s.model<>'' AND octet_length(s.model)<=128
+ GROUP BY s.id HAVING count(*)=count(u.model) AND min(u.model)=s.model AND max(u.model)=s.model`, session).Scan(&model)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return model, err
+}
+
 // Read only lifecycle metadata in the direct request's own session. A stop
 // closes the interval even when the TUI remains open. Only a native receipt
 // for an owned delegation can reopen it. No tool body is needed here.
 func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end time.Time, owned map[string]bool) ([]HermesInterval, error) {
 	var supported int
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('messages') WHERE name='finish_reason'").Scan(&supported); err != nil || supported == 0 {
+		return nil, err
+	}
+	model, err := hermesParentModel(ctx, tx, m.SessionID)
+	if err != nil {
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id,role,timestamp,coalesce(display_kind,''),coalesce(finish_reason,''),coalesce(tool_name,''),
@@ -439,7 +464,7 @@ func hermesParent(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage, end
 	}
 	closePart := func(partial bool) {
 		if start > 0 && last > start {
-			out = append(out, HermesInterval{SessionID: m.SessionID, Start: start, End: last, Partial: partial})
+			out = append(out, HermesInterval{SessionID: m.SessionID, Model: model, Start: start, End: last, Partial: partial})
 		}
 		start = 0
 	}
@@ -886,20 +911,24 @@ func hermesRestated(ctx context.Context, tx *sql.Tx, id int64) bool {
 func hermesCompressionInterval(ctx context.Context, tx *sql.Tx, m, resume LocalHermesDateMessage) (HermesInterval, bool) {
 	var part HermesInterval
 	var tail float64
+	var model sql.NullString
 	at := float64(resume.Timestamp.UnixMilli()) / 1000
 	err := tx.QueryRowContext(ctx, `WITH tail AS (SELECT timestamp,role,tool_name FROM messages WHERE session_id=?1
  ORDER BY timestamp DESC,id DESC LIMIT 1)
- SELECT t.timestamp FROM tail t JOIN sessions p ON p.id=?1
+ SELECT t.timestamp, CASE WHEN count(*)=count(u.model) AND count(DISTINCT u.model)=1
+   AND max(octet_length(u.model))<=128 THEN min(u.model) END
+ FROM tail t JOIN sessions p ON p.id=?1
+ JOIN session_model_usage u ON u.session_id=p.id AND u.task='compression' AND u.api_call_count>0
  WHERE t.role='tool' AND t.tool_name NOT IN ('clarify','ask_user') AND t.timestamp<?2
  AND p.end_reason='compression' AND abs(p.ended_at-?2)<1
- AND EXISTS(SELECT 1 FROM session_model_usage u WHERE u.session_id=p.id AND u.task='compression' AND u.api_call_count>0
  AND ((u.first_seen BETWEEN t.timestamp AND ?2+1 AND abs(u.first_seen-?2)<1)
- OR (u.last_seen BETWEEN t.timestamp AND ?2+1 AND abs(u.last_seen-?2)<1)))`, m.SessionID, at).Scan(&tail)
+ OR (u.last_seen BETWEEN t.timestamp AND ?2+1 AND abs(u.last_seen-?2)<1))
+ GROUP BY t.timestamp`, m.SessionID, at).Scan(&tail, &model)
 	if err != nil {
 		return part, false
 	}
 	lo, e := localHermesPageTime(tail)
-	part = HermesInterval{SessionID: m.SessionID, Start: lo.UnixMilli(), End: resume.Timestamp.UnixMilli(), Partial: true}
+	part = HermesInterval{SessionID: m.SessionID, Model: model.String, Start: lo.UnixMilli(), End: resume.Timestamp.UnixMilli(), Partial: true}
 	return part, e == nil && part.Start >= m.Timestamp.UnixMilli() && part.Start < part.End
 }
 

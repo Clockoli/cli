@@ -265,6 +265,7 @@ func TestInstructionSpansRequireLivePublication(t *testing.T) {
 		t.Fatal(e)
 	}
 	d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+	d.SemanticState, p.SemanticState = "assigned", "assigned"
 	p.Decisions = []ReconciliationDecision{d}
 	if e := s.PublishReconciliationCandidateSet(ctx, p); e != nil {
 		t.Fatal(e)
@@ -273,6 +274,32 @@ func TestInstructionSpansRequireLivePublication(t *testing.T) {
 	span := InstructionSpan{Evidence: d.EvidenceID, Basis: "derived-parent", Start: 900, End: 1100}
 	if e := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); e != nil {
 		t.Fatal(e)
+	}
+	before, err := s.GitPublicationWork(ctx, p.ScopeID, 2000)
+	if err != nil || len(before.Measurements) != 1 {
+		t.Fatal("missing original operation", err)
+	}
+	revisionBefore, err := s.GitWorkRevision(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	span.Model = "gpt-5"
+	if err := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.GitPublicationWork(ctx, p.ScopeID, 2000)
+	if err != nil || len(after.Measurements) != len(before.Measurements) {
+		t.Fatal("model enrichment changed the operation count", err)
+	}
+	for k, old := range before.Measurements {
+		current := after.Measurements[k]
+		if current == nil || current.Model != span.Model || old.Model != "" ||
+			current.At != old.At || *current.Duration != *old.Duration || current.Counters != old.Counters {
+			t.Fatal("model enrichment changed operation identity or resources")
+		}
+	}
+	if revision, err := s.GitWorkRevision(ctx); err != nil || revision == revisionBefore {
+		t.Fatal("model enrichment did not invalidate publication freshness", err)
 	}
 	for i := 0; i < 2; i++ {
 		r, e := s.TimeReport(ctx, 0, 2000)

@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 38
+const schemaVersion = 39
 
 type Options struct {
 	ConfigDir string
@@ -1424,6 +1424,12 @@ func (s *Store) migrate(ctx context.Context) error {
  BEGIN DELETE FROM reconciliation_decisions WHERE evidence_id=old.id; END;
  PRAGMA user_version=38`); e != nil {
 			return errors.New("activitystore: observation evidence migration failed")
+		}
+	}
+	if v < 39 {
+		if _, e = tx.ExecContext(ctx, `ALTER TABLE instruction_spans ADD COLUMN model TEXT;
+ PRAGMA user_version=39`); e != nil {
+			return errors.New("activitystore: instruction model migration failed")
 		}
 	}
 	var verifier string

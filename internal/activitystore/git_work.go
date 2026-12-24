@@ -232,7 +232,7 @@ func (s *Store) GitWorkRevision(ctx context.Context) (string, error) {
    FROM turns t WHERE t.session_id IN sessions ORDER BY 1`,
 		prefix + ` SELECT json_array(x.operation_id,x.evidence_id,x.completed_ms,x.duration_ms,x.usage_id,x.derived,x.child_session_id,s.generation=x.source_generation)
    FROM native_executions x JOIN published p ON p.evidence_id=x.evidence_id JOIN sources s ON s.source_id=x.source_id ORDER BY 1`,
-		prefix + ` SELECT json_array(i.operation_id,i.evidence_id,i.start_ms,i.end_ms,i.usage_id,i.basis,i.first_offset,i.last_offset,s.generation=i.generation,
+		prefix + ` SELECT json_array(i.operation_id,i.evidence_id,i.start_ms,i.end_ms,i.usage_id,i.basis,i.first_offset,i.last_offset,s.generation=i.generation,i.model,
        r.interrupted,r.dependencies)
    FROM instruction_spans i JOIN published p ON p.evidence_id=i.evidence_id JOIN sources s ON s.source_id=i.source_id
    LEFT JOIN codex_turn_proofs r ON r.source_id=i.source_id AND r.operation_id=i.operation_id ORDER BY 1`,

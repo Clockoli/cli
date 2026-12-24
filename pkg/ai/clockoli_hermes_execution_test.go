@@ -95,6 +95,26 @@ func TestInstructionHermesBoundaries(t *testing.T) {
 	if e != nil || len(parts) != 1 || parts[0].End != 121000 || !parts[0].Partial {
 		t.Fatal("missing cutoff prefix", parts, e)
 	}
+	if parts[0].Model != "" {
+		t.Fatal("older native schema claimed a model", parts)
+	}
+	if _, err := tx.Exec(`CREATE TABLE sessions(id TEXT,model TEXT);
+ CREATE TABLE session_model_usage(session_id TEXT,model TEXT,task TEXT,api_call_count INTEGER);
+ INSERT INTO sessions VALUES('s','gpt-5');
+ INSERT INTO session_model_usage VALUES('s','gpt-5','',2),('s','gpt-4','compression',1),('child','gpt-4','',2);`); err != nil {
+		t.Fatal(err)
+	}
+	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), map[string]bool{"deleg_abc": true})
+	if e != nil || len(parts) != 2 || parts[0].Model != "gpt-5" || parts[1].Model != "gpt-5" {
+		t.Fatal("native main model should label intervals independently of auxiliary calls", parts, e)
+	}
+	if _, err := tx.Exec("INSERT INTO session_model_usage VALUES('s','gpt-4','',1)"); err != nil {
+		t.Fatal(err)
+	}
+	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), nil)
+	if e != nil || len(parts) != 1 || parts[0].Model != "" {
+		t.Fatal("multiple main models cannot label an interval", parts, e)
+	}
 	if _, err := tx.Exec("UPDATE messages SET display_kind='hidden',finish_reason=NULL WHERE id=4"); err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +131,43 @@ func TestInstructionHermesBoundaries(t *testing.T) {
 	parts, e = hermesParent(context.Background(), tx, m, time.Unix(180, 0), nil)
 	if e != nil || len(parts) != 2 || parts[0].End != 110000 || parts[1].Start != 121000 {
 		t.Fatal("included clarification wait", parts, e)
+	}
+}
+
+func TestHermesCompressionIntervalUsesItsOwnBillingModel(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,timestamp,role,tool_name);
+ CREATE TABLE sessions(id,end_reason,ended_at);
+ CREATE TABLE session_model_usage(session_id,task,model,api_call_count,first_seen,last_seen);
+ INSERT INTO messages VALUES(1,'parent',120.0,'tool','terminal');
+ INSERT INTO sessions VALUES('parent','compression',129.0);
+ INSERT INTO session_model_usage VALUES
+   ('parent','','gpt-5',1,128.9,129.0),
+   ('parent','compression','gpt-4',1,128.9,129.0),
+   ('parent','compression','gpt-3',1,110.0,110.0);`); err != nil {
+		t.Fatal(err)
+	}
+	m := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{SessionID: "parent", Timestamp: time.Unix(110, 0)}}
+	resume := LocalHermesDateMessage{LocalHermesRow: LocalHermesRow{SessionID: "successor", Timestamp: time.Unix(129, 0)}}
+	part, ok := hermesCompressionInterval(context.Background(), tx, m, resume)
+	if !ok || part.Start != 120000 || part.End != 129000 || part.Model != "gpt-4" || part.Usage != nil {
+		t.Fatal(part, ok)
+	}
+	if _, err = tx.Exec("UPDATE session_model_usage SET last_seen=129.0 WHERE model='gpt-3'"); err != nil {
+		t.Fatal(err)
+	}
+	next, ok := hermesCompressionInterval(context.Background(), tx, m, resume)
+	if !ok || part.Start != next.Start || part.End != next.End || next.Model != "" || next.Usage != nil {
+		t.Fatal(next, ok)
 	}
 }
 

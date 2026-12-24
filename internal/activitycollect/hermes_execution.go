@@ -95,7 +95,7 @@ func CollectLinkedHermesWithHistory(ctx context.Context, store *activitystore.St
 			if i == len(parts)-1 && span[1] == parent.End && !parent.Partial {
 				proof = hermesProof(parent.Usage)
 			}
-			spans = append(spans, activitystore.InstructionSpan{Proof: proof, Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis})
+			spans = append(spans, activitystore.InstructionSpan{Proof: proof, Evidence: parent.Evidence, Start: span[0], End: span[1], Basis: basis, Model: parent.Model})
 		}
 	}
 	var proofs []activitystore.HermesSessionProof

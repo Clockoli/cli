@@ -213,6 +213,7 @@ type InstructionSpan struct {
 	Proof                    *HermesProof
 	Responses                []CodexResponse
 	Evidence, Basis, Process string
+	Model                    string
 	Start, End, First, Last  int64
 }
 
@@ -263,7 +264,7 @@ func (s *Store) reconcileHermesProcesses(ctx context.Context, tx *sql.Tx, source
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans VALUES(?,?,?,?,?,?,?,0,0,NULL)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans(source_id,generation,evidence_id,operation_id,start_ms,end_ms,basis,first_offset,last_offset,usage_id) VALUES(?,?,?,?,?,?,?,0,0,NULL)
  ON CONFLICT(source_id,operation_id) DO UPDATE SET generation=excluded.generation
  WHERE instruction_spans.evidence_id=excluded.evidence_id AND instruction_spans.basis='background-tool'`,
 			source, generation, span.Evidence, op, span.Start, span.End, span.Basis); err != nil {
@@ -353,9 +354,10 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 				return e
 			}
 		}
-		r, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(
+		r, err := tx.ExecContext(ctx, `INSERT INTO instruction_spans(source_id,generation,evidence_id,operation_id,start_ms,end_ms,basis,first_offset,last_offset,usage_id,model)
+ SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(
   SELECT 1 FROM observations WHERE id=? AND source_id=? AND role='user' AND timestamp_ms<=?)`,
-			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, nullID(usage), v.Evidence, id, v.End)
+			id, cursor.Generation, v.Evidence, op, v.Start, v.End, v.Basis, v.First, v.Last, nullID(usage), nullID(modelName(v.Model)), v.Evidence, id, v.End)
 		if err != nil {
 			return err
 		}
@@ -530,31 +532,31 @@ const taskWorkQuery = `WITH RECURSIVE linked AS (` + currentWorkLinks + ` AND (?
  WHERE o.role IN ('assistant','tool') AND o.timestamp_ms>=e.at_ms
  GROUP BY e.ev HAVING count(o.completed_ms)=1 AND max(o.completed_ms)>=max(o.timestamp_ms)),
  work AS (
- SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, CASE WHEN x.derived=1 THEN 'derived-worker' ELSE '' END AS basis,0 AS first_offset,0 AS last_offset
+ SELECT a.*,x.operation_id,x.duration_ms,x.usage_id,x.child_session_id,x.completed_ms AS finished, CASE WHEN x.derived=1 THEN 'derived-worker' ELSE '' END AS basis,0 AS first_offset,0 AS last_offset,'' AS execution_model
  FROM linked a JOIN native_executions x ON x.evidence_id=a.evidence_id AND x.source_id=a.source_id AND x.source_generation=a.source_generation
  WHERE a.harness='hermes' AND NOT EXISTS (SELECT 1 FROM native_executions z WHERE z.source_id=x.source_id AND z.source_generation=x.source_generation AND z.child_session_id=x.child_session_id AND z.operation_id<>x.operation_id)
  AND x.completed_ms>=?1 AND x.completed_ms<?2
  UNION ALL
- SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,CASE WHEN json_array_length(proof.dependencies)>1 THEN 'shared-turn' ELSE i.basis END,i.first_offset,i.last_offset
+ SELECT a.*,i.operation_id,CASE WHEN proof.interrupted=1 THEN NULL ELSE i.end_ms-i.start_ms END,i.usage_id,a.session_id,i.end_ms,CASE WHEN json_array_length(proof.dependencies)>1 THEN 'shared-turn' ELSE i.basis END,i.first_offset,i.last_offset,coalesce(i.model,'')
  FROM linked a JOIN instruction_spans i ON i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation
  LEFT JOIN codex_turn_proofs proof ON proof.operation_id=i.operation_id AND proof.source_id=i.source_id
  WHERE i.end_ms>=?1 AND i.end_ms<?2
  UNION ALL
- SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0 FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
+ SELECT a.*,t.id,t.ended_ms-t.started_ms,NULL,t.session_id,t.ended_ms,'event-turn',0,0,'' FROM linked a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id
  WHERE a.harness IN ('codex','kimi')
  AND (a.harness<>'codex' OR (NOT EXISTS(SELECT 1 FROM instruction_spans x WHERE x.source_id=a.source_id AND x.generation=a.source_generation)
  AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.turn_id=t.id AND (o.role='assistant' OR o.kind='usage') AND o.timestamp_ms<a.timestamp_ms)))
  AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.evidence_id=a.evidence_id AND i.source_id=a.source_id AND i.generation=a.source_generation) AND t.status='completed' AND t.started_ms>0 AND t.ended_ms>=t.started_ms AND t.ended_ms>=?1 AND t.ended_ms<?2
  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.turn_id=t.id AND o.role='user' AND o.id<>a.evidence_id)
  UNION ALL
- SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0
+ SELECT a.*,a.turn_id,t.finish-a.timestamp_ms,NULL,a.session_id,t.finish,'event-turn',0,0,''
  FROM linked a JOIN terminal t ON t.ev=a.evidence_id
  WHERE t.finish>=?1 AND t.finish<?2 AND t.finish>a.timestamp_ms
  AND NOT EXISTS(SELECT 1 FROM boundaries z WHERE z.session_id=a.session_id AND z.role='user' AND z.id<>a.evidence_id AND z.timestamp_ms BETWEEN a.timestamp_ms AND t.finish)
- UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0 FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
+ UNION ALL SELECT a.*,NULL,NULL,NULL,a.session_id,a.timestamp_ms,'',0,0,'' FROM linked a WHERE a.timestamp_ms>=?1 AND a.timestamp_ms<?2)
  SELECT w.harness,w.finished,w.timestamp_ms,w.scope_id,w.evidence_id,w.task_id,w.operation_id,w.duration_ms,w.basis,
  coalesce(r.response_id,u.id),u.semantics,coalesce(r.input_tokens,u.input_tokens),coalesce(r.cached_tokens,u.cached_tokens),
- coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens),coalesce(r.model,u.model,''),u.native_total,coalesce(w.session_id,''),r.response_id IS NOT NULL
+ coalesce(r.cache_write_tokens,u.cache_write_tokens),coalesce(r.output_tokens,u.output_tokens),coalesce(r.reasoning_tokens,u.reasoning_tokens),coalesce(r.model,u.model,''),u.native_total,coalesce(w.session_id,''),r.response_id IS NOT NULL,w.execution_model
  FROM work w LEFT JOIN codex_responses r ON w.harness='codex' AND r.source_id=w.source_id AND r.operation_id=w.operation_id
  -- When a native response exists, probe a NULL usage key so SQLite
  -- cannot scan every counter in the same long session for each response.
@@ -604,13 +606,13 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	modelOf := map[*WorkSample]string{}
 	parentUsage := map[int]bool{}
 	for rows.Next() {
-		var scope, ev, task, agent, basis, model, session string
+		var scope, ev, task, agent, basis, model, session, executionModel string
 		var responseUsage bool
 		var native sql.NullInt64
 		var finished, at int64
 		var op, usage, semantics sql.NullString
 		var dur, in, cached, write, output, reason sql.NullInt64
-		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason, &model, &native, &session, &responseUsage); e != nil {
+		if e = rows.Scan(&agent, &finished, &at, &scope, &ev, &task, &op, &dur, &basis, &usage, &semantics, &in, &cached, &write, &output, &reason, &model, &native, &session, &responseUsage, &executionModel); e != nil {
 			return nil, e
 		}
 		if agent == "codex" && semantics.String == "cumulative" {
@@ -668,7 +670,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			}
 			if op.Valid {
 				for _, request := range dependencies {
-					p.recordMeasurement("operation", op.String, basis, request, task, "", finished, dur, [6]sql.NullInt64{})
+					p.recordMeasurement("operation", op.String, basis, request, task, executionModel, finished, dur, [6]sql.NullInt64{})
 				}
 			}
 			if usage.Valid {
@@ -708,6 +710,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			samples[key] = sample
 			owners[key] = accumulator(&sample.NativeWork)
 			out.Samples = append(out.Samples, sample)
+			modelOf[sample] = executionModel
 		}
 		if usage.Valid {
 			if agent == "hermes" && basis == "derived-parent" {
@@ -766,7 +769,7 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 	if len(publication) != 0 {
 		for id, sample := range samples {
 			m := publication[0].Measurements[[2]string{"operation", id}]
-			if model := modelOf[sample]; m != nil && model != "unknown" {
+			if model := modelOf[sample]; m != nil && m.Model == "" && model != "unknown" {
 				m.Model = model
 			}
 		}
