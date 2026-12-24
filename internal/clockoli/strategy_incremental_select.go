@@ -25,9 +25,10 @@ type strategyCaseSelection struct {
 	retryAsOf                       int64
 }
 
-type strategyHistoricalSelection struct {
-	observations map[string]bool
-	now          int64
+type strategySelectionOptions struct {
+	observations     map[string]bool
+	now              int64
+	preserveAssigned bool
 }
 
 func (s strategyCaseSelection) attemptID(evidence string) string {
@@ -41,7 +42,7 @@ func (s strategyCaseSelection) attemptID(evidence string) string {
 // digest covers the current native instruction, preceding native user turns,
 // and the authorized catalog known at this processing point. Resource changes
 // and later messages cannot alter an existing case identity.
-func strategySelectCases(ctx context.Context, store *activitystore.Store, scope, model string, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf, depth, reviewDelayMS int64, historical ...strategyHistoricalSelection) (strategyCaseSelection, error) {
+func strategySelectCases(ctx context.Context, store *activitystore.Store, scope, model string, events []d.Event, records []d.Record, taskIDs map[string]string, windowStart, asOf, depth, reviewDelayMS int64, options ...strategySelectionOptions) (strategyCaseSelection, error) {
 	var out strategyCaseSelection
 	if windowStart >= asOf || depth < 0 || depth > 1000 || reviewDelayMS < 0 {
 		return out, errors.New("invalid incremental selection")
@@ -82,9 +83,13 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 	out.Prior = map[string]activitystore.ReconciliationCaseSnapshot{}
 	out.RetryIDs = map[string]string{}
 	out.Repair = map[string]bool{}
+	var policy strategySelectionOptions
+	if len(options) != 0 {
+		policy = options[0]
+	}
 	reviewAt := asOf
-	if len(historical) > 0 {
-		reviewAt = historical[0].now
+	if policy.now != 0 {
+		reviewAt = policy.now
 		out.retryAsOf = reviewAt
 	}
 	type session struct{ agent, root string }
@@ -118,7 +123,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 				history[k] = history[k][len(history[k])-int(depth):]
 			}
 		}
-		if len(historical) != 0 && !historical[0].observations[e.Evidence] {
+		if policy.observations != nil && !policy.observations[e.Evidence] {
 			continue
 		}
 		prior, found, err := store.ReadReconciliationCaseSnapshot(ctx, scope, e.Evidence, "strategy-d", model, "session-d")
@@ -151,6 +156,10 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 			// ledgers. Restore it from its exact receipt, never pay for a
 			// new classification merely to repair the resource ledger.
 			out.Repair[e.Evidence] = true
+		case policy.preserveAssigned && prior.State == "assigned" && prior.InstructionDigest == instructionID:
+			// Keep established ownership through rolling candidate windows.
+			// Evidence revisions and missing decision rows are handled above.
+			out.Reused++
 		case prior.State == d.TechnicalFailure:
 			// A receipt, rather than elapsed time alone, is needed to retry.
 			out.RetryIDs[e.Evidence] = store.ScopedID("strategy-d-technical-retry-v1", scope, model, e.Evidence, instructionID)

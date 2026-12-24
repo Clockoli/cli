@@ -125,6 +125,7 @@ func TestStrategyAutomaticHistoricalBacklogSurvivesAgeAndProviderFailure(t *test
 		}
 	}
 	add("old", "Prepare the release checklist", origin)
+	add("host", "<system-reminder>Session metadata only</system-reminder>", origin.Add(strategyDay))
 	collect()
 	record := func(id, title string, at time.Time) clockolitime.Record {
 		return clockolitime.Record{ID: id, ActorKind: "human", ActorID: "github:123", TaskKind: "manual", TaskID: title,
@@ -148,7 +149,7 @@ func TestStrategyAutomaticHistoricalBacklogSurvivesAgeAndProviderFailure(t *test
 		return result
 	}
 	failed := run(now, unavailableStrategyRunner{})
-	if failed.Calls != 1 || failed.Published != 0 || failed.Backlog.Examined != 1 || failed.Backlog.Reason != "historical_pass_deferred" {
+	if failed.Calls != 1 || failed.Published != 0 || failed.Backlog.Examined != 2 || failed.Backlog.Unprojected != 1 || failed.Backlog.Reason != "historical_pass_deferred" {
 		t.Fatalf("historical attempt disappeared: %+v", failed)
 	}
 	add("fresh", "Update milestone", now.Add(-time.Hour))
@@ -159,8 +160,13 @@ func TestStrategyAutomaticHistoricalBacklogSurvivesAgeAndProviderFailure(t *test
 		t.Fatalf("recent and historical did not both progress on restart: %+v", recovered)
 	}
 	again := run(now.Add(time.Hour), runner)
-	if again.Calls != 0 || again.Published != 0 || again.Backlog.Historical != 0 {
+	if again.Calls != 0 || again.Published != 0 || again.Backlog.Historical != 1 || again.Backlog.Unprojected != 1 {
 		t.Fatalf("unchanged decisions were not reused: %+v", again)
+	}
+	later := now.Add(4 * strategyDay)
+	tr.Snapshot.Records = append(tr.Snapshot.Records, record("01K3X7Q8N8F4J7R2JQZ5AKP1MF", "Review another deliverable", later.Add(-3*time.Hour)))
+	if changed := run(later, runner); changed.Calls != 0 || changed.Published != 0 || changed.Reused != 1 {
+		t.Fatalf("ordinary catalog changes resubmitted an unchanged assignment: %+v", changed)
 	}
 }
 

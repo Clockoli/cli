@@ -195,17 +195,52 @@ func strategyHistoricalPass(ctx context.Context, store *activitystore.Store, sco
 	if err := automaticMapLoad(path, &previous); err != nil {
 		return result, err
 	}
-	batch := strategyHistoricalBatch(pending, previous, selected, generic != nil)
-	if len(batch) == 0 {
-		result.Backlog.Reason = "historical_sources_not_ready"
-		return result, nil
+	historyCtx, stop := context.WithTimeout(ctx, 3*time.Minute)
+	defer stop()
+	visited := map[string]bool{}
+	// A collected day can contain only host envelopes or copied context.
+	// Use a bounded local lookahead without consuming another inference slot.
+	for probe := 0; probe < 3 && historyCtx.Err() == nil; probe++ {
+		batch := strategyHistoricalBatch(pending, previous, selected, generic != nil)
+		if len(batch) == 0 {
+			report.Reason = "historical_sources_not_ready"
+			break
+		}
+		if visited[batch[0].Evidence] {
+			break
+		}
+		for _, o := range batch {
+			visited[o.Evidence] = true
+		}
+		// A stopped wake cannot lose the case. A completed answer is still
+		// recovered from its per-case receipt when the scan returns to it.
+		previous = batch[len(batch)-1].strategyBacklogPosition
+		if err := automaticMapSave(dir, path, previous); err != nil {
+			return result, err
+		}
+		pass, err := strategyHistoricalEvaluation(historyCtx, store, scope, model, root, collected, generic,
+			records, taskIDs, now, depth, delay, runner, batch)
+		report.Examined += pass.Backlog.Examined
+		report.Deferred += pass.Backlog.Deferred
+		report.Unprojected += pass.Backlog.Unprojected
+		report.Published += pass.Published
+		if err != nil || pass.Calls != 0 || pass.Published != 0 {
+			pass.Backlog = report
+			return pass, err
+		}
 	}
-	// A stopped wake cannot lose the case. A completed answer is still
-	// recovered from its per-case receipt when the scan returns to it.
-	if err := automaticMapSave(dir, path, batch[len(batch)-1].strategyBacklogPosition); err != nil {
-		return result, err
+	if historyCtx.Err() != nil {
+		report.Reason = "historical_projection_budget"
 	}
-	report.Examined = len(batch)
+	result.Backlog = report
+	return result, nil
+}
+
+func strategyHistoricalEvaluation(ctx context.Context, store *activitystore.Store, scope, model, root string,
+	collected collectionReport, generic *genericPass, records []d.Record, taskIDs map[string]string, now time.Time,
+	depth int, delay time.Duration, runner ap.StructuredRunner, batch []strategyBacklogObservation,
+) (strategyIncrementalSummary, error) {
+	report := strategyBacklogReport{Examined: len(batch)}
 	targets, agents, sources := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, o := range batch {
 		targets[o.Evidence], agents[o.Agent], sources[o.Source] = true, true, true
@@ -227,17 +262,16 @@ func strategyHistoricalPass(ctx context.Context, store *activitystore.Store, sco
 			report.Unprojected--
 		}
 	}
-	result.Backlog = report
 	if err != nil {
-		return result, err
+		return strategyIncrementalSummary{Backlog: report}, err
 	}
 	selection, err := strategySelectCases(ctx, store, scope, model, events, records, taskIDs, catalogStart.UnixMilli(), end.UnixMilli(),
-		int64(depth), delay.Milliseconds(), strategyHistoricalSelection{observations: targets, now: now.UnixMilli()})
+		int64(depth), delay.Milliseconds(), strategySelectionOptions{observations: targets, now: now.UnixMilli(), preserveAssigned: true})
 	if err != nil {
-		return result, err
+		return strategyIncrementalSummary{Backlog: report}, err
 	}
 	selection.packetLimit = 1
-	result, err = strategyExecuteSelection(ctx, store, scope, model, root, runner, events, records, taskIDs,
+	result, err := strategyExecuteSelection(ctx, store, scope, model, root, runner, events, records, taskIDs,
 		catalogStart, end, depth, delay, selection, func() error { return verifyCommittedInputs(ctx, store, inputs) })
 	report.Published = result.Published
 	report.Deferred += result.Deferred + result.RepairDeferred + result.Withheld + result.Awaiting
