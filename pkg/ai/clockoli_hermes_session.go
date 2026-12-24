@@ -73,8 +73,13 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 		legacy = " OR (" + legacyCLIOrigin + " AND parent_session_id IS NULL AND ended_at IS NOT NULL)"
 	}
 	var creator string
-	err := tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count,coalesce(created_source,'') FROM sessions WHERE id=? AND (created_source IN ('tui','unknown')`+legacy+`)
- AND rewind_count=0 AND started_at>=? AND (ended_at IS NULL OR (ended_at>=started_at AND ended_at<?)) AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &terminal, &calls, &creator)
+	fork, err := hermesinput.ExplicitForkSQL(ctx, tx, "")
+	if err != nil {
+		return nil, err
+	}
+	var independent bool
+	err = tx.QueryRowContext(ctx, `SELECT parent_session_id,started_at,ended_at,api_call_count,coalesce(created_source,''),`+fork+` FROM sessions WHERE id=? AND (created_source IN ('tui','unknown')`+legacy+`)
+ AND rewind_count=0 AND started_at>=? AND (ended_at IS NULL OR (ended_at>=started_at AND ended_at<?)) AND api_call_count>0`, sid, float64(start.UnixMilli())/1000, float64(end.UnixMilli())/1000).Scan(&parent, &born, &terminal, &calls, &creator, &independent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -118,7 +123,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	}
 	deps := map[string]bool{}
 	var predecessor string
-	if parent.Valid {
+	if parent.Valid && !independent {
 		ev, err := hermesPredecessor(ctx, tx, parent.String, links)
 		if err != nil || ev == "" {
 			return nil, err
@@ -165,6 +170,19 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			// Every restored row needs a verified original. Only actual
 			// responses and the predecessor establish billing dependencies.
 			if ts < born && parent.Valid && kind == "" {
+				if independent {
+					if filter == "" {
+						return nil, nil
+					}
+					var copied bool
+					if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 FROM messages c JOIN messages p
+ ON p.session_id=?2 AND p.role=c.role AND p.message_uid=c.message_uid AND p.timestamp=c.timestamp
+ AND p.content IS c.content AND p.display_kind IS c.display_kind AND coalesce(p._compressed_summary,0)=0
+ WHERE c.id=?1 AND c.message_uid<>''`, id, parent.String).Scan(&copied); err != nil || !copied {
+						return nil, err
+					}
+					continue
+				}
 				// A verified pre-birth copy supplies context, not usage.
 				// The active predecessor above still requires a live link.
 				_, ok, e := restoredHermesOriginal(ctx, tx, sid, id)
@@ -217,7 +235,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 			if compactSummaryCopy(ctx, tx, id) {
 				continue
 			}
-			if !parent.Valid || role != "assistant" || ts < born || ts >= born+1 {
+			if !parent.Valid || independent || role != "assistant" || ts < born || ts >= born+1 {
 				return nil, nil
 			}
 			when, e := localHermesPageTime(ts)
@@ -290,7 +308,7 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	// With no new input, a second owner needs an independently linked
 	// dispatch receipt. Store publication still requires a single task.
 	if users == 0 {
-		if !parent.Valid {
+		if !parent.Valid || independent {
 			return nil, nil
 		}
 		for _, part := range spans {
@@ -321,6 +339,10 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 // A compressed session must also agree with its nearest direct predecessor.
 // This is an extra dependency. Ancestry cannot substitute for native spans.
 func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map[string]map[int64]string) (string, error) {
+	fork, err := hermesinput.ExplicitForkSQL(ctx, tx, "c.")
+	if err != nil {
+		return "", err
+	}
 	seen := map[string]bool{}
 	for parent != "" && !seen[parent] {
 		seen[parent] = true
@@ -330,7 +352,7 @@ func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map
  (SELECT id FROM messages WHERE session_id=?1 AND role='user' AND (display_kind IS NULL OR display_kind='steer')
  AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0 ORDER BY timestamp DESC,id DESC LIMIT 1)
  FROM sessions WHERE id=?1 AND created_source='tui' AND end_reason='compression' AND rewind_count=0
- AND (SELECT count(*) FROM sessions WHERE parent_session_id=?1 AND created_source='tui')=1`, parent).Scan(&prior, &last)
+ AND (SELECT count(*) FROM sessions c WHERE c.parent_session_id=?1 AND c.created_source='tui' AND NOT (`+fork+`))=1`, parent).Scan(&prior, &last)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil
 		}

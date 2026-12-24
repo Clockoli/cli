@@ -28,6 +28,7 @@ type thread struct {
 	start                                      float64
 	end                                        sql.NullFloat64
 	rewind                                     int
+	explicitFork                               bool
 	rows                                       []*message
 	processes                                  map[string]int64
 }
@@ -164,7 +165,12 @@ func notice(m *message, chain []*thread) bool {
 
 func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selected []string) ([]*thread, error) {
 	const sessionColumns = `id,coalesce(parent_session_id,''),source,coalesce(created_source,''),coalesce(title,''),coalesce(end_reason,''),started_at,ended_at,coalesce(rewind_count,0)`
-	query := `select ` + sessionColumns + ` from sessions where started_at<? order by started_at`
+	fork, err := hermesinput.ExplicitForkSQL(ctx, db, "")
+	if err != nil {
+		return nil, err
+	}
+	columns := sessionColumns + "," + fork
+	query := `select ` + columns + ` from sessions where started_at<? order by started_at`
 	args := []any{hi}
 	if len(selected) != 0 {
 		// Following native parent links requires only indexed session lookups.
@@ -177,8 +183,12 @@ func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selecte
 			for id != "" && !closure[id] {
 				closure[id] = true
 				var parent sql.NullString
-				if err := db.QueryRowContext(ctx, `select parent_session_id from sessions where id=? and started_at<?`, id, hi).Scan(&parent); err != nil {
+				var explicit bool
+				if err := db.QueryRowContext(ctx, `select parent_session_id,`+fork+` from sessions where id=? and started_at<?`, id, hi).Scan(&parent, &explicit); err != nil {
 					return nil, fmt.Errorf("selected Hermes lineage unavailable: %w", err)
+				}
+				if explicit {
+					break
 				}
 				id = parent.String
 			}
@@ -192,7 +202,7 @@ func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selecte
 		}
 		slices.Sort(ids)
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-		query = `select ` + sessionColumns + ` from sessions where started_at<? and id in (` + placeholders + `) order by started_at`
+		query = `select ` + columns + ` from sessions where started_at<? and id in (` + placeholders + `) order by started_at`
 		for _, id := range ids {
 			args = append(args, id)
 		}
@@ -206,7 +216,7 @@ func readThreads(ctx context.Context, db hermesinput.Reader, hi float64, selecte
 	by := map[string]*thread{}
 	for rows.Next() {
 		s := &thread{processes: map[string]int64{}}
-		if err = rows.Scan(&s.id, &s.parent, &s.source, &s.creator, &s.title, &s.reason, &s.start, &s.end, &s.rewind); err != nil {
+		if err = rows.Scan(&s.id, &s.parent, &s.source, &s.creator, &s.title, &s.reason, &s.start, &s.end, &s.rewind, &s.explicitFork); err != nil {
 			return nil, err
 		}
 		if (s.source == "local" || s.source == "cli" || s.source == "tui") && (s.creator == "" || s.creator == "tui" || s.creator == "unknown") {
@@ -313,7 +323,7 @@ func hermes(ctx context.Context, db hermesinput.Reader, history io.Reader, lo, s
 		chain := []*thread{s}
 		for c := s; ; {
 			p := by[c.parent]
-			if p == nil || p.reason != "compression" || p.start > c.start || p.rewind != 0 || c.rewind != 0 {
+			if p == nil || c.explicitFork || p.reason != "compression" || p.start > c.start || p.rewind != 0 || c.rewind != 0 {
 				break
 			}
 			if slices.Contains(chain, p) {
@@ -351,7 +361,7 @@ func hermes(ctx context.Context, db hermesinput.Reader, history io.Reader, lo, s
 		}
 		for _, m := range s.rows {
 			times[m.id] = m.at
-			if m.role != "user" || m.at < lo || notice(m, chain) || s.creator == "unknown" && !deliveries[m.id] {
+			if m.role != "user" || m.at < lo || s.explicitFork && m.at < s.start || notice(m, chain) || s.creator == "unknown" && !deliveries[m.id] {
 				continue
 			}
 			body, steer := steering[m.id]

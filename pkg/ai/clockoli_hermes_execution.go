@@ -592,6 +592,10 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='message_uid')").Scan(&hasUID); err != nil {
 		return nil, nil, err
 	}
+	fork, err := hermesinput.ExplicitForkSQL(ctx, tx, "c.")
+	if err != nil {
+		return nil, nil, err
+	}
 	var ops []HermesExecution
 	var spans []HermesInterval
 	pending := make(map[string]int64)
@@ -609,6 +613,7 @@ func compressedHermesWork(ctx context.Context, tx *sql.Tx, path string, m LocalH
 		err := tx.QueryRowContext(ctx, `SELECT count(*),min(c.id),min(c.started_at)
  FROM sessions p JOIN sessions c ON c.parent_session_id=p.id AND c.created_source='tui'
  WHERE p.id=?1 AND p.created_source='tui' AND p.end_reason='compression'
+ AND NOT (`+fork+`)
  AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='user'
  AND (display_kind IS NULL OR display_kind='steer') AND coalesce(_compressed_summary,0)=0 AND NOT (`+hermesInternalResume+`)
  AND (timestamp,id)> (SELECT timestamp,id FROM messages WHERE id=?2))`, m.SessionID, m.ID).Scan(&count, &next, &born)
@@ -865,16 +870,21 @@ func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *L
 // A restored user row can precede its physical session by hours. Only use
 // its original lifecycle if a unique compression chain proves the handoff.
 func hermesOriginal(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage) (LocalHermesDateMessage, bool, error) {
+	fork, err := hermesinput.ExplicitForkSQL(ctx, tx, "c.")
+	if err != nil {
+		return m, false, err
+	}
 	for depth := 0; depth < 128; depth++ {
 		var parent sql.NullString
 		var born float64
-		if e := tx.QueryRowContext(ctx, "SELECT started_at,parent_session_id FROM sessions WHERE id=?", m.SessionID).Scan(&born, &parent); e != nil {
+		var explicit bool
+		if e := tx.QueryRowContext(ctx, "SELECT started_at,parent_session_id,"+fork+" FROM sessions c WHERE id=?", m.SessionID).Scan(&born, &parent, &explicit); e != nil {
 			return m, false, e
 		}
 		if !parent.Valid || parent.String == "" || m.Timestamp.UnixMilli() >= int64(born*1000) {
 			return m, true, nil
 		}
-		if m.MessageUID == "" {
+		if m.MessageUID == "" || explicit {
 			return m, false, nil
 		}
 		var count int
@@ -882,8 +892,8 @@ func hermesOriginal(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage) (
 		err := tx.QueryRowContext(ctx, `SELECT count(*),min(u.id) FROM messages u JOIN sessions p ON p.id=u.session_id JOIN messages c ON c.id=?1
  WHERE u.session_id=?2 AND p.end_reason='compression' AND p.created_source='tui' AND p.started_at<?3
  AND u.role='user' AND u.message_uid=c.message_uid AND u.timestamp=c.timestamp
- AND u.display_kind IS c.display_kind AND coalesce(u._compressed_summary,0)=0
- AND (SELECT count(*) FROM sessions WHERE parent_session_id=p.id AND created_source='tui')=1`, m.ID, parent.String, born).Scan(&count, &id)
+ AND u.display_kind IS c.display_kind AND u.content IS c.content AND coalesce(u._compressed_summary,0)=0
+ AND (SELECT count(*) FROM sessions c WHERE c.parent_session_id=p.id AND c.created_source='tui' AND NOT (`+fork+`))=1`, m.ID, parent.String, born).Scan(&count, &id)
 		if err != nil || count != 1 {
 			return m, false, err
 		}
