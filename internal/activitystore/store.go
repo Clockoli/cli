@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 39
+const schemaVersion = 40
 
 type Options struct {
 	ConfigDir string
@@ -1439,6 +1439,20 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=39`); e != nil {
 			return errors.New("activitystore: instruction model migration failed")
+		}
+	}
+	if v < 40 {
+		var exists int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('hermes_session_proofs') WHERE name='model_counters'`).Scan(&exists); e != nil {
+			return errors.New("activitystore: Hermes session model migration failed")
+		}
+		if exists == 0 {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE hermes_session_proofs ADD COLUMN model_counters TEXT NOT NULL DEFAULT '{}'`); e != nil {
+				return errors.New("activitystore: Hermes session model migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=40`); e != nil {
+			return errors.New("activitystore: Hermes session model migration failed")
 		}
 	}
 	var verifier string

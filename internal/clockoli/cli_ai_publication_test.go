@@ -92,6 +92,71 @@ func TestAIHistoricalUpsertPreservesMeasurementsAndRemovalRequiresEvidence(t *te
 	}
 }
 
+func TestHermesSessionModelPublicationReplacesCounterWithoutDuplication(t *testing.T) {
+	at := time.Date(2026, 8, 7, 7, 0, 0, 0, time.UTC)
+	key := func(c string) string { return "ar1_" + strings.Repeat(c, 64) }
+	task := agentrecord.Task{Kind: "github_issue", ID: "url:https://github.com/example/tool/issues/1", URL: "https://github.com/example/tool/issues/1"}
+	req := agentrecord.Record{Version: 1, SourceKey: key("a"), Agent: "hermes", Date: "2026-08-07", Timezone: "UTC", ObservedMS: at.UnixMilli(), Tasks: []agentrecord.Task{task}}
+	usage := agentrecord.Measurement{Key: key("b"), Kind: "session_usage", Basis: "hermes-session-snapshot", AtMS: at.UnixMilli(), Requests: []string{req.SourceKey}, Tasks: req.Tasks}
+	usage.Metrics = map[string]agentrecord.Metric{agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, 28)}
+	p := aiProjection{Records: map[string]agentrecord.Record{req.SourceKey: req}, ValidTasks: map[agentrecord.Task]bool{task: true}, Measurements: map[string]agentrecord.Measurement{usage.Key: usage}}
+	apply := func(tree clockoligit.AITree, when time.Time) (clockoligit.AITree, bool) {
+		t.Helper()
+		change, err := mergeAI(tree, p, when, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(change.Files) == 0 {
+			return tree, false
+		}
+		path := agentrecord.Path(req.Date)
+		records, err := agentrecord.Decode(path, change.Files[path])
+		if err != nil || len(records) != 1 {
+			t.Fatalf("publication read-back: %v, %d records", err, len(records))
+		}
+		var total int64
+		for _, m := range records[0].Measurements {
+			total += m.Metrics[agentrecord.Total].Value
+			if m.StartMS != nil || m.AtMS != usage.AtMS {
+				t.Fatal("session model usage acquired new timestamps")
+			}
+		}
+		if total != 28 {
+			t.Fatalf("published %d tokens, want 28", total)
+		}
+		return clockoligit.AITree{Files: change.Files, Records: records}, true
+	}
+	before, _ := apply(clockoligit.AITree{}, at)
+	first, second := usage, usage
+	first.Model = "gpt-5"
+	first.Metrics = map[string]agentrecord.Metric{agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, 8)}
+	second.Model = "gpt-5-mini"
+	second.Key = sessionModelKey(usage.Key, second.Model)
+	second.Metrics = map[string]agentrecord.Metric{agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, 20)}
+	p.Measurements[first.Key], p.Measurements[second.Key] = first, second
+	p.SessionModelParts = map[string]string{second.Key: first.Key}
+	broken := second
+	broken.Tasks = nil
+	p.Measurements[second.Key] = broken
+	if _, changed := apply(before, at.Add(time.Hour)); changed {
+		t.Fatal("published part of an invalid model breakdown")
+	}
+	p.Measurements[second.Key] = second
+	after, changed := apply(before, at.Add(time.Hour))
+	if !changed || after.Records[0].ID != before.Records[0].ID || len(after.Records[0].Measurements) != 2 {
+		t.Fatal("model split changed request identity or omitted a model")
+	}
+	if _, changed := apply(after, at.Add(2*time.Hour)); changed {
+		t.Fatal("unchanged split rewrote the historical file")
+	}
+	p.Measurements = map[string]agentrecord.Measurement{usage.Key: usage}
+	p.SessionModelParts = nil
+	restored, changed := apply(after, at.Add(3*time.Hour))
+	if !changed || len(restored.Records[0].Measurements) != 1 {
+		t.Fatal("old model part survived replacement of its counter")
+	}
+}
+
 func TestBackgroundAIPublicationGates(t *testing.T) {
 	d := &dailyRun{}
 	d.Started = 10

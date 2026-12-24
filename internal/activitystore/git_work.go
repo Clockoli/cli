@@ -243,7 +243,7 @@ func (s *Store) GitWorkRevision(ctx context.Context) (string, error) {
    FROM usage_events u WHERE u.session_id IN sessions
    OR u.scope_kind='owner' AND u.source_id IN selected_sources ORDER BY 1`,
 		`SELECT json_array(p.usage_id,p.closed_ms,p.evidence,p.snapshot_ms,p.generation=s.generation,u.input_tokens,u.cached_tokens,u.cache_write_tokens,
-     u.output_tokens,u.reasoning_tokens,u.model) FROM hermes_session_proofs p JOIN usage_events u ON u.id=p.usage_id JOIN sources s ON s.source_id=u.source_id ORDER BY 1`,
+     u.output_tokens,u.reasoning_tokens,u.model,p.model_counters) FROM hermes_session_proofs p JOIN usage_events u ON u.id=p.usage_id JOIN sources s ON s.source_id=u.source_id ORDER BY 1`,
 		`SELECT json_array(p.decision_id,p.size,p.fingerprint) FROM codex_append_proofs p
     JOIN reconciliation_links l ON l.decision_id=p.decision_id ORDER BY 1`,
 	}

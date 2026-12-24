@@ -748,6 +748,7 @@ func hermesToolHandoff(ctx context.Context, tx *sql.Tx, m LocalHermesDateMessage
 type HermesOwnedUsage struct {
 	Model    string
 	Counters [5]int64 // input, read, write, output, reasoning
+	ByModel  map[string][5]int64
 }
 
 func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *LocalHermesDateMessage, end time.Time) *HermesOwnedUsage {
@@ -789,6 +790,30 @@ func hermesOwnedUsage(ctx context.Context, tx *sql.Tx, session string, parent *L
         AND sum(b.reasoning_tokens)=s.reasoning_tokens`, session).Scan(&v.Model, &n[0], &n[1], &n[2], &n[3], &n[4])
 	if err != nil {
 		return nil
+	}
+	// The session totals above must reconcile before any billing breakdown
+	// can be used. Read it in the same native snapshot and exclude auxiliary calls.
+	if v.Model == "" {
+		rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN octet_length(b.model)<=128 THEN b.model ELSE '' END,
+ sum(b.input_tokens),sum(b.cache_read_tokens),
+ sum(b.cache_write_tokens),sum(b.output_tokens),sum(b.reasoning_tokens)
+ FROM session_model_usage b WHERE b.session_id=?1 AND b.api_call_count>0`+filter+` GROUP BY 1`, session)
+		if err != nil {
+			return &v
+		}
+		defer rows.Close()
+		models := map[string][5]int64{}
+		for rows.Next() {
+			var model string
+			var n [5]int64
+			if rows.Scan(&model, &n[0], &n[1], &n[2], &n[3], &n[4]) != nil || len(models) >= 128 {
+				return &v
+			}
+			models[model] = n
+		}
+		if rows.Err() == nil && len(models) > 0 {
+			v.ByModel = models
+		}
 	}
 	return &v
 }

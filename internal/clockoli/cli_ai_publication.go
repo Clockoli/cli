@@ -3,6 +3,7 @@ package clockoli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -191,6 +192,7 @@ type aiProjection struct {
 	Coverage           activitystore.PublicationWork
 	Records            map[string]agentrecord.Record
 	Measurements       map[string]agentrecord.Measurement
+	SessionModelParts  map[string]string
 	Unrelated          map[string]bool
 	Rejected           map[string][]agentrecord.Task
 	Assigned           map[string][]agentrecord.Task
@@ -202,6 +204,7 @@ type aiProjection struct {
 
 func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.TransportSnapshot, work activitystore.PublicationWork, zone string) (aiProjection, error) {
 	p := aiProjection{Records: map[string]agentrecord.Record{}, Measurements: map[string]agentrecord.Measurement{}, Unrelated: map[string]bool{}, Rejected: map[string][]agentrecord.Task{}, Assigned: map[string][]agentrecord.Task{}, ValidTasks: map[agentrecord.Task]bool{}, Excluded: work.Excluded, Local: work.Total, Coverage: work}
+	p.SessionModelParts = map[string]string{}
 	resolve := map[string]agentrecord.Task{}
 	for _, row := range snapshot.Snapshot.Records {
 		id := s.ScopedID("clockoli-time-task", scope, row.TaskKind, row.TaskID)
@@ -264,6 +267,11 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 	names := [6]string{agentrecord.Input, agentrecord.Cached, agentrecord.CacheWrite, agentrecord.Output, agentrecord.Reasoning, agentrecord.Total}
 	for identity, row := range work.Measurements {
 		m := agentrecord.Measurement{Key: "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, identity[0], identity[1]), Kind: row.Kind, Basis: row.Basis, AtMS: row.At, Model: row.Model, Metrics: map[string]agentrecord.Metric{}}
+		if row.SessionGroup != "" {
+			anchor := "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, identity[0], row.SessionGroup)
+			m.Key = sessionModelKey(anchor, m.Model)
+			p.SessionModelParts[m.Key] = anchor
+		}
 		for ev := range row.Requests {
 			q := sourceKey(ev)
 			if _, ok := p.Records[q]; ok {
@@ -340,6 +348,12 @@ func equalAI(a, b agentrecord.Record) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+// Model parts use the counter's existing opaque key as their namespace.
+// This allows a verified replacement to retire old parts with no wire-format change.
+func sessionModelKey(anchor, model string) string {
+	return fmt.Sprintf("ar1_%x", sha256.Sum256([]byte("clockoli:session-model-usage:v1\x00"+anchor+"\x00"+model)))
+}
+
 func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report *aiResult) (clockoligit.AIChanges, error) {
 	changes := clockoligit.AIChanges{Files: map[string][]byte{}, UnprovenAssignments: p.Coverage.Exclusions["assignment_without_current_proof"]}
 	previous := map[string]agentrecord.Record{}
@@ -387,6 +401,20 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 		m.Metrics = maps.Clone(m.Metrics)
 		measures[key] = m
 	}
+	// A partial model breakdown cannot replace a verified session total.
+	invalidGroups := map[string]bool{}
+	for key, group := range p.SessionModelParts {
+		_, part := measures[key]
+		_, anchor := measures[group]
+		if !part || !anchor {
+			invalidGroups[group] = true
+		}
+	}
+	for key := range measures {
+		if invalidGroups[key] || invalidGroups[p.SessionModelParts[key]] {
+			delete(measures, key)
+		}
+	}
 	verifiedMeasurements := maps.Clone(measures)
 	for _, old := range existing.Records {
 		previous[old.SourceKey] = old
@@ -422,6 +450,24 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 	for key := range p.Unrelated {
 		delete(records, key)
 	}
+	// A current native counter replaces all older parts belonging to that
+	// counter, including when the available proof no longer supports a split.
+	oldModels := map[string]bool{}
+	for _, old := range existing.Records {
+		for _, m := range old.Measurements {
+			if m.Kind == "session_usage" {
+				oldModels[m.Model] = true
+			}
+		}
+	}
+	supersededParts := map[string]bool{}
+	for key, m := range verifiedMeasurements {
+		if m.Kind == "session_usage" && p.SessionModelParts[key] == "" {
+			for model := range oldModels {
+				supersededParts[sessionModelKey(key, model)] = true
+			}
+		}
+	}
 	for _, old := range existing.Records {
 		for _, m := range old.Measurements {
 			lawful := true
@@ -440,6 +486,9 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 			}
 			current, ok := measures[m.Key]
 			if !ok {
+				if supersededParts[m.Key] {
+					continue
+				}
 				// A single-request measurement may follow a newly confirmed
 				// assignment when a partial resource pass did not read it.
 				if !lawful && len(m.Requests) == 1 && m.Kind != "session_usage" {

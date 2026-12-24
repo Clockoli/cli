@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"maps"
+	"slices"
 )
 
 // A proof references an existing physical session counter, never a copy.
@@ -17,6 +19,35 @@ type HermesSessionProof struct {
 	ClosedMS        int64
 	Evidence        []string
 	Proof           *HermesProof
+}
+
+// Normalize only publishable model identifiers and verify the exact counter
+// partition before storing it. Unrecognized models remain unallocated.
+func hermesModelCounters(proof *HermesProof) map[string][5]int64 {
+	if len(proof.ByModel) == 0 {
+		return nil
+	}
+	remaining := proof.Counters
+	models := map[string][5]int64{}
+	for raw, n := range proof.ByModel {
+		model := modelName(raw)
+		part := models[model]
+		for i, value := range n {
+			if value < 0 || value > remaining[i] {
+				return nil
+			}
+			remaining[i] -= value
+			part[i] += value
+		}
+		if n[4] > n[3] {
+			return nil
+		}
+		models[model] = part
+	}
+	if remaining != [5]int64{} {
+		return nil
+	}
+	return models
 }
 
 func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation int64, requests map[string]string, sessions []HermesSessionProof) error {
@@ -73,7 +104,11 @@ func saveHermesSessions(ctx context.Context, tx *sql.Tx, id string, generation i
 		if usage == "" {
 			continue
 		}
-		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms) VALUES(?,?,?,?,nullif(?,0))", usage, generation, v.ClosedMS, string(deps), v.SnapshotMS); e != nil {
+		models, err := json.Marshal(hermesModelCounters(v.Proof))
+		if err != nil {
+			return err
+		}
+		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms,model_counters) VALUES(?,?,?,?,nullif(?,0),?)", usage, generation, v.ClosedMS, string(deps), v.SnapshotMS, string(models)); e != nil {
 			return e
 		}
 	}
@@ -90,7 +125,7 @@ const hermesOwners = `WITH linked AS (` + currentWorkLinks + ` AND s.harness='he
  FROM linked a`
 
 const hermesSessions = `SELECT u.id,u.session_id,coalesce(p.snapshot_ms,p.closed_ms),p.snapshot_ms IS NOT NULL,p.evidence,u.input_tokens,u.cached_tokens,
- u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,''),
+ u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,''),p.model_counters,
  EXISTS(SELECT 1 FROM source_sessions ss JOIN instruction_spans i ON ss.source_id=i.source_id
  WHERE ss.source_id=u.source_id AND ss.session_id=u.session_id AND ss.status='completed' AND ss.ended_ms=p.closed_ms
  AND i.generation=p.generation AND i.start_ms>=ss.started_ms AND i.end_ms<=ss.ended_ms
@@ -149,11 +184,11 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var usage, sid, raw, model string
+		var usage, sid, raw, model, modelCounters string
 		var at int64
 		var in, read, write, output, reason sql.NullInt64
 		var resumed, snapshot bool
-		if e = rows.Scan(&usage, &sid, &at, &snapshot, &raw, &in, &read, &write, &output, &reason, &model, &resumed); e != nil {
+		if e = rows.Scan(&usage, &sid, &at, &snapshot, &raw, &in, &read, &write, &output, &reason, &model, &modelCounters, &resumed); e != nil {
 			return e
 		}
 		var deps []string
@@ -200,19 +235,53 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 		if model = modelName(model); model == "" {
 			model = "unknown"
 		}
-		if len(publication) != 0 {
-			for _, ev := range deps {
-				publication[0].recordMeasurement("session_usage", usage, sample.Basis, ev, task, model,
-					at, sql.NullInt64{}, [6]sql.NullInt64{in, read, write, output, reason, tokens})
-			}
+		var breakdown map[string][5]int64
+		if e = json.Unmarshal([]byte(modelCounters), &breakdown); e != nil {
+			return e
 		}
-		for _, m := range []*NativeWork{&out.Total, out.Agents["hermes"], out.Tasks[task], &sample.NativeWork} {
+		totals := []*NativeWork{&out.Total, out.Agents["hermes"], out.Tasks[task], &sample.NativeWork}
+		for _, m := range totals {
 			m.SessionUsage++
 			if e = m.addTokens(tokens, in, read, write, output, reason); e != nil {
 				return e
 			}
-			if e = m.model(model).addTokens(tokens, in, read, write, output, reason); e != nil {
-				return e
+		}
+		parts := map[string][6]sql.NullInt64{model: {in, read, write, output, reason, tokens}}
+		if len(breakdown) > 0 {
+			parts = make(map[string][6]sql.NullInt64, len(breakdown))
+			for name, n := range breakdown {
+				if name == "" {
+					name = "unknown"
+				}
+				var counters [6]sql.NullInt64
+				for i, value := range n {
+					counters[i] = sql.NullInt64{Int64: value, Valid: true}
+				}
+				counters[5], e = tokenTotal("hermes", counters[0], counters[1], counters[2], &counters[3], counters[4], sql.NullInt64{})
+				if e != nil {
+					return e
+				}
+				parts[name] = counters
+			}
+		}
+		for i, name := range slices.Sorted(maps.Keys(parts)) {
+			c := parts[name]
+			for _, m := range totals {
+				if e = m.model(name).addTokens(c[5], c[0], c[1], c[2], c[3], c[4]); e != nil {
+					return e
+				}
+			}
+			if len(publication) != 0 {
+				id := usage
+				if i > 0 {
+					id = s.ScopedID("hermes-session-model-usage", usage, name)
+				}
+				for _, ev := range deps {
+					publication[0].recordMeasurement("session_usage", id, sample.Basis, ev, task, name, at, sql.NullInt64{}, c)
+				}
+				if i > 0 {
+					publication[0].Measurements[[2]string{"session_usage", id}].SessionGroup = usage
+				}
 			}
 		}
 		total.usage[usage] = true

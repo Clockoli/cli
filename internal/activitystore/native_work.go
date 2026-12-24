@@ -56,6 +56,7 @@ func modelName(raw string) string {
 type HermesProof struct {
 	Model    string
 	Counters [5]int64
+	ByModel  map[string][5]int64
 }
 
 // Compare the execution reader's snapshot with the exact row already

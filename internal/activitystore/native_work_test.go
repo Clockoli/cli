@@ -778,7 +778,7 @@ func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
 }
 
 func TestHermesSessionOnlyUsage(t *testing.T) {
-	for _, mode := range []string{"exclusive", "snapshot", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
+	for _, mode := range []string{"exclusive", "snapshot", "mixed", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			s, _, source, p, _ := reviewCandidateSetFixture(t)
@@ -807,9 +807,13 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			}
 			proof := &HermesProof{Model: "gpt-6-sol", Counters: [5]int64{8, 9, 4, 7, 1}}
 			v := HermesSessionProof{Session: sid, ClosedMS: 800, Evidence: []string{d.EvidenceID}, Proof: proof}
-			if mode == "snapshot" {
+			if mode == "snapshot" || mode == "mixed" {
 				v.ClosedMS = 0
 				v.SnapshotMS = 800
+			}
+			if mode == "mixed" {
+				proof.Model = ""
+				proof.ByModel = map[string][5]int64{"gpt-6-sol": {3, 2, 1, 2, 1}, "gpt-6.2-sol": {5, 7, 3, 5, 0}}
 			}
 			links := map[string]string{d.EvidenceID: sid}
 			if mode == "compressed" || mode == "lost-span" {
@@ -859,6 +863,27 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			}
 			a := report(0, 1000)
 			b := report(800, 1000)
+			if mode == "mixed" {
+				if b == nil || b.Total.TokenEvents != 1 || b.Total.SessionUsage != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil ||
+					len(b.Total.Models) != 2 || *b.Total.Models["gpt-6-sol"].Tokens != 8 || *b.Total.Models["gpt-6.2-sol"].Tokens != 20 ||
+					*a.Total.Duration != 99 || a.Total.Requests != 1 {
+					t.Fatalf("mixed session accounting: %+v", b)
+				}
+				work, err := s.GitPublicationWork(ctx, p.ScopeID, 1000)
+				if err != nil || len(work.Measurements) != 3 {
+					t.Fatalf("published measurements: %v %v", work.Measurements, err)
+				}
+				var parts int
+				for _, row := range work.Measurements {
+					if row.Kind == "session_usage" && row.SessionGroup != "" {
+						parts++
+					}
+				}
+				if parts != 1 {
+					t.Fatal("model slices did not preserve their session identity")
+				}
+				return
+			}
 			if mode == "compressed" {
 				if b == nil || b.Total.SessionUsage != 1 || b.Total.TokenEvents != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil {
 					t.Fatal("physical usage or window mismatch")

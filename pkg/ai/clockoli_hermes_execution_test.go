@@ -354,7 +354,14 @@ func TestHermesClosedParentRequiresExclusiveAndReconciledUsage(t *testing.T) {
 	if read() != nil {
 		t.Fatal("background usage must not repair inconsistent totals")
 	}
-
+	exec("UPDATE session_model_usage SET api_call_count=1,cache_read_tokens=4,cache_write_tokens=2,output_tokens=3,reasoning_tokens=1 WHERE task=''")
+	exec("INSERT INTO session_model_usage VALUES('s','gpt-5-mini',1,3,6,1,6,3,'')")
+	v := read()
+	if v == nil || v.Model != "" || v.Counters != [5]int64{6, 10, 3, 9, 4} ||
+		len(v.ByModel) != 2 || v.ByModel["gpt-5"] != [5]int64{3, 4, 2, 3, 1} ||
+		v.ByModel["gpt-5-mini"] != [5]int64{3, 6, 1, 6, 3} {
+		t.Fatalf("incorrect native model breakdown: %+v", v)
+	}
 }
 
 func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {

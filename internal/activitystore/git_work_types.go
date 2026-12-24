@@ -25,6 +25,7 @@ type PublicationRequest struct {
 }
 type PublicationMeasurement struct {
 	Kind, Basis, Model string
+	SessionGroup       string
 	At                 int64
 	Duration           *int64
 	// The existing accountor defines these as uncached input, cached reads,

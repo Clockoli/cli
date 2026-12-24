@@ -131,5 +131,5 @@ func hermesProof(v *ai.HermesOwnedUsage) *activitystore.HermesProof {
 	if v == nil {
 		return nil
 	}
-	return &activitystore.HermesProof{Model: v.Model, Counters: v.Counters}
+	return &activitystore.HermesProof{Model: v.Model, Counters: v.Counters, ByModel: v.ByModel}
 }
