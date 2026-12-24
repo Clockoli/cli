@@ -1427,8 +1427,17 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	if v < 39 {
-		if _, e = tx.ExecContext(ctx, `ALTER TABLE instruction_spans ADD COLUMN model TEXT;
- PRAGMA user_version=39`); e != nil {
+		// A restored database can already have the column despite its older schema version.
+		var exists int
+		if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('instruction_spans') WHERE name='model'`).Scan(&exists); e != nil {
+			return errors.New("activitystore: instruction model migration failed")
+		}
+		if exists == 0 {
+			if _, e = tx.ExecContext(ctx, `ALTER TABLE instruction_spans ADD COLUMN model TEXT`); e != nil {
+				return errors.New("activitystore: instruction model migration failed")
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `PRAGMA user_version=39`); e != nil {
 			return errors.New("activitystore: instruction model migration failed")
 		}
 	}

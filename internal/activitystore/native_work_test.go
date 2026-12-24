@@ -5,6 +5,7 @@ package activitystore
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -254,6 +255,62 @@ func TestSharedNativeWorkHasOneOwnerAndTwoTaskViews(t *testing.T) {
 		if m.Shared != 1 || *m.Duration != 1400 || *m.Output != 5 {
 			t.Fatal("lost shared reference")
 		}
+	}
+}
+
+func TestInstructionModelV39MigrationPreservesPublishedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+	}{
+		{name: "v38 without model column"},
+		{name: "v38 with existing model column", model: "gpt-5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, opts, source, p, _ := reviewCandidateSetFixture(t)
+			if _, err := s.db.Exec("UPDATE observations SET role='user'"); err != nil {
+				t.Fatal(err)
+			}
+			d := p.Decisions[0]
+			d.Category, d.Outcome, d.Links = "semantic", "linked", []string{d.TaskID}
+			d.SemanticState, p.SemanticState = "assigned", "assigned"
+			p.Decisions = []ReconciliationDecision{d}
+			if err := s.PublishReconciliationCandidateSet(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			span := InstructionSpan{Evidence: d.EvidenceID, Basis: "derived-parent", Start: 900, End: 1100, Model: tc.model}
+			if err := s.SaveInstructionSpans(ctx, source, d.SourceCursor, []InstructionSpan{span}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := s.GitPublicationWork(ctx, p.ScopeID, 2000)
+			if err != nil || len(before.Measurements) != 1 {
+				t.Fatalf("expected one published measurement before upgrade: %v", err)
+			}
+			if tc.model == "" {
+				if _, err := s.db.Exec("ALTER TABLE instruction_spans DROP COLUMN model"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.db.Exec("PRAGMA user_version=38"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			upgraded, err := Open(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upgraded.Close()
+			var version int
+			if err := upgraded.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+				t.Fatalf("schema version = %d: %v", version, err)
+			}
+			after, err := upgraded.GitPublicationWork(ctx, p.ScopeID, 2000)
+			if err != nil || !reflect.DeepEqual(after, before) {
+				t.Fatalf("published work changed on upgrade: before=%+v after=%+v err=%v", before, after, err)
+			}
+		})
 	}
 }
 
