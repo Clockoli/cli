@@ -364,6 +364,98 @@ func TestHermesClosedParentRequiresExclusiveAndReconciledUsage(t *testing.T) {
 	}
 }
 
+func TestHermesCallbackUsageBindsTheDispatchWithoutMeasuredTime(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
+CREATE TABLE sessions(id TEXT PRIMARY KEY,parent_session_id TEXT,created_source,rewind_count,started_at,ended_at,end_reason,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens);
+CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,timestamp,role,finish_reason,display_kind,_compressed_summary,compacted,content,tool_name,tool_calls,tool_call_id,message_uid);
+CREATE TABLE session_model_usage(session_id,model,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,task);
+INSERT INTO sessions VALUES ('s',NULL,'tui',0,1,10,'closed',3,6,10,0,9,4);
+INSERT INTO session_model_usage VALUES ('s','gpt-6-sol',3,6,10,0,9,4,'');
+INSERT INTO messages VALUES
+ (1,'s',2,'user',NULL,NULL,0,0,'run the job',NULL,NULL,NULL,'u1'),
+ (2,'s',3,'assistant','tool_calls',NULL,0,0,NULL,NULL,'[{"id":"call-start"}]',NULL,'a1'),
+ (3,'s',4,'tool',NULL,NULL,0,0,'{"session_id":"proc_fixture","notify_on_complete":true,"exit_code":0}','terminal',NULL,'call-start','t1'),
+ (4,'s',5,'user',NULL,NULL,0,0,'review another change',NULL,NULL,NULL,'u2'),
+ (5,'s',6,'assistant','stop',NULL,0,0,'reviewed',NULL,NULL,NULL,'a2'),
+ (6,'s',7,'user',NULL,'process_complete',0,0,'[IMPORTANT: Background process proc_fixture completed]',NULL,NULL,NULL,'system'),
+ (7,'s',8,'assistant','stop',NULL,0,0,'job complete',NULL,NULL,NULL,'a3');
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	links := map[string]map[int64]string{"s": {1: "launch request", 4: "later request"}}
+	owner, err := hermesCallbackOwner(ctx, tx, "s", 6, links["s"])
+	if err != nil || owner != "launch request" {
+		t.Fatalf("callback ownership: %q %v", owner, err)
+	}
+	read := func() *HermesSessionUsage {
+		t.Helper()
+		v, err := hermesSessionUsage(ctx, tx, "s", time.Unix(1, 0), time.Unix(11, 0), links, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if result := read(); result == nil || len(result.Evidence) != 2 || result.Usage.Counters != [5]int64{6, 10, 0, 9, 4} {
+		t.Fatalf("verified usage was tied to timing: %+v", result)
+	}
+	if _, err := tx.Exec("UPDATE messages SET tool_call_id='unrelated-call' WHERE id=3"); err != nil {
+		t.Fatal(err)
+	}
+	if result := read(); result != nil {
+		t.Fatalf("unverified callback was charged: %+v", result)
+	}
+}
+
+func TestHermesPredecessorSkipsProvenRetryButStopsAtUnlinkedHuman(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
+CREATE TABLE sessions(id TEXT PRIMARY KEY,parent_session_id TEXT,created_source,end_reason,rewind_count,started_at);
+CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,timestamp,role,finish_reason,display_kind,_compressed_summary,compacted,content);
+INSERT INTO sessions VALUES ('parent',NULL,'tui','compression',0,1),('child','parent','tui','',0,6);
+INSERT INTO messages VALUES
+ (1,'parent',2,'user',NULL,NULL,0,0,'start'),
+ (2,'parent',3,'assistant','incomplete',NULL,0,0,''),
+ (3,'parent',4,'user',NULL,NULL,0,0,'[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]');
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	links := map[string]map[int64]string{"parent": {1: "original"}}
+	result, err := hermesPredecessor(ctx, tx, "parent", links)
+	if err != nil || result != "original" {
+		t.Fatalf("known retry hid the predecessor: %q %v", result, err)
+	}
+	if _, err := tx.Exec("INSERT INTO messages VALUES (4,'parent',5,'user',NULL,NULL,0,0,'another genuine request')"); err != nil {
+		t.Fatal(err)
+	}
+	result, err = hermesPredecessor(ctx, tx, "parent", links)
+	if err != nil || result != "" {
+		t.Fatalf("unlinked genuine request was skipped: %q %v", result, err)
+	}
+}
+
 func TestSessionUsageRequiresCompleteNativeOwnership(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

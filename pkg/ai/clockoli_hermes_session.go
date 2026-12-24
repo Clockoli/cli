@@ -209,6 +209,17 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 						covered = true
 					}
 				}
+				if !covered && kind == "process_complete" {
+					owner, err := hermesCallbackOwner(ctx, tx, sid, id, direct)
+					if err != nil {
+						return nil, err
+					}
+					if owner != "" {
+						// The native dispatch and callback establish ownership,
+						// even when their active wall-clock interval is unknown.
+						directOwner, deps[owner], covered = owner, true, true
+					}
+				}
 				if !covered {
 					return nil, nil
 				}
@@ -336,6 +347,53 @@ func hermesSessionUsage(ctx context.Context, tx *sql.Tx, sid string, start, end 
 	return v, nil
 }
 
+func hermesCallbackOwner(ctx context.Context, tx *sql.Tx, session string, callback int64, direct map[int64]string) (string, error) {
+	var supported bool
+	if err := tx.QueryRowContext(ctx, `SELECT count(*)=4 FROM pragma_table_info('messages')
+ WHERE name IN ('content','tool_name','tool_calls','tool_call_id')`).Scan(&supported); err != nil || !supported {
+		return "", err
+	}
+	var note string
+	err := tx.QueryRowContext(ctx, `SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'
+ AND display_kind='process_complete' AND octet_length(content)<=65536`, callback, session).Scan(&note)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	process := hermesProcess.FindStringSubmatch(note)
+	if len(process) != 2 {
+		return "", nil
+	}
+	var count int
+	var owner sql.NullInt64
+	err = tx.QueryRowContext(ctx, `WITH terminal AS (
+ SELECT id,timestamp,tool_call_id FROM messages WHERE session_id=?1 AND id<?2 AND role='tool'
+ AND tool_name='terminal' AND tool_call_id<>'' AND timestamp<(SELECT timestamp FROM messages WHERE id=?2)
+ AND CASE WHEN octet_length(content)<=65536 AND json_valid(content) THEN
+ json_extract(content,'$.session_id')=?3 AND json_extract(content,'$.notify_on_complete')=1
+ AND json_extract(content,'$.exit_code')=0 END`+hermesOriginalRows(ctx, tx)+`
+ ), dispatch AS (
+ SELECT DISTINCT t.id AS result,a.id,a.timestamp FROM terminal t JOIN messages a ON a.session_id=?1
+ AND a.role='assistant' AND a.id<t.id AND a.timestamp<=t.timestamp AND a.finish_reason='tool_calls'
+ JOIN json_each(CASE WHEN octet_length(a.tool_calls)<=65536 AND json_valid(a.tool_calls) THEN a.tool_calls END) call
+ ON CASE WHEN call.type='object' THEN json_extract(call.value,'$.id')=t.tool_call_id
+ OR json_extract(call.value,'$.call_id')=t.tool_call_id END
+ )
+ SELECT count(*),min((SELECT u.id FROM messages u WHERE u.session_id=?1 AND u.role='user'
+ AND (u.display_kind IS NULL OR u.display_kind='steer') AND coalesce(u._compressed_summary,0)=0
+ AND (u.timestamp,u.id)<(dispatch.timestamp,dispatch.id) ORDER BY u.timestamp DESC,u.id DESC LIMIT 1))
+ FROM dispatch HAVING (SELECT count(*) FROM terminal)=1`, session, callback, process[1]).Scan(&count, &owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil || count != 1 || !owner.Valid {
+		return "", err
+	}
+	return direct[owner.Int64], nil
+}
+
 // A compressed session must also agree with its nearest direct predecessor.
 // This is an extra dependency. Ancestry cannot substitute for native spans.
 func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map[string]map[int64]string) (string, error) {
@@ -347,23 +405,46 @@ func hermesPredecessor(ctx context.Context, tx *sql.Tx, parent string, links map
 	for parent != "" && !seen[parent] {
 		seen[parent] = true
 		var prior sql.NullString
-		var last sql.NullInt64
-		err := tx.QueryRowContext(ctx, `SELECT parent_session_id,
- (SELECT id FROM messages WHERE session_id=?1 AND role='user' AND (display_kind IS NULL OR display_kind='steer')
- AND coalesce(_compressed_summary,0)=0 AND coalesce(compacted,0)=0 ORDER BY timestamp DESC,id DESC LIMIT 1)
+		err := tx.QueryRowContext(ctx, `SELECT parent_session_id
  FROM sessions WHERE id=?1 AND created_source='tui' AND end_reason='compression' AND rewind_count=0
- AND (SELECT count(*) FROM sessions c WHERE c.parent_session_id=?1 AND c.created_source='tui' AND NOT (`+fork+`))=1`, parent).Scan(&prior, &last)
+ AND (SELECT count(*) FROM sessions c WHERE c.parent_session_id=?1 AND c.created_source='tui' AND NOT (`+fork+`))=1`, parent).Scan(&prior)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil
 		}
 		if err != nil {
 			return "", err
 		}
-		if last.Valid {
-			if ev := links[parent][last.Int64]; ev != "" {
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM messages WHERE session_id=?1 AND role='user'
+ AND (display_kind IS NULL OR display_kind='steer') AND coalesce(_compressed_summary,0)=0
+ AND coalesce(compacted,0)=0 ORDER BY timestamp DESC,id DESC LIMIT 128`, parent)
+		if err != nil {
+			return "", err
+		}
+		var candidates []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return "", err
+			}
+			candidates = append(candidates, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return "", err
+		}
+		rows.Close()
+		for _, id := range candidates {
+			if hermesRetry(ctx, tx, id) || hermesRestated(ctx, tx, id) {
+				continue
+			}
+			if ev := links[parent][id]; ev != "" {
 				return ev, nil
 			}
-			return restoredHermesOwner(ctx, tx, links, parent, last.Int64)
+			return restoredHermesOwner(ctx, tx, links, parent, id)
+		}
+		if len(candidates) == 128 {
+			return "", nil
 		}
 		parent = prior.String
 	}
