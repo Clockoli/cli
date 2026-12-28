@@ -196,11 +196,11 @@ func TestInitializeGitConnection(t *testing.T) {
 	}
 	t.Log(output.String())
 	for _, stage := range []string{
-		"Authenticating with GitHub", "Resolving default and personal branches", "Downloading repository branch tips",
-		"Verifying repository and personal branch ownership", "Reading and checking the personal task index",
-		"Checking remote write access (dry run)",
+		"GitHub authentication", "Repository discovery", "Downloading branch data",
+		"Verifying ownership", "Reading task index",
+		"Checking write access",
 	} {
-		if !strings.Contains(output.String(), stage+" — done (") {
+		if !strings.Contains(output.String(), "[ok] "+stage) {
 			t.Errorf("missing completed stage %q", stage)
 		}
 	}

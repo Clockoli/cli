@@ -157,7 +157,7 @@ exit 255
 			t.Fatalf("%s: %v\n%s", cmd, e, out.String())
 		}
 	}
-	for _, line := range []string{"Clockoli background service started.", "preceding seven days", "Attribution provider: Codex CLI", "clockoli status"} {
+	for _, line := range []string{"Clockoli started", "Last 7 days", "Codex CLI", "Initial collection requested", "clockoli status"} {
 		if !strings.Contains(out.String(), line) {
 			t.Errorf("missing startup detail %q", line)
 		}

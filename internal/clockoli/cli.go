@@ -14,16 +14,43 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Clockoli/cli/internal/terminalui"
 	"github.com/Clockoli/cli/pkg/ai"
 	"github.com/Clockoli/cli/pkg/heartbeat"
 	"github.com/Clockoli/cli/pkg/log"
 )
 
 const Version = "0.1.0-dev"
+
+// Set by the packaging workflow. Local builds can use Go's VCS metadata.
+var buildRevision string
+
+func reportVersion(out io.Writer) {
+	revision := buildRevision
+	if revision == "" {
+		if build, ok := debug.ReadBuildInfo(); ok {
+			for _, setting := range build.Settings {
+				if setting.Key == "vcs.revision" {
+					revision = setting.Value
+					break
+				}
+			}
+		}
+	}
+	if revision == "" {
+		revision = "Unknown"
+	}
+	ui := terminalui.New(out)
+	ui.Heading("Clockoli " + Version)
+	ui.Text("Build: " + revision[:min(8, len(revision))])
+	ui.Text("Platform: " + runtime.GOOS + "/" + runtime.GOARCH)
+}
 
 type event struct {
 	Harness   string    `json:"harness"`
@@ -140,7 +167,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		if err := runLifecycle(ctx, args[0], stdout); err != nil {
-			fmt.Fprintln(stderr, "Clockoli:", err)
+			terminalui.New(stderr).Note(terminalui.Failure, "Clockoli: "+err.Error())
 			return 1
 		}
 		return 0
@@ -166,7 +193,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {
-		fmt.Fprintln(stdout, Version)
+		reportVersion(stdout)
 		return 0
 	}
 	if args[0] == "generic" {

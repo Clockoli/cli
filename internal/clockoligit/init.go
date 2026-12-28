@@ -17,6 +17,7 @@ import (
 
 	"github.com/Clockoli/cli/internal/clockolitime"
 	"github.com/Clockoli/cli/internal/privatefs"
+	"github.com/Clockoli/cli/internal/terminalui"
 )
 
 const (
@@ -91,6 +92,9 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 	}
 	w := wizard{input: bufio.NewScanner(input), output: output}
 	w.input.Buffer(make([]byte, 4096), 4096)
+	ui := terminalui.New(output)
+	ui.Heading("Clockoli setup")
+	ui.Blank()
 	raw, err := w.ask(ctx, "GitHub time repository or personal branch URL: ")
 	if err != nil {
 		return fmt.Errorf("initialization interrupted: %w", err)
@@ -99,6 +103,9 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 	if err != nil {
 		return err
 	}
+	ui.Blank()
+	ui.Field("Repository", ref.coordinates)
+	ui.Blank()
 	if err := privatefs.MkdirAll(root, 0700); err != nil {
 		return fmt.Errorf("create Clockoli configuration directory: %w", err)
 	}
@@ -124,27 +131,25 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
-	done := w.progress("Authenticating with GitHub")
+	done := ui.Stage("GitHub authentication")
 	login, err := g.useSSH(readCtx, ref)
 	done(err)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(output, "GitHub SSH account: %s\nRepository: %s\n", login, ref)
-
-	done = w.progress("Resolving default and personal branches")
+	done = ui.Stage("Repository discovery")
 	branches, err := g.branches(readCtx, ref)
 	done(err)
 	if err != nil {
 		return err
 	}
-	done = w.progress("Downloading repository branch tips")
+	done = ui.Stage("Downloading branch data")
 	err = g.fetch(readCtx, ref, branches)
 	done(err)
 	if err != nil {
 		return err
 	}
-	done = w.progress("Verifying repository and personal branch ownership")
+	done = ui.Stage("Verifying ownership")
 	g.prefetchInitMarkers(readCtx, branches)
 	rawMarker, err := g.gitFile(readCtx, branches.defaultBranch, ".clockoli/config.json", markerLimit)
 	if err != nil || !validRepositoryMarker(rawMarker) {
@@ -160,7 +165,7 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 		return err
 	}
 	branch := branchForID(owner.GitHubUserID)
-	done = w.progress("Reading and checking the personal task index")
+	done = ui.Stage("Reading task index")
 	index, err := g.gitFile(readCtx, branch, ".clockoli/tasks.json", indexLimit)
 	if err == nil {
 		if checkErr := clockolitime.ValidateGitTaskIndex(index, owner.StorageLogin); checkErr != nil {
@@ -175,7 +180,7 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 	if err := g.ensureIdentity(ctx, w); err != nil {
 		return err
 	}
-	done = w.progress("Checking remote write access (dry run)")
+	done = ui.Stage("Checking write access")
 	err = g.probeWrite(ctx, branch)
 	done(err)
 	if err != nil {
@@ -187,9 +192,12 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 		GitHubUserID: owner.GitHubUserID, StorageLogin: owner.StorageLogin,
 		Ownership: "verified", ReadAccess: "verified", LocalCommit: "verified", RemoteWrite: "preliminary",
 	}
-	fmt.Fprintf(output, "Default branch: %s\nPersonal branch: %s\nOwnership: verified (%s, GitHub ID %d)\nRead access: verified\nLocal commit: verified\nRemote write access: preliminary (dry run passed; branch policies may still reject a real push)\nRepository directory: %s\nConfiguration file: %s\n",
-		cfg.DefaultBranch, cfg.PersonalBranch, cfg.StorageLogin, cfg.GitHubUserID, cfg.LocalRepository, filepath.Join(target, configFile))
-	answer, err := w.ask(ctx, "Save this connection? [y/N] ")
+	ui.Blank()
+	ui.Field("Account", cfg.GitHubLogin)
+	ui.Field("Branch", cfg.PersonalBranch)
+	ui.Field("Write access", "Dry run passed")
+	ui.Blank()
+	answer, err := w.ask(ctx, "Save connection? [y/N] ")
 	if err != nil {
 		return fmt.Errorf("initialization interrupted: %w", err)
 	}
@@ -203,7 +211,8 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 	if err := save(stage, target, cfg); err != nil {
 		return fmt.Errorf("save Git connection: %w", err)
 	}
-	fmt.Fprintln(output, "Git connection saved.")
+	ui.Blank()
+	ui.Note(terminalui.Success, "Connection saved")
 	return nil
 }
 

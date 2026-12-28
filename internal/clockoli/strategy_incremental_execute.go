@@ -252,6 +252,10 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 	}
 	results := map[string]strategyIncrementalResult{}
 	counted := &strategyCountingRunner{next: runner}
+	progress, tracking := runner.(lifecycleProvider)
+	if tracking && len(plan.Packets) > 0 {
+		progress.prepare(plan.Packets)
+	}
 	var invocationErr error
 	limited := false
 	for i, packet := range plan.Packets {
@@ -269,6 +273,9 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		if e != nil {
 			invocationErr = e
 			break // A provider failure does not justify another call this wake.
+		}
+		if tracking {
+			progress.verified(fresh)
 		}
 		for evidence, result := range fresh {
 			results[evidence] = result

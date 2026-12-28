@@ -16,6 +16,7 @@ import (
 	"github.com/Clockoli/cli/internal/clockoligit"
 	"github.com/Clockoli/cli/internal/clockolitime"
 	"github.com/Clockoli/cli/internal/privatefs"
+	"github.com/Clockoli/cli/internal/terminalui"
 	"github.com/gofrs/flock"
 )
 
@@ -115,6 +116,7 @@ func runLifecycle(ctx context.Context, command string, out io.Writer) error {
 }
 
 func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader, out io.Writer, schedulerFor func(string) (backgroundScheduler, error)) error {
+	ui := terminalui.New(out)
 	connection, err := clockoligit.Connection()
 	if command == "init" {
 		if err != nil {
@@ -126,7 +128,7 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 				return nil
 			} // The existing wizard reports a declined save.
 		} else {
-			fmt.Fprintf(out, "Clockoli is already connected to %s.\n", connection.Repository)
+			ui.Note(terminalui.Success, "Already connected to "+connection.Repository)
 		}
 	}
 	if command == "status" {
@@ -147,7 +149,8 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		if e := clockoligit.ConfigureAI(calendarTimezone(), false); e != nil {
 			return e
 		}
-		fmt.Fprintln(out, "Ready. Run clockoli start to begin background tracking.")
+		ui.Blank()
+		ui.Text("Run clockoli start to begin tracking.")
 		return nil
 	}
 	scheduler, e := schedulerFor(root)
@@ -156,7 +159,7 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 	}
 	installed, loaded := scheduler.status()
 	if command == "stop" && !installed && !loaded {
-		fmt.Fprintln(out, "Clockoli is stopped.")
+		ui.Note(terminalui.Muted, "Clockoli is already stopped")
 		return nil
 	}
 	if e = privatefs.MkdirAll(root, 0700); e != nil {
@@ -183,7 +186,7 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		if e = scheduler.pause(); e != nil {
 			return e
 		}
-		fmt.Fprintln(out, "Clockoli stopped. Local work and published records are preserved.")
+		ui.Note(terminalui.Success, "Clockoli stopped")
 		return nil
 	}
 
@@ -192,7 +195,9 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		return e
 	}
 	if previous == "running" && loaded {
-		fmt.Fprintf(out, "The Clockoli background service is already loaded for %s (%s).\nRun clockoli status for processing progress.\n", connection.Repository, connection.Branch)
+		ui.Note(terminalui.Muted, "Clockoli is already scheduled")
+		ui.Field("Repository", connection.Repository)
+		ui.Text("Check progress with clockoli status.")
 		return nil
 	}
 	if e = ensureLifecycleBinding(ctx, root, connection); e != nil {
@@ -210,7 +215,7 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		}
 		job.collect, job.match = 3*time.Minute, 30*time.Minute
 	}
-	fmt.Fprintf(out, "Clockoli collects local agent history, uses Codex for attribution, and publishes confirmed work to %s (%s).\n", connection.Repository, connection.Branch)
+
 	if allowed, e := attributionHistoryConsent(consent, true); e != nil || !allowed {
 		return errors.New("unable to save local tracking consent")
 	}
@@ -232,23 +237,39 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		_ = saveTrackingMode(root, "stopped")
 		return e
 	}
-	fmt.Fprintln(out, "Clockoli background service started.")
-	if boundary := lifecycleBoundary(root); boundary != "" {
-		fmt.Fprintln(out, "Collection will resume from the existing history boundary:", boundary)
-	} else {
-		fmt.Fprintln(out, "The first automatic collection includes the preceding seven days.")
+	ui.Note(terminalui.Success, "Clockoli started")
+	ui.Blank()
+	ui.Field("Repository", connection.Repository)
+	ui.Field("Account", connection.Account)
+	ui.Field("Attribution", "Codex CLI")
+	boundary := lifecycleBoundary(root)
+	if !installed && boundary == "" {
+		ui.Field("Initial history", "Last 7 days")
+	} else if at, err := time.Parse(time.RFC3339Nano, boundary); err == nil {
+		ui.Field("History since", statusTime(at.UnixMilli()))
 	}
-	fmt.Fprintln(out, "Attribution provider: Codex CLI. The first wake is requested automatically.")
 	if !installed {
-		fmt.Fprintf(out, "Collection every %s. Semantic attribution every %s when due.\n", job.collect, job.match)
+		ui.Field("Collection", "Every 3 minutes")
+		ui.Field("Matching", "Every 30 minutes when due")
 	}
-	fmt.Fprintln(out, "Run clockoli status to check collection, attribution, and Git publication.")
+	ui.Blank()
+	if !loaded {
+		wake := "Collection requested"
+		if !installed && boundary == "" {
+			wake = "Initial collection requested"
+		}
+		ui.Note(terminalui.Active, wake)
+		ui.Blank()
+	}
+	ui.Text("Check progress with clockoli status.")
 	return nil
 }
 
 func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connectionErr error, schedulerFor func(string) (backgroundScheduler, error)) error {
 	if connectionErr != nil {
-		fmt.Fprintln(out, "Clockoli is uninitialized or its connection is unavailable. Run clockoli init.")
+		ui := terminalui.New(out)
+		ui.Title("Clockoli", terminalui.Active, "Connection needed")
+		ui.Text("Run clockoli init to check your connection.")
 		return nil
 	}
 	path, err := attributionConsentPath()
@@ -280,7 +301,6 @@ func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connect
 	if err != nil {
 		return errors.New("unable to read Git publication status")
 	}
-	fmt.Fprintf(out, "Clockoli · %s (%s)\nGitHub account: %s\n", connection.Repository, connection.Branch, connection.Account)
-	renderLifecycleProgress(out, root, mode, d, runtime, runtimeKnown, git, p, time.Now())
+	renderLifecycleProgress(out, connection, mode, d, runtime, runtimeKnown, git, p, time.Now())
 	return nil
 }

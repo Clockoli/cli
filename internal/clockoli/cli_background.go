@@ -49,34 +49,34 @@ type dailyRun struct {
 	CacheMaintenance int64           `json:"cache_maintenance_ms,omitempty"`
 	Direct           bool            `json:"direct_only,omitempty"`
 	dailyHealth
-	Groups           map[string]dailyMatch  `json:"groups,omitempty"`
-	Sources          []collectionHarness    `json:"sources,omitempty"`
-	Withheld         int                    `json:"withheld,omitempty"`
-	ResponsesReady   bool                   `json:"codex_refresh_complete"`
-	Resources        resourceReconciliation `json:"resources,omitempty"`
-	Backlog          strategyBacklogReport  `json:"observation_backlog,omitempty"`
-	Reason           string                 `json:"reason,omitempty"`
-	Calls            *int                   `json:"provider_calls"`
-	Cases            int                    `json:"provider_cases"`
-	Published        int                    `json:"published_decisions"`
-	Deferred         *int                   `json:"deferred_sources"`
-	Started          int64                  `json:"started_ms"`
-	Finished         int64                  `json:"finished_ms"`
-	CompletionSince  int64                  `json:"completion_since_ms,omitempty"`
-	ScheduledMatch   int64                  `json:"match_started_ms,omitempty"`
-	Retry            bool                   `json:"retry"`
-	PublishPending   bool                   `json:"publish_pending,omitempty"`
-	ProviderState    string                 `json:"provider_state,omitempty"`
-	ProviderPrepared int                    `json:"provider_prepared_this_wake,omitempty"`
-	Publishing       bool                   `json:"publishing,omitempty"`
-	Interactions     *lifecycleInteractions `json:"interactions,omitempty"`
-	RemoteRecords    *int                   `json:"remote_records,omitempty"`
-	root             string
-	interval         time.Duration
-	contextDepth     int
-	reviewAfter      time.Duration
-	autonomous       bool
-	cycleOperation   *syncOperation
+	Groups          map[string]dailyMatch  `json:"groups,omitempty"`
+	Sources         []collectionHarness    `json:"sources,omitempty"`
+	Withheld        int                    `json:"withheld,omitempty"`
+	ResponsesReady  bool                   `json:"codex_refresh_complete"`
+	Resources       resourceReconciliation `json:"resources,omitempty"`
+	Backlog         strategyBacklogReport  `json:"observation_backlog,omitempty"`
+	Reason          string                 `json:"reason,omitempty"`
+	Calls           *int                   `json:"provider_calls"`
+	Cases           int                    `json:"provider_cases"`
+	Published       int                    `json:"published_decisions"`
+	Deferred        *int                   `json:"deferred_sources"`
+	Started         int64                  `json:"started_ms"`
+	Finished        int64                  `json:"finished_ms"`
+	CompletionSince int64                  `json:"completion_since_ms,omitempty"`
+	ScheduledMatch  int64                  `json:"match_started_ms,omitempty"`
+	Retry           bool                   `json:"retry"`
+	PublishPending  bool                   `json:"publish_pending,omitempty"`
+	ProviderState   string                 `json:"provider_state,omitempty"`
+	Progress        *lifecycleProgress     `json:"attribution_progress,omitempty"`
+	Publishing      bool                   `json:"publishing,omitempty"`
+	Interactions    *lifecycleInteractions `json:"interactions,omitempty"`
+	RemoteRecords   *int                   `json:"remote_records,omitempty"`
+	root            string
+	interval        time.Duration
+	contextDepth    int
+	reviewAfter     time.Duration
+	autonomous      bool
+	cycleOperation  *syncOperation
 }
 
 // Upgrade existing linked turns once under the sync lock. Re-read only
@@ -148,7 +148,7 @@ func (d *dailyRun) read() error {
 	return json.Unmarshal(raw, d)
 }
 
-func (d *dailyRun) persist() error {
+func (d *dailyRun) persistLocal() error {
 	d.Version = 1
 	f, e := os.CreateTemp(d.root, ".daily-*")
 	if e != nil {
@@ -167,6 +167,13 @@ func (d *dailyRun) persist() error {
 	}
 	if e = privatefs.Replace(f.Name(), filepath.Join(d.root, "background.json")); e != nil {
 		return e
+	}
+	return nil
+}
+
+func (d *dailyRun) persist() error {
+	if err := d.persistLocal(); err != nil {
+		return err
 	}
 	if d.Repo != 0 {
 		if dir, _, err := clockolitime.BridgeDirectory(); err == nil {

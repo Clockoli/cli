@@ -10,43 +10,66 @@ import (
 	"time"
 
 	"github.com/Clockoli/cli/internal/clockoligit"
+	d "github.com/Clockoli/cli/internal/strategyd"
 )
 
 func TestLifecycleProgressScenarios(t *testing.T) {
 	now := time.Date(2026, time.December, 29, 10, 30, 0, 0, time.UTC)
 	started := now.Add(-12 * time.Second).UnixMilli()
-	published := 48
-	root := t.TempDir()
+	collected := dailyHealth{Collection: started, Matching: started}
+	matching := dailyHealth{Phase: "matching"}
+	idle := schedulerRuntime{loaded: true}
+	busy := schedulerRuntime{loaded: true, active: true}
+	connection := clockoligit.ConnectionInfo{Repository: "example/time", Account: "example"}
 	for _, tc := range []struct {
 		name   string
-		mode   string
 		sched  schedulerRuntime
 		run    dailyRun
 		output clockoligit.AIOutput
 		want   []string
+		absent []string
 	}{
-		{"first startup", "running", schedulerRuntime{loaded: true}, dailyRun{}, clockoligit.AIOutput{WriteAccess: "preliminary"}, []string{"waiting for the first scheduled invocation", "History window: seven days", "awaiting verification"}},
-		{"initial collection", "running", schedulerRuntime{loaded: true, active: true}, dailyRun{dailyHealth: dailyHealth{Phase: "collecting"}, Started: started}, clockoligit.AIOutput{}, []string{"reading native histories", "first collection in progress", "active for 12s"}},
-		{"active attribution", "running", schedulerRuntime{loaded: true, active: true}, dailyRun{dailyHealth: dailyHealth{Phase: "matching"}, Started: started, ProviderState: "active"}, clockoligit.AIOutput{}, []string{"Codex request in progress"}},
-		{"pending Git publication", "running", schedulerRuntime{loaded: true, active: true}, dailyRun{Started: started, Publishing: true}, clockoligit.AIOutput{PendingKnown: true, Pending: 48}, []string{"checking or pushing", "Pending publication: 48"}},
-		{"successful publication", "running", schedulerRuntime{loaded: true}, dailyRun{Started: started, Finished: now.UnixMilli(), RemoteRecords: &published, Interactions: &lifecycleInteractions{Matched: 48, Unrelated: 71, Unresolved: 5, Technical: 3}}, clockoligit.AIOutput{LastSuccess: &now, PendingKnown: true, WriteAccess: "confirmed"}, []string{"48 matched · 71 unrelated · 5 unresolved", "Verified interactions processed: 124", "3 technical failures", "Confirmed records on Git: 48", "Last successful Git publication:"}},
-		{"normal idle", "running", schedulerRuntime{loaded: true, interval: 3 * time.Minute}, dailyRun{Started: started, Finished: now.UnixMilli(), ProviderState: "responded", Sources: []collectionHarness{{Harness: "codex", State: "partial", ErrorCode: "budget", Observations: 1798}}}, clockoligit.AIOutput{PendingKnown: true}, []string{"idle between cycles", "3m0s", "codex partial (budget)", "last request succeeded"}},
-		{"provider and Git failure", "running", schedulerRuntime{loaded: true, failed: true}, dailyRun{Started: started, Finished: now.UnixMilli(), ProviderState: "failed", Reason: "semantic_pass_failed"}, clockoligit.AIOutput{LastError: "remote: ssh_unavailable"}, []string{"last scheduled invocation failed", "last request failed", "Publication issue: GitHub SSH unavailable", "Processing issue: semantic pass failed"}},
-		{"failed scheduler", "running", schedulerRuntime{}, dailyRun{}, clockoligit.AIOutput{}, []string{"scheduler is not loaded"}},
+		{"first startup", idle, dailyRun{}, clockoligit.AIOutput{}, []string{"Starting", "Waiting for the first scheduled wake"}, []string{"Up to date", "100%"}},
+		{"initial collection", busy, dailyRun{dailyHealth: dailyHealth{Phase: "collecting"}, Started: started}, clockoligit.AIOutput{}, []string{"Initial collection", "Discovering agent histories", "Reading native histories"}, []string{" / "}},
+		{"active attribution", busy, dailyRun{dailyHealth: matching, Started: started, ProviderState: "active", Progress: &lifecycleProgress{Total: 124, Packet: 124, PacketStarted: started}}, clockoligit.AIOutput{}, []string{"Codex processing 124 requests · 12s elapsed", "0 / 124"}, []string{"100%"}},
+		{"known progress", busy, dailyRun{dailyHealth: matching, Started: started, Progress: &lifecycleProgress{Total: 124, Matched: 21, Unrelated: 25, Unresolved: 2, Technical: 3}}, clockoligit.AIOutput{}, []string{"[#########---------------] 48 / 124", "Matched          21", "Unrelated        25", "Unresolved       2", "Technical        3", "Pending          73"}, nil},
+		{"partial collection with finished plan", busy, dailyRun{dailyHealth: dailyHealth{Phase: "matching", Partial: true}, Progress: &lifecycleProgress{Total: 1, Matched: 1}}, clockoligit.AIOutput{}, []string{"1 / 1 · collection incomplete"}, []string{"[####"}},
+		{"pending publication", busy, dailyRun{Started: started, Publishing: true}, clockoligit.AIOutput{PendingKnown: true, Pending: 48}, []string{"Publishing to Git", "Pending Git      48 records"}, nil},
+		{"normal idle", idle, dailyRun{dailyHealth: collected, Started: started, Finished: now.UnixMilli(), Progress: &lifecycleProgress{Total: 124}, ProviderState: "responded", Sources: []collectionHarness{{Harness: "codex", State: "partial", ErrorCode: "budget", Observations: 1798}}}, clockoligit.AIOutput{PendingKnown: true, LastSuccess: &now}, []string{"Running", "Last collection", "Last attribution", "Last publication", "collection limit reached"}, []string{"Initial collection", " / 124", "Agent sources", "1798"}},
+		{"provider and Git failure", idle, dailyRun{dailyHealth: collected, Started: started, Retry: true, ProviderState: "failed", Reason: "semantic_pass_failed"}, clockoligit.AIOutput{LastError: "remote: ssh_unavailable"}, []string{"Retry pending", "last Codex request failed", "GitHub SSH unavailable", "Attribution pass incomplete"}, []string{"Up to date"}},
+		{"failed scheduler", schedulerRuntime{}, dailyRun{}, clockoligit.AIOutput{}, []string{"Action required", "scheduler is not loaded"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			renderLifecycleProgress(&out, root, tc.mode, tc.run, tc.sched, true, clockoligit.ShadowStatus{}, tc.output, now)
+			renderLifecycleProgress(&out, connection, "running", tc.run, tc.sched, true, clockoligit.ShadowStatus{}, tc.output, now)
 			for _, want := range tc.want {
 				if !strings.Contains(out.String(), want) {
-					t.Errorf("missing %q", want)
+					t.Errorf("missing %q in:\n%s", want, &out)
 				}
 			}
-			if strings.Contains(out.String(), "1798") {
-				t.Error("printed raw event totals")
+			for _, absent := range tc.absent {
+				if strings.Contains(out.String(), absent) {
+					t.Errorf("unexpected %q in:\n%s", absent, &out)
+				}
 			}
-			t.Logf("clockoli status\n%s", &out)
 		})
+	}
+}
+
+func TestLifecycleProgressUsesPersistedVerifiedResults(t *testing.T) {
+	run := dailyRun{root: t.TempDir()}
+	p := lifecycleProvider{run: &run}
+	p.prepare([]d.Packet{{Sessions: []d.Session{{Evaluate: make([]d.Turn, 2), Context: make([]d.Turn, 1)}}}, {Sessions: []d.Session{{Evaluate: make([]d.Turn, 3)}}}})
+	p.verified(map[string]strategyIncrementalResult{
+		"a": {Owner: "T1"}, "b": {Owner: "unrelated"}, "c": {Owner: "unresolved"}, "d": {Owner: d.TechnicalFailure},
+	})
+	loaded := dailyRun{root: run.root}
+	if err := loaded.read(); err != nil || loaded.Progress == nil {
+		t.Fatalf("read progress: %+v, %v", loaded.Progress, err)
+	}
+	want := lifecycleProgress{Total: 5, Matched: 1, Unrelated: 1, Unresolved: 1, Technical: 1}
+	if *loaded.Progress != want {
+		t.Fatalf("got %+v, want %+v", *loaded.Progress, want)
 	}
 }
 

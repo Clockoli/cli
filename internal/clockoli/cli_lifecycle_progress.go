@@ -14,6 +14,8 @@ import (
 	ap "github.com/Clockoli/cli/internal/attributionprovider"
 	"github.com/Clockoli/cli/internal/clockoligit"
 	"github.com/Clockoli/cli/internal/privatefs"
+	d "github.com/Clockoli/cli/internal/strategyd"
+	"github.com/Clockoli/cli/internal/terminalui"
 )
 
 type lifecycleInteractions struct {
@@ -57,18 +59,62 @@ type lifecycleProvider struct {
 	run  *dailyRun
 }
 
+// Progress describes the current prepared plan. Verified outcomes come from
+// saved, validated provider receipts. Publication is tracked separately.
+type lifecycleProgress struct {
+	Total         int   `json:"total"`
+	Matched       int   `json:"matched,omitempty"`
+	Unrelated     int   `json:"unrelated,omitempty"`
+	Unresolved    int   `json:"unresolved,omitempty"`
+	Technical     int   `json:"technical,omitempty"`
+	Packet        int   `json:"packet,omitempty"`
+	PacketStarted int64 `json:"packet_started_ms,omitempty"`
+}
+
+func (p lifecycleProvider) prepare(packets []d.Packet) {
+	progress := &lifecycleProgress{}
+	for _, packet := range packets {
+		for _, session := range packet.Sessions {
+			progress.Total += len(session.Evaluate)
+		}
+	}
+	p.run.Progress = progress
+	_ = p.run.persistLocal()
+}
+
+func (p lifecycleProvider) verified(results map[string]strategyIncrementalResult) {
+	progress := p.run.Progress
+	if progress == nil {
+		return
+	}
+	for _, result := range results {
+		switch result.Owner {
+		case d.TechnicalFailure:
+			progress.Technical++
+		case "unrelated":
+			progress.Unrelated++
+		case "unresolved":
+			progress.Unresolved++
+		default:
+			progress.Matched++
+		}
+	}
+	_ = p.run.persistLocal()
+}
+
 func (p lifecycleProvider) RunStructured(ctx context.Context, request ap.BatchRequest, schema []byte) (ap.StructuredResult, error) {
 	p.run.ProviderState = "active"
-	if operation != nil {
-		p.run.ProviderPrepared = operation.Prepared
+	if progress := p.run.Progress; progress != nil && operation != nil && len(operation.Calls) > 0 {
+		call := operation.Calls[len(operation.Calls)-1]
+		progress.Packet, progress.PacketStarted = call.Submitted, call.Start
 	}
-	_ = p.run.persist()
+	_ = p.run.persistLocal()
 	result, err := p.next.RunStructured(ctx, request, schema)
 	p.run.ProviderState = "responded"
 	if err != nil {
 		p.run.ProviderState = "failed"
 	}
-	_ = p.run.persist()
+	_ = p.run.persistLocal()
 	return result, err
 }
 
@@ -90,142 +136,177 @@ func lifecycleBoundary(root string) string {
 }
 
 func statusTime(ms int64) string {
-	return time.UnixMilli(ms).Local().Format(time.RFC3339)
+	return time.UnixMilli(ms).Local().Format("2 Jan 2006, 15:04:05 MST")
 }
 
-func renderLifecycleProgress(out io.Writer, root, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
+func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInfo, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
+	ui := terminalui.New(out)
 	active := sched.loaded && sched.active
 	if sched.loaded && !runtimeKnown && d.Started > 0 && d.Started <= now.UnixMilli() && now.Sub(time.UnixMilli(d.Started)) < 20*time.Minute {
 		active = d.Finished == 0 || d.Publishing
 	}
-	service := "stopped"
+	service, tone := "Stopped", terminalui.Muted
 	switch {
 	case mode == "stopped" && sched.loaded:
-		service = "stopping"
+		service, tone = "Stopping", terminalui.Active
 	case !sched.loaded && mode == "running":
-		service = "failed (scheduler is not loaded)"
-	case sched.loaded && sched.failed && !active:
-		service = "running (last scheduled invocation failed)"
+		service, tone = "Action required", terminalui.Failure
+	case sched.loaded && !active && (d.ProviderState == "unavailable" || sched.failed && !d.Retry):
+		service, tone = "Action required", terminalui.Failure
 	case sched.loaded && d.Started == 0:
-		service = "starting (waiting for the first scheduled invocation)"
-	case active:
-		service = "running (cycle active)"
+		service, tone = "Starting", terminalui.Active
+	case sched.loaded && !active && (d.Retry || d.ProviderState == "failed" || p.LastError != "" || git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable"):
+		service, tone = "Retry pending", terminalui.Active
 	case sched.loaded:
-		service = "running (idle between cycles)"
+		service, tone = "Running", terminalui.Success
 	}
-	fmt.Fprintf(out, "Service: %s\n", service)
-	if d.Started > 0 {
-		fmt.Fprintf(out, "Last scheduler activity: %s", statusTime(d.Started))
-		if active && d.Started <= now.UnixMilli() {
-			fmt.Fprintf(out, " · active for %s", now.Sub(time.UnixMilli(d.Started)).Truncate(time.Second))
-		}
-		fmt.Fprintln(out)
-	}
-	if sched.interval > 0 {
-		fmt.Fprintf(out, "Scheduled collection interval: %s\n", sched.interval)
-	}
-	switch {
-	case active && d.Phase == "collecting" && !d.Publishing:
-		fmt.Fprintln(out, "Collection: reading native histories")
-	case d.Collection > 0:
-		fmt.Fprintf(out, "Last collection: %s\n", statusTime(d.Collection))
-	default:
-		fmt.Fprintln(out, "Collection: awaiting first results")
-	}
-	if len(d.Sources) > 0 {
-		parts := make([]string, 0, len(d.Sources))
-		for _, source := range d.Sources {
-			label := strings.ReplaceAll(source.State, "_", " ")
-			if source.ErrorCode != "" {
-				label += " (" + strings.ReplaceAll(source.ErrorCode, "_", " ") + ")"
-			}
-			parts = append(parts, source.Harness+" "+label)
-		}
-		fmt.Fprintln(out, "Native sources:", strings.Join(parts, " · "))
-	}
-	if d.Collection == 0 && active && d.Phase == "collecting" {
-		fmt.Fprintln(out, "Initial import: first collection in progress")
-	}
-	if boundary := lifecycleBoundary(root); boundary != "" {
-		fmt.Fprintln(out, "History collected from:", boundary)
+	ui.Title("Clockoli", tone, service)
+	ui.Blank()
+	ui.Field("Repository", connection.Repository)
+	ui.Field("Account", connection.Account)
+	ui.Blank()
+
+	detailed := active || sched.loaded && (d.Collection == 0 || d.Matching == 0)
+	if detailed {
+		renderActiveLifecycle(ui, d, active, now)
+		ui.Heading("Git synchronization")
 	} else {
-		fmt.Fprintln(out, "History window: seven days before the first automatic collection")
-	}
-	if d.Interactions != nil {
-		c := d.Interactions
-		fmt.Fprintf(out, "Verified interactions processed: %d · %d matched · %d unrelated · %d unresolved\n",
-			c.Matched+c.Unrelated+c.Unresolved, c.Matched, c.Unrelated, c.Unresolved)
-		if c.Awaiting+c.Technical > 0 {
-			fmt.Fprintf(out, "Deferred cases: %d awaiting a task · %d technical failures\n", c.Awaiting, c.Technical)
+		ui.Heading("Recent activity")
+		if d.Collection > 0 {
+			ui.Field("Last collection", statusTime(d.Collection))
 		}
+		if d.Matching > 0 {
+			ui.Field("Last attribution", statusTime(d.Matching))
+		}
+	}
+	if active && d.Publishing {
+		ui.Note(terminalui.Active, "Publishing to Git")
+	} else if p.LastSuccess != nil {
+		ui.Field("Last publication", statusTime(p.LastSuccess.UnixMilli()))
+	} else if p.PendingKnown && p.Pending == 0 && p.LastError == "" && git.Reason == "" {
+		ui.Field("Git", "Up to date")
+	} else {
+		ui.Field("Git", "Awaiting verified publication")
+	}
+	if p.PendingKnown && p.Pending > 0 {
+		ui.Field("Pending Git", fmt.Sprintf("%d records", p.Pending))
+	}
+	if active && d.RemoteRecords != nil {
+		ui.Field("Published", fmt.Sprintf("%d records on Git", *d.RemoteRecords))
 	}
 	if waiting := d.Backlog.Recent + d.Backlog.Historical; waiting > 0 {
-		fmt.Fprintf(out, "Attribution backlog: %d observations awaiting a decision or verification\n", waiting)
+		ui.Field("Pending review", fmt.Sprintf("%d observations awaiting a decision or verification", waiting))
 	}
-	switch {
-	case active && d.ProviderState == "active":
-		fmt.Fprint(out, "Attribution: Codex request in progress")
-		if d.ProviderPrepared > 0 {
-			fmt.Fprintf(out, " · %d eligible interactions prepared this wake", d.ProviderPrepared)
+	for _, source := range d.Sources {
+		if source.State == "partial" {
+			why := "collection is incomplete"
+			if source.ErrorCode == "budget" {
+				why = "collection limit reached. More history can be read on a later cycle"
+			} else if source.ErrorCode != "" {
+				why += " (" + strings.ReplaceAll(source.ErrorCode, "_", " ") + ")"
+			}
+			ui.Note(terminalui.Active, source.Harness+": "+why)
+		} else if source.ErrorCode != "" {
+			ui.Note(terminalui.Active, source.Harness+": "+strings.ReplaceAll(source.ErrorCode, "_", " "))
 		}
-		fmt.Fprintln(out)
-	case active && d.Phase == "matching":
-		fmt.Fprintln(out, "Attribution: preparing or saving verified cases")
-	case d.Matching > 0:
-		fmt.Fprintln(out, "Last attribution pass:", statusTime(d.Matching))
-	default:
-		fmt.Fprintln(out, "Attribution: awaiting first pass")
+	}
+	if !sched.loaded && mode == "running" {
+		ui.Note(terminalui.Failure, "The background scheduler is not loaded. Run clockoli start.")
+	} else if sched.failed && !active {
+		ui.Note(terminalui.Failure, "The last scheduled invocation failed.")
 	}
 	switch d.ProviderState {
-	case "available":
-		fmt.Fprintln(out, "Codex provider: executable found, awaiting a successful response")
-	case "responded":
-		fmt.Fprintln(out, "Codex provider: last request succeeded")
 	case "failed":
-		fmt.Fprintln(out, "Codex provider: last request failed")
+		ui.Note(terminalui.Active, "The last Codex request failed.")
 	case "unavailable":
-		fmt.Fprintln(out, "Codex provider: unavailable to the background job")
-	default:
-		if !active || d.ProviderState != "active" {
-			fmt.Fprintln(out, "Codex provider: awaiting verification by the background job")
-		}
-	}
-	switch {
-	case active && d.Publishing:
-		fmt.Fprintln(out, "Git publication: checking or pushing confirmed records")
-	case p.LastSuccess != nil:
-		fmt.Fprintln(out, "Last successful Git publication:", p.LastSuccess.Local().Format(time.RFC3339))
-	default:
-		fmt.Fprintln(out, "Git publication: awaiting first check")
-	}
-	if d.RemoteRecords != nil {
-		fmt.Fprintln(out, "Confirmed records on Git:", *d.RemoteRecords)
-	}
-	if p.PendingKnown {
-		fmt.Fprintln(out, "Pending publication:", p.Pending)
-	} else {
-		fmt.Fprintln(out, "Pending publication: not checked yet")
-	}
-	if p.WriteAccess != "" {
-		fmt.Fprintln(out, "Remote write access:", p.WriteAccess)
+		ui.Note(terminalui.Failure, "Codex CLI is unavailable to the background service.")
 	}
 	if p.LastError != "" {
-		fmt.Fprintln(out, "Publication issue:", lifecycleGitIssue(p.LastError))
+		ui.Note(terminalui.Active, lifecycleGitIssue(p.LastError))
 	} else if git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable" {
-		fmt.Fprintln(out, "Git connection unavailable. The scheduler will retry.")
+		ui.Note(terminalui.Active, "Git connection unavailable. The scheduler will retry.")
 	}
 	if d.Reason != "" && d.Reason != "git_pending" {
-		fmt.Fprintln(out, "Processing issue:", strings.ReplaceAll(d.Reason, "_", " "))
-	}
-	if d.Retry && !active {
-		fmt.Fprintln(out, "Attribution will retry on a scheduled invocation.")
+		switch d.Reason {
+		case "semantic_pass_failed":
+			ui.Note(terminalui.Active, "Attribution pass incomplete.")
+		case "semantic_model_unavailable":
+			ui.Note(terminalui.Active, "Attribution is waiting for Codex CLI.")
+		default:
+			ui.Note(terminalui.Active, "Processing: "+strings.ReplaceAll(d.Reason, "_", " "))
+		}
 	}
 	if p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 {
-		fmt.Fprintf(out, "Reconciliation: %d confirmed requests need current evidence; %d measurements deferred\n", p.UnprovenAssignments, p.DeferredMeasurements)
+		ui.Note(terminalui.Active, fmt.Sprintf("%d requests need current evidence · %d measurements deferred", p.UnprovenAssignments, p.DeferredMeasurements))
 	}
 	if d.Resources.Deferred > 0 {
-		fmt.Fprintf(out, "Native resources: %d deferred (%s)\n", d.Resources.Deferred, strings.ReplaceAll(d.Resources.Reason, "_", " "))
+		ui.Note(terminalui.Active, fmt.Sprintf("%d native measurements deferred (%s)", d.Resources.Deferred, strings.ReplaceAll(d.Resources.Reason, "_", " ")))
 	}
+	if c := d.Interactions; c != nil && c.Awaiting+c.Unresolved+c.Technical > 0 {
+		ui.Field("Saved for review", fmt.Sprintf("%d unresolved · %d awaiting a task · %d technical failures", c.Unresolved, c.Awaiting, c.Technical))
+	}
+}
+
+func renderActiveLifecycle(ui terminalui.UI, run dailyRun, active bool, now time.Time) {
+	ui.Heading("Agent sources")
+	if len(run.Sources) == 0 {
+		label := "Awaiting discovery"
+		if active {
+			label = "Discovering agent histories"
+		}
+		ui.Note(terminalui.Active, label)
+	} else {
+		for _, source := range run.Sources {
+			ui.Field(source.Harness, strings.ReplaceAll(source.State, "_", " "))
+		}
+	}
+	ui.Blank()
+	if run.Collection == 0 {
+		ui.Heading("Initial collection")
+	} else {
+		ui.Heading("Collection")
+	}
+	switch {
+	case active && run.Phase == "collecting" && !run.Publishing:
+		ui.Note(terminalui.Active, "Reading native histories")
+	case run.Collection > 0:
+		ui.Field("Last collection", statusTime(run.Collection))
+	default:
+		ui.Note(terminalui.Active, "Waiting for the first scheduled wake")
+	}
+	ui.Blank()
+	ui.Heading("Attribution")
+	progress := run.Progress
+	switch {
+	case active && run.ProviderState == "active":
+		label := "Codex active"
+		if progress != nil && progress.Packet > 0 && progress.PacketStarted > 0 && now.UnixMilli() >= progress.PacketStarted {
+			elapsed := now.Sub(time.UnixMilli(progress.PacketStarted)).Truncate(time.Second)
+			label = fmt.Sprintf("Codex processing %d requests · %s elapsed", progress.Packet, elapsed)
+		}
+		ui.Note(terminalui.Active, label)
+	case active && run.Phase == "matching":
+		ui.Note(terminalui.Active, "Preparing or saving verified decisions")
+	case run.Matching > 0:
+		ui.Field("Last attribution", statusTime(run.Matching))
+	default:
+		ui.Note(terminalui.Active, "Awaiting first pass")
+	}
+	if progress != nil && progress.Total > 0 && active {
+		valid := progress.Matched + progress.Unrelated + progress.Unresolved
+		ui.Text("Verified decisions in this plan")
+		if valid == progress.Total && run.Partial {
+			ui.Text(fmt.Sprintf("%d / %d · collection incomplete", valid, progress.Total))
+		} else {
+			ui.Bar(valid, progress.Total)
+		}
+		ui.Field("Matched", fmt.Sprint(progress.Matched))
+		ui.Field("Unrelated", fmt.Sprint(progress.Unrelated))
+		ui.Field("Unresolved", fmt.Sprint(progress.Unresolved))
+		ui.Field("Technical", fmt.Sprint(progress.Technical))
+		ui.Field("Pending", fmt.Sprint(progress.Total-valid-progress.Technical))
+	}
+	ui.Blank()
 }
 
 func lifecycleGitIssue(reason string) string {

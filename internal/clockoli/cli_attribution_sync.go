@@ -241,7 +241,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		}
 		d.Started = now.UnixMilli()
 		d.Publishing = false
-		d.ProviderPrepared = 0
+		d.Progress = nil
 		// Collection-only wakes must not repeat a previous pass's charges.
 		d.Cases, d.Published, d.Withheld = 0, 0, 0
 		d.Calls, d.Deferred, d.Groups = new(int), nil, nil
