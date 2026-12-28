@@ -781,3 +781,57 @@ func TestHermesRepeatedSteeringOwnership(t *testing.T) {
 		t.Fatal("unproved launch", parts)
 	}
 }
+
+func TestHermesWorkerLaunchEffortRequiresExactClosedMainScope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY,model TEXT,source TEXT,created_source TEXT,parent_session_id TEXT,
+ model_config TEXT,started_at REAL,ended_at REAL,end_reason TEXT,runtime_generation INTEGER,rewind_count INTEGER,
+ billing_provider TEXT,billing_base_url TEXT,billing_mode TEXT,api_call_count INTEGER);
+ CREATE TABLE messages(session_id TEXT,role TEXT,display_kind TEXT,_compressed_summary INTEGER);
+ CREATE TABLE session_model_usage(session_id TEXT,model TEXT,task TEXT,billing_provider TEXT,billing_base_url TEXT,
+ billing_mode TEXT,api_call_count INTEGER,first_seen REAL,last_seen REAL);
+ INSERT INTO sessions VALUES('worker','model','subagent','subagent','parent',
+ '{"_delegate_from":"parent","reasoning_config":{"enabled":true,"effort":"medium"}}',
+ 100,120,'agent_close',0,0,'provider','','subscription',2);
+ INSERT INTO messages VALUES('worker','user',NULL,0);
+ INSERT INTO session_model_usage VALUES('worker','model','','provider','','subscription',2,104,117);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(expected string) {
+		t.Helper()
+		var got string
+		err := ReadHermesWorkerReasoning(context.Background(), path, time.Unix(90, 0), time.Unix(150, 0),
+			func(id, model, effort string, end int64) {
+				if id != "worker" || model != "model" || end != 120000 || got != "" {
+					t.Fatalf("unexpected proof %s %s %d", id, model, end)
+				}
+				got = effort
+			})
+		if err != nil || got != expected {
+			t.Fatalf("effort=%q expected=%q err=%v", got, expected, err)
+		}
+	}
+	check("medium")
+	for _, mutation := range []struct{ write, clean string }{
+		{"UPDATE sessions SET runtime_generation=1", "UPDATE sessions SET runtime_generation=0"},
+		{"INSERT INTO messages VALUES('worker','user','steer',0)", "DELETE FROM messages WHERE display_kind='steer'"},
+		{"INSERT INTO session_model_usage VALUES('worker','fallback','','provider','','subscription',1,110,113)", "DELETE FROM session_model_usage WHERE model='fallback'"},
+		{"INSERT INTO sessions(id,parent_session_id) VALUES('successor','worker')", "DELETE FROM sessions WHERE id='successor'"},
+		{"UPDATE sessions SET source='local'", "UPDATE sessions SET source='subagent'"},
+	} {
+		if _, err := db.Exec(mutation.write); err != nil {
+			t.Fatal(err)
+		}
+		check("")
+		if _, err := db.Exec(mutation.clean); err != nil {
+			t.Fatal(err)
+		}
+		check("medium")
+	}
+}

@@ -197,7 +197,16 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			}
 		}
 		interrupted := r.Kind == "turn_aborted"
-		if interrupted && a.lastUsage < a.at {
+		verifiedAbort := interrupted && r.Status == "aborted" && a.start > 0 && a.at >= a.start && r.Timestamp.UnixMilli() >= max(a.at, a.lastUsage)
+		if verifiedAbort {
+			if d := r.DurationMS; d != nil {
+				// Use the verified wall-clock boundaries. The native monotonic
+				// value corroborates them without shifting existing operation IDs.
+				wall := r.Timestamp.UnixMilli() - a.start
+				verifiedAbort = *d >= 0 && *d >= wall-1000 && *d <= wall+1000
+			}
+		}
+		if interrupted && a.lastUsage < a.at && !(verifiedAbort && r.DurationMS != nil) {
 			continue
 		}
 		if (!interrupted && r.Kind != "task_complete") || len(a.evidence) == 0 {
@@ -223,7 +232,7 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 		basis := "event-turn"
 		if a.start <= 0 || a.at < a.start {
 			basis = "usage-only"
-		} else if d := r.DurationMS; d != nil {
+		} else if d := r.DurationMS; d != nil && !interrupted {
 			// A bad monotonic duration does not invalidate authenticated
 			// response receipts within the source-order operation envelope.
 			if *d < 0 || *d > end || *d > end-a.start+1000 || *d < end-a.start-1000 {
@@ -241,7 +250,7 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 			// anchor and is never projected as an execution interval.
 			a.start = end
 		}
-		out = append(out, activitystore.InstructionSpan{Dependencies: dependencies, InitialOrdinal: a.initial, Interrupted: interrupted, Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis, ResponseOnly: legacyCohort || basis == "usage-only"})
+		out = append(out, activitystore.InstructionSpan{Dependencies: dependencies, InitialOrdinal: a.initial, Interrupted: interrupted, VerifiedAbort: verifiedAbort, Evidence: a.evidence[0], Start: a.start, End: end, First: a.first, Last: r.Offset, Basis: basis, ResponseOnly: legacyCohort || basis == "usage-only"})
 	}
 	return out, unallocated
 }
@@ -419,7 +428,7 @@ func orderedCodex(input []ai.LocalActivityRecord) []ai.LocalActivityRecord {
 		case "task_complete":
 			if legacy[r.TurnID] && r.DurationMS == nil {
 				if last.SessionID != r.SessionID || last.Timestamp.After(r.Timestamp) {
-					rs[i].Kind = "turn_aborted"
+					rs[i].Kind, rs[i].Status = "turn_aborted", "reconstructed"
 				} else {
 					rs[i].Timestamp = last.Timestamp
 				}

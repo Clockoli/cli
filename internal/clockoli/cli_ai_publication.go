@@ -533,7 +533,7 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 					}
 				}
 				if lawful && !aiMeasurementSuperseded(m, verifiedMeasurements) {
-					if evidence, ok := p.RetainedEffort[m.Key]; ok && evidence.Kind == m.Kind && evidence.Model == m.Model {
+					if evidence, ok := p.RetainedEffort[m.Key]; ok && evidence.Kind == m.Kind && evidence.Model == m.Model && (evidence.At == 0 || evidence.At == m.AtMS) {
 						m.Reasoning = &evidence.Config
 					}
 					measures[m.Key] = m

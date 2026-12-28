@@ -209,12 +209,25 @@ type InstructionSpan struct {
 	Dependencies            []string // indivisible turn, checked against live links on each read
 	InitialOrdinal          int64
 	Interrupted             bool
+	VerifiedAbort           bool
 	ResponseOnly            bool // collector guard, never needed by persisted receipt readers
 	Proof                   *HermesProof
 	Responses               []CodexResponse
 	Evidence, Basis         string
 	Model                   string
 	Start, End, First, Last int64
+}
+
+// Existing rows use 1 to withhold timing. Value 2 marks a native abort
+// boundary authenticated by the JSONL resource pass.
+func codexInterruptProof(span InstructionSpan) int {
+	if span.Interrupted && span.VerifiedAbort {
+		return 2
+	}
+	if span.Interrupted {
+		return 1
+	}
+	return 0
 }
 
 func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated ...string) error {
@@ -380,7 +393,7 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 				}
 				first = v.InitialOrdinal
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO codex_turn_proofs VALUES(?,?,?,?,?)", id, op, string(deps), first, v.Interrupted); err != nil {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO codex_turn_proofs VALUES(?,?,?,?,?)", id, op, string(deps), first, codexInterruptProof(v)); err != nil {
 				return err
 			}
 		}

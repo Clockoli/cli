@@ -74,7 +74,20 @@ func TestCodexMultiReceipt(t *testing.T) {
 	}
 	rs[6].Kind = "turn_aborted"
 	got, _ = codexSpans(s, id, links, rs, nil)
-	if len(got) != 1 || !got[0].Interrupted {
+	if len(got) != 1 || !got[0].Interrupted || got[0].VerifiedAbort {
+		t.Fatal(got)
+	}
+	rs[6].Status = "aborted"
+	native := int64(7)
+	rs[6].DurationMS = &native
+	got, _ = codexSpans(s, id, links, rs, nil)
+	if len(got) != 1 || !got[0].VerifiedAbort || got[0].Start != 1 || got[0].End != 7 {
+		t.Fatal(got)
+	}
+	invalid := int64(2000)
+	rs[6].DurationMS = &invalid
+	got, _ = codexSpans(s, id, links, rs, nil)
+	if len(got) != 1 || got[0].VerifiedAbort {
 		t.Fatal(got)
 	}
 	delete(links, got[0].Evidence)

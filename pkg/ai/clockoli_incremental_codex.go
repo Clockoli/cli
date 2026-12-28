@@ -256,6 +256,7 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 			record.TurnID, record.NativeKey = event.Payload.TurnID, event.Payload.TurnID
 		case event.Type == "event_msg" && event.Payload.TurnID != "" && event.Payload.Type == "turn_aborted":
 			record.Kind, record.Status = "turn_aborted", "aborted"
+			record.DurationMS = event.Payload.DurationMS
 			record.TurnID, record.NativeKey = event.Payload.TurnID, event.Payload.TurnID
 		case event.Type == "event_msg" && event.Payload.Type == "token_count" && event.Payload.Info != nil:
 			counters := event.Payload.Info.Total

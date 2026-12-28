@@ -240,7 +240,7 @@ func Decode(path string, b []byte) ([]Record, error) {
 		if !attributionprovider.UniqueJSON(line) || d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF {
 			return nil, errors.New("invalid AI daily record")
 		}
-		if r.PrimaryModel == "" || !r.PrimaryReasoning.Valid() {
+		if r.PrimaryModel == "" || !r.PrimaryReasoning.Valid() || r.PrimaryReasoning.Evidence == WorkerLaunch {
 			r.PrimaryReasoning = nil
 		}
 		for i := range r.Measurements {

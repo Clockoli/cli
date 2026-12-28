@@ -43,5 +43,6 @@ type PublicationMeasurement struct {
 
 type NativeReasoning struct {
 	Kind, Identity, Model, Session string
+	At                             int64
 	Config                         agentrecord.ReasoningConfig
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Clockoli/cli/internal/activitystore"
+	"github.com/Clockoli/cli/internal/agentrecord"
 	"github.com/Clockoli/cli/pkg/ai"
 )
 
@@ -68,7 +69,10 @@ func collectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
 	}
 	if usageOnly {
-		return store.RefreshHermesSessionUsage(ctx, id, cursor, requests, proofs...)
+		if e = store.RefreshHermesSessionUsage(ctx, id, cursor, requests, proofs...); e != nil {
+			return e
+		}
+		return refreshHermesWorkerReasoning(ctx, store, path, id, cursor)
 	}
 	work := make([]activitystore.NativeExecution, 0, len(ops))
 	independent := map[string]bool{}
@@ -116,7 +120,38 @@ func collectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 		}
 	}
 
-	return store.SaveHermesResources(ctx, id, cursor, spans, requests, models, proofs...)
+	if e = store.SaveHermesResources(ctx, id, cursor, spans, requests, models, proofs...); e != nil {
+		return e
+	}
+	return refreshHermesWorkerReasoning(ctx, store, path, id, cursor)
+}
+
+// This pass changes metadata only, including previously measured workers
+// whose temporary execution logs have since expired.
+func refreshHermesWorkerReasoning(ctx context.Context, store *activitystore.Store, path, id string, cursor activitystore.CursorState) error {
+	targets, err := store.HermesReasoningTargets(ctx, id, cursor)
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	children := make(map[string]activitystore.NativeExecution, len(targets))
+	lo, hi := targets[0].CompletedMS, targets[0].CompletedMS
+	for _, target := range targets {
+		children[target.Child] = target
+		lo, hi = min(lo, target.CompletedMS), max(hi, target.CompletedMS)
+	}
+	var proof []activitystore.NativeReasoning
+	err = ai.ReadHermesWorkerReasoning(ctx, path, time.UnixMilli(lo), time.UnixMilli(hi+1), func(session, model, effort string, closed int64) {
+		target, ok := children[store.ScopedID("session", "hermes", id, session)]
+		if !ok || target.CompletedMS != closed {
+			return
+		}
+		proof = addReasoning(proof, "operation", target.Operation, model, effort, agentrecord.WorkerLaunch)
+		proof = addReasoning(proof, "usage", target.Usage, model, effort, agentrecord.WorkerLaunch)
+	})
+	if err != nil {
+		return err
+	}
+	return store.SaveNativeReasoning(ctx, id, cursor, proof)
 }
 
 // Worker durations remain cumulative across distinct parallel agents.

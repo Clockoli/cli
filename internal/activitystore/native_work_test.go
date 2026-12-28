@@ -1177,3 +1177,41 @@ func TestVerifiedSharedTurnPublishesBothRequestsAndOneMeasurement(t *testing.T) 
 		}
 	}
 }
+
+func TestVerifiedCodexAbortPublishesTheOriginalOperationWithDuration(t *testing.T) {
+	ctx := context.Background()
+	s, _, source, plan, _ := reviewCandidateSetFixture(t)
+	decision := plan.Decisions[0]
+	if _, err := s.db.Exec("UPDATE sources SET harness='codex'; UPDATE observations SET role='user'"); err != nil {
+		t.Fatal(err)
+	}
+	decision.Category, decision.Outcome, decision.Links = "semantic", "linked", []string{decision.TaskID}
+	plan.Decisions = []ReconciliationDecision{decision}
+	if err := s.PublishReconciliationCandidateSet(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	cursor, _, err := s.Cursor(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	span := InstructionSpan{Evidence: decision.EvidenceID, Basis: "event-turn", Start: 100, End: 1500, First: 0, Last: cursor.Offset - 1, Interrupted: true}
+	var identity [2]string
+	for i, measured := range []bool{false, true, true} {
+		span.VerifiedAbort = measured
+		if err := s.SaveInstructionSpans(ctx, source, cursor, []InstructionSpan{span}); err != nil {
+			t.Fatal(err)
+		}
+		work, err := s.GitPublicationWork(ctx, plan.ScopeID, 2000)
+		if err != nil || len(work.Measurements) != 1 {
+			t.Fatalf("expected one operation: %v", err)
+		}
+		for key, m := range work.Measurements {
+			if i == 0 {
+				identity = key
+			}
+			if key != identity || (m.Duration != nil) != measured || measured && *m.Duration != 1400 || m.At != 1500 {
+				t.Fatalf("unexpected abort projection: %v %+v", key, m)
+			}
+		}
+	}
+}

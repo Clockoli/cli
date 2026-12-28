@@ -28,6 +28,12 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 	if start.IsZero() || !start.Before(end) || visit == nil {
 		return localHermesInvalid("invalid window")
 	}
+	return withHermesReadTx(ctx, path, func(tx *sql.Tx) error {
+		return streamHermesWindowTx(ctx, tx, start, end, directOnly, visit, inspect, finish)
+	})
+}
+
+func withHermesReadTx(ctx context.Context, path string, read func(*sql.Tx) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -65,6 +71,21 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 		return err
 	}
 	defer tx.Rollback()
+	if err = read(tx); err != nil {
+		return err
+	}
+	if err = check(); err != nil {
+		return err
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(initial, current) {
+		return errors.New("Hermes source replaced")
+	}
+	return tx.Commit()
+}
+
+func streamHermesWindowTx(ctx context.Context, tx *sql.Tx, start, end time.Time, directOnly bool, visit func([]LocalHermesDateMessage, []LocalHermesSessionRow) error, inspect func(*sql.Tx, LocalHermesDateMessage) error, finish func(*sql.Tx) error) error {
+	var err error
 	// An empty, initialized history needs neither of the range indexes.
 	var empty bool
 	if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM messages)").Scan(&empty); err != nil {
@@ -72,18 +93,9 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 	}
 	if empty {
 		if finish != nil {
-			if err = finish(tx); err != nil {
-				return err
-			}
+			return finish(tx)
 		}
-		if err = check(); err != nil {
-			return err
-		}
-		current, e := os.Stat(path)
-		if e != nil || !os.SameFile(initial, current) {
-			return errors.New("Hermes source replaced")
-		}
-		return tx.Commit()
+		return nil
 	}
 	mi, err := localHermesDateIndex(ctx, tx, "session_id", "timestamp")
 	if err != nil {
@@ -255,12 +267,5 @@ func streamHermesWindow(ctx context.Context, path string, start, end time.Time, 
 			return err
 		}
 	}
-	if err = check(); err != nil {
-		return err
-	}
-	current, err := os.Stat(path)
-	if err != nil || !os.SameFile(initial, current) {
-		return errors.New("Hermes source replaced")
-	}
-	return tx.Commit()
+	return nil
 }

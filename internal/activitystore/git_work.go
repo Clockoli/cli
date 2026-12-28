@@ -284,6 +284,33 @@ func attachNativeReasoning(ctx context.Context, tx *sql.Tx, work *PublicationWor
 	if err := retained.Err(); err != nil {
 		return err
 	}
+	retained.Close()
+	// An already published worker can outlive a collection generation.
+	// Its exact, native close and stable measurement identity permit a
+	// metadata-only update. The publisher still checks the task and model.
+	workers, err := tx.QueryContext(ctx, `SELECT n.kind,n.identity,n.model,n.effort,n.evidence,x.completed_ms
+ FROM native_reasoning n JOIN sources s ON s.source_id=n.source_id AND s.harness='hermes' AND s.status='complete' AND s.generation=n.generation
+ JOIN native_executions x ON x.source_id=n.source_id AND x.operation_id=n.identity WHERE n.kind='operation'
+ UNION ALL
+ SELECT n.kind,n.identity,n.model,n.effort,n.evidence,x.completed_ms
+ FROM native_reasoning n JOIN sources s ON s.source_id=n.source_id AND s.harness='hermes' AND s.status='complete' AND s.generation=n.generation
+ JOIN native_executions x ON x.source_id=n.source_id AND x.usage_id=n.identity WHERE n.kind='usage'`)
+	if err != nil {
+		return err
+	}
+	defer workers.Close()
+	for workers.Next() {
+		var row NativeReasoning
+		if err := workers.Scan(&row.Kind, &row.Identity, &row.Model, &row.Config.Effort, &row.Config.Evidence, &row.At); err != nil {
+			return err
+		}
+		if row.Config.Valid() && agentrecord.ValidModel(row.Model) {
+			work.RetainedReasoning = append(work.RetainedReasoning, row)
+		}
+	}
+	if err := workers.Err(); err != nil {
+		return err
+	}
 
 	return nil
 }

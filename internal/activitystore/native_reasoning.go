@@ -34,7 +34,7 @@ func writeNativeReasoning(ctx context.Context, tx *sql.Tx, id string, cursor Cur
  AND generation=? AND offset=? AND source_size=? AND fingerprint=? AND source_identity=?`,
 		id, cursor.Status, cursor.Generation, cursor.Offset, cursor.SourceSize, cursor.Fingerprint, cursor.SourceIdentity).Scan(&harness)
 	if err != nil || cursor.Offset != cursor.SourceSize ||
-		(cursor.Status != "complete" || harness != "codex" && harness != "claude") &&
+		(cursor.Status != "complete" || harness != "codex" && harness != "claude" && harness != "hermes") &&
 			(cursor.Status != "missing" || harness != "codex") {
 		return ErrConflict
 	}
@@ -46,10 +46,11 @@ func writeNativeReasoning(ctx context.Context, tx *sql.Tx, id string, cursor Cur
 		return err
 	}
 	defer stmt.Close()
+	evidenceKind := map[string]string{"codex": agentrecord.TurnContext, "claude": agentrecord.APIRequest, "hermes": agentrecord.WorkerLaunch}
 	for _, r := range rows {
 		if !digest(r.Identity) || (r.Kind != "request" && r.Kind != "operation" && r.Kind != "usage") ||
 			!agentrecord.ValidModel(r.Model) || !r.Config.Valid() ||
-			(harness == "codex") != (r.Config.Evidence == agentrecord.TurnContext) {
+			r.Config.Evidence != evidenceKind[harness] || harness == "hermes" && r.Kind == "request" {
 			return ErrConflict
 		}
 		if _, err = stmt.ExecContext(ctx, id, cursor.Generation, r.Kind, r.Identity, r.Model, r.Config.Effort, r.Config.Evidence); err != nil {
@@ -82,4 +83,25 @@ func (s *Store) RetainedCodexReasoningRequests(ctx context.Context, id string) (
 		out[identity] = session
 	}
 	return out, rows.Err()
+}
+
+// HermesReasoningTargets only exposes already proven worker ownership. A
+// duplicate physical child cannot contribute effort to either projection.
+func (s *Store) HermesReasoningTargets(ctx context.Context, id string, cursor CursorState) ([]NativeExecution, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT min(x.operation_id),x.child_session_id,min(x.usage_id),min(x.completed_ms)
+ FROM native_executions x WHERE x.source_id=? AND x.source_generation<=?
+ GROUP BY x.child_session_id HAVING count(*)=1`, id, cursor.Generation)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var targets []NativeExecution
+	for rows.Next() {
+		var x NativeExecution
+		if err := rows.Scan(&x.Operation, &x.Child, &x.Usage, &x.CompletedMS); err != nil {
+			return nil, err
+		}
+		targets = append(targets, x)
+	}
+	return targets, rows.Err()
 }

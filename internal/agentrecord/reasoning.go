@@ -6,8 +6,9 @@ import (
 )
 
 const (
-	TurnContext = "turn-context"
-	APIRequest  = "api-request"
+	TurnContext  = "turn-context"
+	APIRequest   = "api-request"
+	WorkerLaunch = "worker-launch"
 )
 
 // ReasoningConfig records native configured settings for an identified model.
@@ -20,7 +21,7 @@ type ReasoningConfig struct {
 var reasoningSetting = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$`)
 
 func (c *ReasoningConfig) Valid() bool {
-	return c != nil && (c.Evidence == TurnContext || c.Evidence == APIRequest) && reasoningSetting.MatchString(c.Effort)
+	return c != nil && (c.Evidence == TurnContext || c.Evidence == APIRequest || c.Evidence == WorkerLaunch) && reasoningSetting.MatchString(c.Effort)
 }
 
 // UnmarshalJSON keeps optional future or malformed metadata from invalidating

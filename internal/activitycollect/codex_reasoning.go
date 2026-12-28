@@ -51,7 +51,7 @@ func codexReasoning(store *activitystore.Store, source string, linked map[string
 			}
 			rows = addReasoning(rows, "usage", receipt.ID, model, effort, agentrecord.TurnContext)
 		}
-		if allModelsProven && !span.ResponseOnly && !span.Interrupted {
+		if allModelsProven && !span.ResponseOnly && (!span.Interrupted || span.VerifiedAbort) {
 			op := store.ScopedID("instruction", source, span.Evidence, strconv.FormatInt(span.Start, 10))
 			rows = addReasoning(rows, "operation", op, model, effort, agentrecord.TurnContext)
 		}
