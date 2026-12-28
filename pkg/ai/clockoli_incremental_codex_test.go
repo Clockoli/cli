@@ -369,3 +369,30 @@ func TestCodexCommittedResponseUsageDoesNotDuplicateCollectedStream(t *testing.T
 		t.Fatal("lost first or pre-compaction response")
 	}
 }
+
+func TestCodexCommittedSettingsKeepActiveChangesSeparateFromThreadSnapshots(t *testing.T) {
+	src := localCodexFixture(t,
+		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"thread"}}`,
+		`{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"turn_id":"t","model":"model-a","effort":"high"}}`,
+		`{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"thread","thread_settings":{"model":"model-a","reasoning_effort":"medium"}}}`,
+		`{"timestamp":"2026-01-01T00:00:03Z","type":"response_item","metadata":{"harness_authored_configuration":true},"payload":{"type":"configuration_update","reasoning":{"effort":"low"}}}`,
+		`{"timestamp":"2026-01-01T00:00:04Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"thread","turn_id":"t","thread_settings":{"model":"model-b","reasoning_effort":"high"}}}`)
+	ctx := context.Background()
+	ordinary, err := ReadLocalCodexSource(ctx, src, ClockoliJSONLCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := ReadCodexCommittedPage(ctx, src, ClockoliJSONLCursor{}, ordinary.Cursor.Offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updates []LocalActivityRecord
+	for _, row := range page.Records {
+		if row.Kind == "reasoning_update" {
+			updates = append(updates, row)
+		}
+	}
+	if len(updates) != 2 || updates[0].Effort != "low" || updates[1].TurnID != "t" || updates[1].Model != "model-b" {
+		t.Fatalf("expected active and ambiguous targeted changes only: %+v", updates)
+	}
+}

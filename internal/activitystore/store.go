@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 43
+const schemaVersion = 44
 
 type Options struct {
 	ConfigDir string
@@ -1506,6 +1506,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=43"); e != nil {
+			return e
+		}
+	}
+
+	if v < 44 {
+		// Replay Codex effort evidence with the corrected thread/turn distinction.
+		// Retained missing-source evidence remains valid for its sealed prefix.
+		if _, e = tx.ExecContext(ctx, `DELETE FROM native_reasoning_cursors
+ WHERE source_id IN (SELECT source_id FROM sources WHERE harness='codex' AND status='complete');
+ PRAGMA user_version=44`); e != nil {
 			return e
 		}
 	}

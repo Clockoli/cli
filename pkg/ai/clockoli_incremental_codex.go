@@ -334,6 +334,12 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 		case len(committed) > 0 && committed[0] && owner == session.id &&
 			(event.Type == "event_msg" && event.Payload.Type == "thread_settings_applied" ||
 				event.Type == "response_item" && event.Payload.Type == "configuration_update"):
+			// A root thread snapshot records the persistent preference for
+			// future turns. Active steps have their own settings and emit
+			// configuration_update or a new turn context when they change.
+			if event.Type == "event_msg" && event.Payload.TurnID == "" && event.Payload.ThreadID == session.id {
+				return nil
+			}
 			record.Kind, record.TurnID = "reasoning_update", event.Payload.TurnID
 			if event.Type == "response_item" {
 				var setting struct {

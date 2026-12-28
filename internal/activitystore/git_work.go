@@ -373,7 +373,7 @@ func (s *Store) GitWorkRevision(ctx context.Context) (string, error) {
     JOIN reconciliation_links l ON l.decision_id=p.decision_id ORDER BY 1`,
 	}
 	h := sha256.New()
-	io.WriteString(h, "agent-lifecycle-v1\x00")
+	io.WriteString(h, "agent-lifecycle-v2\x00")
 	for _, q := range queries {
 		rows, err := tx.QueryContext(ctx, q)
 		if err != nil {

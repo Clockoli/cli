@@ -710,13 +710,19 @@ func (s *Store) taskWork(ctx context.Context, tx *sql.Tx, lo, hi int64, scope st
 			if len(dependencies) == 0 {
 				dependencies = []string{ev}
 			}
+			publishedBasis := basis
+			if agent == "hermes" && measuredOperation && basis == "" {
+				// Only the verified delegated-child path produces an unlabelled
+				// Hermes operation. Its ownership is derived even with native time.
+				publishedBasis = "derived-worker"
+			}
 			if measuredOperation {
 				for _, request := range dependencies {
-					p.recordMeasurement("operation", op.String, basis, request, task, executionModel, finished, dur, [6]sql.NullInt64{})
+					p.recordMeasurement("operation", op.String, publishedBasis, request, task, executionModel, finished, dur, [6]sql.NullInt64{})
 				}
 			}
 			if usage.Valid {
-				usageBasis := basis
+				usageBasis := publishedBasis
 				if agent == "codex" {
 					usageBasis = "native-counter"
 					if responseUsage {

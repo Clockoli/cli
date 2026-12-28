@@ -653,6 +653,17 @@ func TestWindowExtendsVerifiedWorkerResourcesWithoutReplacingParent(t *testing.T
 			t.Fatalf("lost or duplicated resources %+v", v)
 		}
 	}
+	work, err := s.GitPublicationWork(ctx, p.ScopeID, 1200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range [][2]string{{"operation", first.Operation}, {"usage", first.Usage}, {"operation", second.Operation}, {"usage", second.Usage}} {
+		m := work.Measurements[key]
+		if m == nil || m.Basis != "derived-worker" {
+			t.Fatalf("worker provenance missing from %v: %+v", key, m)
+		}
+	}
+
 }
 
 func TestMessageExecutionNeedsFinalAndStopsAtAnotherUser(t *testing.T) {
