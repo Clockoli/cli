@@ -93,7 +93,7 @@ func (u UI) Note(tone Tone, value string) {
 }
 
 func (u UI) Field(label, value string) {
-	prefix := label + strings.Repeat(" ", max(2, 17-size(label)))
+	prefix := label + strings.Repeat(" ", max(2, 18-size(label)))
 	if size(prefix) > u.cells/2 {
 		fmt.Fprintln(u.out, u.tint(label, Muted))
 		prefix = "  "

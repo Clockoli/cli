@@ -104,9 +104,11 @@ jobs:
       - name: Test notice and artifact contract
         shell: bash
         run: python3 -m unittest scripts.test_third_party_notices -v
-      - name: Record macOS binary SHA-256
-        if: runner.os == 'macOS'
-        run: shasum -a 256 clockoli > SHA256SUMS
+      - name: Record binary SHA-256
+        shell: bash
+        run: |
+          python3 -c 'import hashlib, pathlib, sys; binary = pathlib.Path(sys.argv[1]); print(hashlib.sha256(binary.read_bytes()).hexdigest(), "  ", binary.name, sep="")' "${{ matrix.binary }}" > SHA256SUMS
+          test -s SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ matrix.artifact }}

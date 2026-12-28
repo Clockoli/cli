@@ -96,7 +96,7 @@ class NoticeTests(unittest.TestCase):
         upload = workflow.split('actions/upload-artifact@')[1].split('if-no-files-found:')[0]
         paths = upload.split('path: |')[1].splitlines()
         expected = {'${{ matrix.binary }}', 'LICENSE', 'UPSTREAM.txt', 'THIRD_PARTY_NOTICES.txt', 'COMPILED_DEPENDENCIES.json', 'SOURCE_AVAILABILITY.txt'}
-        expected.add('SQLITE_FORK_SOURCE.tar.gz')
+        expected.update({'SQLITE_FORK_SOURCE.tar.gz', 'SHA256SUMS'})
         self.assertEqual({path.strip() for path in paths if path.strip()}, expected)
         source_help = (ROOT / 'SOURCE_AVAILABILITY.txt').read_text()
         self.assertIn('github.com/hashicorp/golang-lru/tree/v2.0.7', source_help)
