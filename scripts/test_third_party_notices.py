@@ -89,7 +89,7 @@ class NoticeTests(unittest.TestCase):
 
     def test_ci_artifact_inventory_and_native_matrix(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        for os_name in ('ubuntu-latest', 'macos-latest', 'macos-15-intel', 'windows-latest'):
+        for os_name in ('ubuntu-latest', 'macos-latest', 'macos-26-intel', 'windows-latest'):
             self.assertIn('os: ' + os_name, workflow)
         for arch in ('arm64', 'amd64'):
             self.assertIn(f'artifact: clockoli-macos-{arch}\n            goarch: {arch}', workflow)
