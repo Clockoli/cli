@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 42
+const schemaVersion = 43
 
 type Options struct {
 	ConfigDir string
@@ -1489,6 +1489,23 @@ func (s *Store) migrate(ctx context.Context) error {
  source_id TEXT PRIMARY KEY REFERENCES sources(source_id) ON DELETE CASCADE,
  generation INTEGER NOT NULL, fingerprint TEXT NOT NULL);
  PRAGMA user_version=42`); e != nil {
+			return e
+		}
+	}
+
+	if v < 43 {
+		for _, column := range []string{"anchor_total", "anchor_output"} {
+			var present bool
+			if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hermes_session_proofs') WHERE name=?)", column).Scan(&present); e != nil {
+				return e
+			}
+			if !present {
+				if _, e = tx.ExecContext(ctx, "ALTER TABLE hermes_session_proofs ADD COLUMN "+column+" INTEGER"); e != nil {
+					return e
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=43"); e != nil {
 			return e
 		}
 	}

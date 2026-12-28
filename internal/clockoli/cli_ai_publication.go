@@ -480,6 +480,23 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 	for key := range p.Unrelated {
 		delete(records, key)
 	}
+	// An anchored response can stand in for an unallocated bill. Keep a
+	// previously verified whole counter and its model parts if available.
+	for _, old := range existing.Records {
+		for _, m := range old.Measurements {
+			current, ok := measures[m.Key]
+			if !ok || m.Kind != "session_usage" || current.Kind != m.Kind {
+				continue
+			}
+			_, oldTotal := m.Metrics[agentrecord.Total]
+			_, oldInput := m.Metrics[agentrecord.Input]
+			_, currentInput := current.Metrics[agentrecord.Input]
+			if oldTotal && oldInput && !currentInput && current.Basis == "hermes-session-snapshot" {
+				delete(measures, m.Key)
+				delete(verifiedMeasurements, m.Key)
+			}
+		}
+	}
 	// A current native counter replaces all older parts belonging to that
 	// counter, including when the available proof no longer supports a split.
 	oldModels := map[string]bool{}

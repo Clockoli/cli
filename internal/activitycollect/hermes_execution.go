@@ -66,7 +66,7 @@ func collectLinkedHermes(ctx context.Context, store *activitystore.Store, path s
 	for _, v := range sessions {
 		proofs = append(proofs, activitystore.HermesSessionProof{
 			CompressionOnly: v.CompressionOnly, Session: store.ScopedID("session", "hermes", id, v.SessionID), ClosedMS: v.ClosedMS, SnapshotMS: v.SnapshotMS,
-			Evidence: v.Evidence, Proof: hermesProof(v.Usage)})
+			Evidence: v.Evidence, Proof: hermesProof(v.Usage), AnchorTotal: v.AnchorTotal, AnchorOutput: v.AnchorOutput})
 	}
 	if usageOnly {
 		if e = store.RefreshHermesSessionUsage(ctx, id, cursor, requests, proofs...); e != nil {

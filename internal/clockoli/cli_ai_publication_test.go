@@ -176,6 +176,27 @@ func TestHermesSessionModelPublicationReplacesCounterWithoutDuplication(t *testi
 	if !changed || len(restored.Records[0].Measurements) != 1 {
 		t.Fatal("old model part survived replacement of its counter")
 	}
+	whole := usage
+	whole.Metrics = map[string]agentrecord.Metric{
+		agentrecord.Input:  agentrecord.NewMetric(agentrecord.Input, 8),
+		agentrecord.Cached: agentrecord.NewMetric(agentrecord.Cached, 9),
+		agentrecord.Output: agentrecord.NewMetric(agentrecord.Output, 11),
+		agentrecord.Total:  agentrecord.NewMetric(agentrecord.Total, 28),
+	}
+	p.Measurements[whole.Key] = whole
+	wholeTree, changed := apply(restored, at.Add(4*time.Hour))
+	if !changed {
+		t.Fatal("verified categories were not written")
+	}
+	anchor := usage
+	anchor.Metrics = map[string]agentrecord.Metric{
+		agentrecord.Output: agentrecord.NewMetric(agentrecord.Output, 3),
+		agentrecord.Total:  agentrecord.NewMetric(agentrecord.Total, 14),
+	}
+	p.Measurements[anchor.Key] = anchor
+	if _, changed := apply(wholeTree, at.Add(5*time.Hour)); changed {
+		t.Fatal("partial anchor must not downgrade the verified session total")
+	}
 }
 
 func TestBackgroundAIPublicationGates(t *testing.T) {

@@ -10,10 +10,13 @@ import (
 	"slices"
 )
 
-// A proof references an existing physical session counter, never a copy.
+// A proof references an existing physical session counter. An optional
+// anchor restricts the published measurement to one verified native response.
 // Resolve every dependency against live, authorized links on each read.
 type HermesSessionProof struct {
 	SnapshotMS      int64
+	AnchorTotal     int64
+	AnchorOutput    int64
 	CompressionOnly bool
 	Session         string
 	ClosedMS        int64
@@ -101,6 +104,14 @@ func writeHermesSessionProofs(ctx context.Context, tx *sql.Tx, id string, genera
 		if !local || (v.ClosedMS <= 0) == (v.SnapshotMS <= 0) || v.Proof == nil {
 			return ErrConflict
 		}
+		var anchorTotal, anchorOutput any
+		if v.AnchorTotal != 0 {
+			if v.AnchorTotal <= v.AnchorOutput || v.AnchorOutput < 0 || v.SnapshotMS <= 0 ||
+				len(v.Evidence) != 1 || v.CompressionOnly || modelName(v.Proof.Model) == "" {
+				return ErrConflict
+			}
+			anchorTotal, anchorOutput = v.AnchorTotal, v.AnchorOutput
+		}
 		usage, e := bindHermesUsage(ctx, tx, id, v.Session, v.Proof)
 		if e != nil {
 			return e
@@ -112,7 +123,12 @@ func writeHermesSessionProofs(ctx context.Context, tx *sql.Tx, id string, genera
 		if err != nil {
 			return err
 		}
-		if _, e = tx.ExecContext(ctx, "INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms,model_counters) VALUES(?,?,?,?,nullif(?,0),?)  ON CONFLICT(usage_id) DO UPDATE SET generation=excluded.generation,closed_ms=excluded.closed_ms,  evidence=excluded.evidence,snapshot_ms=excluded.snapshot_ms,model_counters=excluded.model_counters", usage, generation, v.ClosedMS, string(deps), v.SnapshotMS, string(models)); e != nil {
+		if _, e = tx.ExecContext(ctx, `INSERT INTO hermes_session_proofs(usage_id,generation,closed_ms,evidence,snapshot_ms,model_counters,anchor_total,anchor_output)
+ VALUES(?,?,?,?,nullif(?,0),?,?,?) ON CONFLICT(usage_id) DO UPDATE SET generation=excluded.generation,
+ closed_ms=excluded.closed_ms,evidence=excluded.evidence,snapshot_ms=excluded.snapshot_ms,model_counters=excluded.model_counters,
+ anchor_total=excluded.anchor_total,anchor_output=excluded.anchor_output
+ WHERE excluded.anchor_total IS NULL OR hermes_session_proofs.anchor_total IS NOT NULL`, usage, generation,
+			v.ClosedMS, string(deps), v.SnapshotMS, string(models), anchorTotal, anchorOutput); e != nil {
 			return e
 		}
 	}
@@ -156,7 +172,7 @@ const hermesOwners = `WITH linked AS (` + currentWorkLinks + ` AND s.harness='he
  FROM linked a`
 
 const hermesSessions = `SELECT u.id,u.session_id,coalesce(p.snapshot_ms,p.closed_ms),p.snapshot_ms IS NOT NULL,p.evidence,u.input_tokens,u.cached_tokens,
- u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,''),p.model_counters,
+ u.cache_write_tokens,u.output_tokens,u.reasoning_tokens,coalesce(u.model,''),p.model_counters,p.anchor_total,p.anchor_output,
  EXISTS(SELECT 1 FROM source_sessions ss JOIN instruction_spans i ON ss.source_id=i.source_id
  WHERE ss.source_id=u.source_id AND ss.session_id=u.session_id AND ss.status='completed' AND ss.ended_ms=p.closed_ms
  AND i.generation=p.generation AND i.start_ms>=ss.started_ms AND i.end_ms<=ss.ended_ms
@@ -221,9 +237,9 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 	for rows.Next() {
 		var usage, sid, raw, model, modelCounters string
 		var at int64
-		var in, read, write, output, reason sql.NullInt64
+		var in, read, write, output, reason, anchorTotal, anchorOutput sql.NullInt64
 		var resumed, snapshot bool
-		if e = rows.Scan(&usage, &sid, &at, &snapshot, &raw, &in, &read, &write, &output, &reason, &model, &modelCounters, &resumed); e != nil {
+		if e = rows.Scan(&usage, &sid, &at, &snapshot, &raw, &in, &read, &write, &output, &reason, &model, &modelCounters, &anchorTotal, &anchorOutput, &resumed); e != nil {
 			return e
 		}
 		var deps []string
@@ -244,7 +260,9 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 		if !local || allocated[sid] || total.usage[usage] {
 			continue
 		}
-		allocated[sid] = true
+		if !anchorTotal.Valid {
+			allocated[sid] = true
+		}
 		// The native close or latest proven billing update belongs to exactly one half-open reporting window. A
 		// session has no request ordinal, operation, duration or display interval.
 		if at < lo || at >= hi {
@@ -264,6 +282,11 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 			sample.Basis = "hermes-session-snapshot"
 		}
 		tokens, err := tokenTotal("hermes", in, read, write, &output, reason, sql.NullInt64{})
+		if anchorTotal.Valid {
+			// Preserve only the buckets actually measured by this response.
+			in, read, write, reason = sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{}
+			tokens, output = anchorTotal, anchorOutput
+		}
 		if err != nil {
 			return err
 		}
@@ -282,7 +305,7 @@ func (s *Store) addHermesSessions(ctx context.Context, tx *sql.Tx, lo, hi int64,
 			}
 		}
 		parts := map[string][6]sql.NullInt64{model: {in, read, write, output, reason, tokens}}
-		if len(breakdown) > 0 {
+		if !anchorTotal.Valid && len(breakdown) > 0 {
 			parts = make(map[string][6]sql.NullInt64, len(breakdown))
 			for name, n := range breakdown {
 				if name == "" {

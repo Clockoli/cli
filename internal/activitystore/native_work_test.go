@@ -790,7 +790,7 @@ func TestParentCounterProofRequiresExactSnapshot(t *testing.T) {
 }
 
 func TestHermesSessionOnlyUsage(t *testing.T) {
-	for _, mode := range []string{"exclusive", "snapshot", "mixed", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
+	for _, mode := range []string{"exclusive", "snapshot", "anchor", "mixed", "compressed", "lost-span", "shared", "allocated", "worker", "missing", "changed", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			s, _, source, p, _ := reviewCandidateSetFixture(t)
@@ -819,9 +819,12 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			}
 			proof := &HermesProof{Model: "gpt-6-sol", Counters: [5]int64{8, 9, 4, 7, 1}}
 			v := HermesSessionProof{Session: sid, ClosedMS: 800, Evidence: []string{d.EvidenceID}, Proof: proof}
-			if mode == "snapshot" || mode == "mixed" {
+			if mode == "snapshot" || mode == "anchor" || mode == "mixed" {
 				v.ClosedMS = 0
 				v.SnapshotMS = 800
+			}
+			if mode == "anchor" {
+				v.AnchorTotal, v.AnchorOutput = 12, 3
 			}
 			if mode == "mixed" {
 				proof.Model = ""
@@ -903,6 +906,31 @@ func TestHermesSessionOnlyUsage(t *testing.T) {
 			if mode == "compressed" {
 				if b == nil || b.Total.SessionUsage != 1 || b.Total.TokenEvents != 1 || *b.Total.Tokens != 28 || b.Total.Duration != nil {
 					t.Fatal("physical usage or window mismatch")
+				}
+				return
+			}
+			if mode == "anchor" {
+				total := b.Total
+				if total.TokenEvents != 1 || total.Tokens == nil || *total.Tokens != 12 ||
+					total.Output == nil || *total.Output != 3 || total.Input != nil ||
+					total.Cached != nil || total.Duration != nil || *a.Total.Duration != 99 {
+					t.Fatalf("response anchor must preserve partial usage and time independently: %+v", total)
+				}
+				work, err := s.GitPublicationWork(ctx, p.ScopeID, 1000)
+				if err != nil || !work.Requests[d.EvidenceID].ParentUsagePending || len(work.Measurements) != 2 {
+					t.Fatalf("partial response cleared the outstanding parent bill: %+v %v", work, err)
+				}
+				before := work.Measurements[[2]string{"session_usage", batch(source).Usage[0].ID}]
+				v.AnchorTotal, v.AnchorOutput = 0, 0
+				if err := s.RefreshHermesSessionUsage(ctx, source, c, links, v); err != nil {
+					t.Fatal(err)
+				}
+				full := report(800, 1000).Total
+				after, err := s.GitPublicationWork(ctx, p.ScopeID, 1000)
+				if err != nil || full.Tokens == nil || *full.Tokens != 28 ||
+					after.Requests[d.EvidenceID].ParentUsagePending || before == nil ||
+					after.Measurements[[2]string{"session_usage", batch(source).Usage[0].ID}] == nil {
+					t.Fatalf("full proof should replace the anchor with the same identity: %+v %v", full, err)
 				}
 				return
 			}

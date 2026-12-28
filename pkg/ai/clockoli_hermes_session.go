@@ -17,6 +17,8 @@ import (
 // identifies ownership dependencies, never a division of the bill.
 type HermesSessionUsage struct {
 	SnapshotMS      int64
+	AnchorTotal     int64
+	AnchorOutput    int64
 	CompressionOnly bool // every owner was reached via a verified native handoff
 	SessionID       string
 	ClosedMS        int64

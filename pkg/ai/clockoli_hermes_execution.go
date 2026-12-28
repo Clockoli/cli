@@ -331,6 +331,12 @@ func readHermesExecutions(ctx context.Context, path string, start, end time.Time
 			if err != nil {
 				return err
 			}
+			if v == nil {
+				v, err = hermesAnchoredUsage(ctx, tx, sid, start, end, direct[sid], bySession[sid])
+				if err != nil {
+					return err
+				}
+			}
 			if v != nil {
 				v.CompressionOnly = !localOwner[sid]
 				*sessions = append(*sessions, *v)
