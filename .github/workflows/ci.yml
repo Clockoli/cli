@@ -15,10 +15,18 @@ jobs:
         include:
           - os: ubuntu-latest
             binary: clockoli
+            artifact: clockoli-ubuntu-latest
           - os: macos-latest
             binary: clockoli
+            artifact: clockoli-macos-arm64
+            goarch: arm64
+          - os: macos-15-intel
+            binary: clockoli
+            artifact: clockoli-macos-amd64
+            goarch: amd64
           - os: windows-latest
             binary: clockoli.exe
+            artifact: clockoli-windows-latest
             # Keep per-test timing to distinguish waits from storage overhead.
             test_args: '-v'
     runs-on: ${{ matrix.os }}
@@ -40,6 +48,15 @@ jobs:
           test -z "$(gofmt -l main.go internal/clockoli internal/activitystore internal/activitycollect internal/processlock internal/activitysegment internal/attribution internal/attributionprovider internal/clockolitime pkg/ai/clockoli_*.go pkg/ai/generic_sqlite.go pkg/ai/hermes.go pkg/ini/ini.go third_party/modernc-sqlite/fcntl.go third_party/modernc-sqlite/opened_identity_*.go)"
       - name: Build Clockoli
         run: go build -trimpath -o ${{ matrix.binary }} .
+      - name: Verify architecture and sign macOS binary locally
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          EXPECTED_GOARCH: ${{ matrix.goarch }}
+        run: |
+          test "$(go env GOARCH)" = "$EXPECTED_GOARCH"
+          codesign --force --sign - clockoli
+          codesign --verify --strict clockoli
       - name: Smoke test CLI
         shell: bash
         run: |
@@ -85,7 +102,7 @@ jobs:
         run: python3 -m unittest scripts.test_third_party_notices -v
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: clockoli-${{ matrix.os }}
+          name: ${{ matrix.artifact }}
           path: |
             ${{ matrix.binary }}
             LICENSE

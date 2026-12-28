@@ -89,8 +89,10 @@ class NoticeTests(unittest.TestCase):
 
     def test_ci_artifact_inventory_and_native_matrix(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        for os_name in ('ubuntu-latest', 'macos-latest', 'windows-latest'):
+        for os_name in ('ubuntu-latest', 'macos-latest', 'macos-15-intel', 'windows-latest'):
             self.assertIn('os: ' + os_name, workflow)
+        for arch in ('arm64', 'amd64'):
+            self.assertIn(f'artifact: clockoli-macos-{arch}\n            goarch: {arch}', workflow)
         upload = workflow.split('actions/upload-artifact@')[1].split('if-no-files-found:')[0]
         paths = upload.split('path: |')[1].splitlines()
         expected = {'${{ matrix.binary }}', 'LICENSE', 'UPSTREAM.txt', 'THIRD_PARTY_NOTICES.txt', 'COMPILED_DEPENDENCIES.json', 'SOURCE_AVAILABILITY.txt'}
