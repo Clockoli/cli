@@ -84,3 +84,38 @@ func TestStableULIDAndTaskSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestOptionalReasoningDoesNotInvalidateTheRecord(t *testing.T) {
+	at := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	key := "ar1_" + strings.Repeat("a", 64)
+	id, err := StableULID(at, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := Task{"github_issue", "url:https://github.com/example/tool/issues/1", "https://github.com/example/tool/issues/1"}
+	r := Record{Version: 1, ID: id, Agent: "codex", Date: "2026-12-15", Timezone: "UTC", SourceKey: key, ObservedMS: at,
+		Tasks: []Task{task}, PrimaryModel: "model", PrimaryReasoning: &ReasoningConfig{Evidence: TurnContext, Effort: "xhigh"}, CreatedMS: at, UpdatedMS: at}
+	path := Path(r.Date)
+	encoded, err := Encode(path, []Record{r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ replacement, want string }{
+		{`"effort":"xhigh","future":"example"`, "xhigh"},
+		{`"effort":{"unknown":"format"}`, ""},
+		{`"effort":"provider-native"`, "provider-native"},
+	} {
+		raw := bytes.Replace(encoded, []byte(`"effort":"xhigh"`), []byte(tc.replacement), 1)
+		decoded, err := Decode(path, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var effort string
+		if decoded[0].PrimaryReasoning != nil {
+			effort = decoded[0].PrimaryReasoning.Effort
+		}
+		if effort != tc.want {
+			t.Fatalf("effort %q, want %q", effort, tc.want)
+		}
+	}
+}

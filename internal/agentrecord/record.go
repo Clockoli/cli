@@ -38,32 +38,34 @@ type Metric struct {
 // counter. Relations can cover multiple requests without allocating that
 // physical measurement more than once.
 type Measurement struct {
-	Key      string            `json:"key"`
-	Kind     string            `json:"kind"`
-	Basis    string            `json:"basis,omitempty"`
-	AtMS     int64             `json:"at_ms"`
-	StartMS  *int64            `json:"start_ms,omitempty"`
-	Model    string            `json:"model,omitempty"`
-	Tasks    []Task            `json:"tasks,omitempty"`
-	Requests []string          `json:"requests,omitempty"`
-	Metrics  map[string]Metric `json:"metrics,omitempty"`
+	Key       string            `json:"key"`
+	Kind      string            `json:"kind"`
+	Basis     string            `json:"basis,omitempty"`
+	AtMS      int64             `json:"at_ms"`
+	StartMS   *int64            `json:"start_ms,omitempty"`
+	Model     string            `json:"model,omitempty"`
+	Tasks     []Task            `json:"tasks,omitempty"`
+	Requests  []string          `json:"requests,omitempty"`
+	Reasoning *ReasoningConfig  `json:"reasoning,omitempty"`
+	Metrics   map[string]Metric `json:"metrics,omitempty"`
 }
 type Record struct {
-	Version            int           `json:"schema_version"`
-	ID                 string        `json:"id"`
-	SourceKey          string        `json:"source_key"`
-	Agent              string        `json:"agent"`
-	PrimaryModel       string        `json:"primary_model,omitempty"`
-	ParentUsagePending bool          `json:"parent_usage_pending,omitempty"`
-	Date               string        `json:"date"`
-	Timezone           string        `json:"timezone"`
-	ObservedMS         int64         `json:"observed_ms"`
-	StartMS            *int64        `json:"start_ms,omitempty"`
-	EndMS              *int64        `json:"end_ms,omitempty"`
-	Tasks              []Task        `json:"tasks"`
-	Measurements       []Measurement `json:"measurements,omitempty"`
-	CreatedMS          int64         `json:"created_ms"`
-	UpdatedMS          int64         `json:"updated_ms"`
+	Version            int              `json:"schema_version"`
+	ID                 string           `json:"id"`
+	SourceKey          string           `json:"source_key"`
+	Agent              string           `json:"agent"`
+	PrimaryModel       string           `json:"primary_model,omitempty"`
+	PrimaryReasoning   *ReasoningConfig `json:"primary_reasoning,omitempty"`
+	ParentUsagePending bool             `json:"parent_usage_pending,omitempty"`
+	Date               string           `json:"date"`
+	Timezone           string           `json:"timezone"`
+	ObservedMS         int64            `json:"observed_ms"`
+	StartMS            *int64           `json:"start_ms,omitempty"`
+	EndMS              *int64           `json:"end_ms,omitempty"`
+	Tasks              []Task           `json:"tasks"`
+	Measurements       []Measurement    `json:"measurements,omitempty"`
+	CreatedMS          int64            `json:"created_ms"`
+	UpdatedMS          int64            `json:"updated_ms"`
 }
 
 const (
@@ -238,8 +240,14 @@ func Decode(path string, b []byte) ([]Record, error) {
 		if !attributionprovider.UniqueJSON(line) || d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF {
 			return nil, errors.New("invalid AI daily record")
 		}
+		if r.PrimaryModel == "" || !r.PrimaryReasoning.Valid() {
+			r.PrimaryReasoning = nil
+		}
 		for i := range r.Measurements {
 			m := &r.Measurements[i]
+			if !ValidModel(m.Model) || !m.Reasoning.Valid() {
+				m.Reasoning = nil
+			}
 			if m.Tasks == nil {
 				m.Tasks = r.Tasks
 			}

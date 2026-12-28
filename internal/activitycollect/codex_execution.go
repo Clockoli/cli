@@ -4,6 +4,7 @@ package activitycollect
 
 import (
 	"context"
+	"errors"
 	"math"
 	"reflect"
 	"strconv"
@@ -37,6 +38,50 @@ func CollectLinkedCodex(ctx context.Context, store *activitystore.Store, path st
 
 // CollectCommittedCodex uses the same authenticated boundary as matching.
 func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path, id string, cursor activitystore.CursorState, linked map[string]string, prefix *ai.CommittedJSONL) error {
+	return collectCommittedCodex(ctx, store, path, id, cursor, linked, prefix, false)
+}
+
+// CollectCodexReasoning enriches existing published work without rewriting
+// span or counter rows. The ordinary changed-source pass saves both together.
+func CollectCodexReasoning(ctx context.Context, store *activitystore.Store, path, id string, cursor activitystore.CursorState, linked map[string]string, prefix *ai.CommittedJSONL) error {
+	if current, err := store.NativeReasoningCurrent(ctx, id, cursor); current || err != nil {
+		return err
+	}
+	return collectCommittedCodex(ctx, store, path, id, cursor, linked, prefix, true)
+}
+
+// RecoverRetainedCodexReasoning accepts a copy only when it contains the
+// exact complete prefix already authenticated by the original ledger. It
+// changes configuration evidence only and leaves physical source identity,
+// observations, assignments and resource rows untouched.
+func RecoverRetainedCodexReasoning(ctx context.Context, store *activitystore.Store, archive, id string) error {
+	committed, ok, err := store.Cursor(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok || committed.Status != "missing" || committed.Offset <= 0 || committed.Offset != committed.SourceSize {
+		return activitystore.ErrConflict
+	}
+	linked, err := store.RetainedCodexReasoningRequests(ctx, id)
+	if err != nil {
+		return err
+	}
+	if len(linked) == 0 {
+		return activitystore.ErrConflict
+	}
+	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: archive}
+	page, err := ai.ReadLocalCodexSource(ctx, source, ai.ClockoliJSONLCursor{})
+	if err != nil && !errors.Is(err, ai.ErrClockoliJSONLBudget) {
+		return err
+	}
+	prefix := ai.NewCommittedJSONL(archive, ai.ClockoliJSONLCursor{
+		Offset: committed.Offset, SourceSize: committed.SourceSize, PrefixSHA256: committed.Fingerprint, SourceID: page.Cursor.SourceID,
+	})
+	return collectCommittedCodex(ctx, store, archive, id, committed, linked, prefix, true)
+}
+
+func collectCommittedCodex(ctx context.Context, store *activitystore.Store, path, id string, cursor activitystore.CursorState, linked map[string]string, prefix *ai.CommittedJSONL, configOnly bool) error {
+
 	source := ai.LocalActivitySource{Harness: "codex", Type: "jsonl", Path: path}
 	if prefix == nil || cursor.Offset != cursor.SourceSize || prefix.Offset() != cursor.Offset || prefix.Digest() != cursor.Fingerprint {
 		return activitystore.ErrConflict
@@ -45,10 +90,12 @@ func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path
 	if err != nil {
 		return err
 	}
-	var records, responses []ai.LocalActivityRecord
+	var records, responses, updates []ai.LocalActivityRecord
 	for _, r := range read.Records {
 		if r.Kind == "token_usage_record" {
 			responses = append(responses, r)
+		} else if r.Kind == "reasoning_update" {
+			updates = append(updates, r)
 		} else if r.Role != "" || r.TurnID != "" || r.Kind == "token_count" || r.Kind == "compacted" {
 			records = append(records, r)
 		}
@@ -70,7 +117,11 @@ func CollectCommittedCodex(ctx context.Context, store *activitystore.Store, path
 	if err := prefix.Verify(ctx); err != nil {
 		return err
 	}
-	if err := store.SaveCodexResources(ctx, id, cursor, spans, unallocated, models); err != nil {
+	reasoning := codexReasoning(store, id, linked, records, responses, updates, spans)
+	if configOnly {
+		return store.SaveNativeReasoning(ctx, id, cursor, reasoning)
+	}
+	if err := store.SaveCodexResources(ctx, id, cursor, spans, unallocated, models, reasoning); err != nil {
 		return err
 	}
 	return resourceWarning
@@ -198,12 +249,18 @@ func codexSpans(store *activitystore.Store, id string, linked map[string]string,
 // Use native turn context without requiring a complete execution interval.
 // An explicit user receipt may prove a message's turn even when a prior
 // lifecycle aborted or its terminal event was delayed.
-func codexPrimaryModels(store *activitystore.Store, source string, linked map[string]string, records []ai.LocalActivityRecord, out map[string]string) {
+func codexPrimaryModels(store *activitystore.Store, source string, linked map[string]string, records []ai.LocalActivityRecord, out map[string]string, efforts ...map[string]string) {
+	put := func(evidence, model, effort string) {
+		out[evidence] = model
+		if len(efforts) != 0 {
+			efforts[0][evidence] = effort
+		}
+	}
 	type contextState struct {
-		turn, model  string
-		ambiguous    bool
-		responded    bool
-		withoutModel []string
+		turn, model, effort string
+		ambiguous           bool
+		responded           bool
+		withoutModel        []string
 	}
 	starts := map[string]int{}
 	key := func(r ai.LocalActivityRecord) string { return r.SessionID + "\x00" + r.TurnID }
@@ -240,11 +297,11 @@ func codexPrimaryModels(store *activitystore.Store, source string, linked map[st
 			// the user event. Never use a later context after the agent replied.
 			if !state.responded && state.model == "" {
 				for _, evidence := range state.withoutModel {
-					out[evidence] = r.Model
+					put(evidence, r.Model, r.Effort)
 				}
 			}
 			state.withoutModel = nil
-			state.model = r.Model
+			state.model, state.effort = r.Model, r.Effort
 		}
 		if r.Role == "assistant" || r.Kind == "token_count" {
 			state.responded = true
@@ -264,7 +321,7 @@ func codexPrimaryModels(store *activitystore.Store, source string, linked map[st
 			continue
 		}
 		if state.model != "" {
-			out[evidence] = state.model
+			put(evidence, state.model, state.effort)
 		} else if !state.responded {
 			state.withoutModel = append(state.withoutModel, evidence)
 		}

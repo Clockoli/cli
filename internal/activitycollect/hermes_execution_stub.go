@@ -21,3 +21,7 @@ func CollectLinkedCodex(context.Context, *activitystore.Store, string) error {
 func CollectCommittedCodex(context.Context, *activitystore.Store, string, string, activitystore.CursorState, map[string]string, *ai.CommittedJSONL) error {
 	return errors.New("unsupported SQLite reader")
 }
+
+func CollectCodexReasoning(context.Context, *activitystore.Store, string, string, activitystore.CursorState, map[string]string, *ai.CommittedJSONL) error {
+	return activitystore.ErrUninitialized
+}

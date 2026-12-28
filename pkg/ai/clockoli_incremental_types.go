@@ -49,6 +49,8 @@ type LocalActivityUsage struct {
 // detect conflicts across records. Fork/owner usage dedup across files is NOT
 // solved by this adapter: do not sum parent and fork counters blindly.
 type LocalActivityRecord struct {
+	Effort      string              `json:"-"`
+	RequestRef  string              `json:"-"`
 	NodeID      string              `json:"-"`
 	CompletedMS int64               `json:"-"`
 	Model       string              `json:"-"`

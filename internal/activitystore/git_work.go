@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+
+	"github.com/Clockoli/cli/internal/agentrecord"
 )
 
 func (p *PublicationWork) recordRequest(ev, agent, task string, at int64) {
@@ -218,7 +220,72 @@ func (s *Store) GitPublicationWork(ctx context.Context, scope string, to int64) 
 			return p, err
 		}
 	}
+	if err = attachNativeReasoning(ctx, tx, &p); err != nil {
+		return p, err
+	}
+
 	return p, nil
+}
+
+func attachNativeReasoning(ctx context.Context, tx *sql.Tx, work *PublicationWork) error {
+	rows, err := tx.QueryContext(ctx, `SELECT n.kind,n.identity,n.model,n.effort,n.evidence FROM native_reasoning n
+ JOIN sources s ON s.source_id=n.source_id AND s.generation=n.generation AND s.status='complete'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type key struct{ kind, identity string }
+	settings := map[key]NativeReasoning{}
+	conflicts := map[key]bool{}
+	for rows.Next() {
+		var row NativeReasoning
+		if err := rows.Scan(&row.Kind, &row.Identity, &row.Model, &row.Config.Effort, &row.Config.Evidence); err != nil {
+			return err
+		}
+		k := key{row.Kind, row.Identity}
+		if prev, exists := settings[k]; exists && prev != row {
+			conflicts[k] = true
+		}
+		settings[k] = row
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for k, row := range settings {
+		if conflicts[k] || !row.Config.Valid() || !agentrecord.ValidModel(row.Model) {
+			continue
+		}
+		if k.kind == "request" {
+			if r := work.Requests[k.identity]; r != nil && (r.PrimaryModel == "" || r.PrimaryModel == row.Model) {
+				r.Reasoning = &row
+			}
+		} else if m := work.Measurements[[2]string{k.kind, k.identity}]; m != nil && m.Model == row.Model {
+			m.Reasoning = &row.Config
+		}
+	}
+	rows.Close()
+	retained, err := tx.QueryContext(ctx, `SELECT n.kind,n.identity,n.model,n.effort,n.evidence,coalesce(o.session_id,'')
+ FROM native_reasoning n JOIN sources s ON s.source_id=n.source_id AND s.harness='codex' AND s.status='missing' AND s.generation=n.generation
+ JOIN native_reasoning_cursors c ON c.source_id=s.source_id AND c.generation=s.generation AND c.fingerprint=s.fingerprint
+ LEFT JOIN observations o ON n.kind='request' AND o.id=n.identity AND o.source_id=s.source_id`)
+	if err != nil {
+		return err
+	}
+	defer retained.Close()
+	for retained.Next() {
+		var row NativeReasoning
+		if err := retained.Scan(&row.Kind, &row.Identity, &row.Model, &row.Config.Effort, &row.Config.Evidence, &row.Session); err != nil {
+			return err
+		}
+		if row.Config.Valid() && agentrecord.ValidModel(row.Model) {
+			work.RetainedReasoning = append(work.RetainedReasoning, row)
+		}
+	}
+	if err := retained.Err(); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // GitWorkRevision observes stored reconciliation and measurement dependencies
@@ -239,6 +306,11 @@ func (s *Store) GitWorkRevision(ctx context.Context) (string, error) {
   UNION SELECT DISTINCT n.child_session_id FROM native_executions n JOIN published p ON p.evidence_id=n.evidence_id
  ), selected_sources AS (SELECT DISTINCT source_id FROM published)`
 	queries := []string{
+		`SELECT json_array(n.kind,n.identity,n.model,n.effort,n.evidence)
+  FROM native_reasoning n JOIN sources s ON s.source_id=n.source_id AND s.generation=n.generation
+ LEFT JOIN native_reasoning_cursors c ON c.source_id=s.source_id AND c.generation=s.generation AND c.fingerprint=s.fingerprint
+ WHERE s.status='complete' OR s.status='missing' AND c.source_id IS NOT NULL ORDER BY 1`,
+
 		`SELECT json_array(p.scope_id,p.evidence_id,p.candidate_set_id,p.context_id,p.version,p.semantic_state,p.retired)
    FROM reconciliation_publications p ORDER BY 1`,
 		`SELECT json_array(a.scope_id,a.evidence_id,a.algorithm_version,a.model_id,a.prompt_version)

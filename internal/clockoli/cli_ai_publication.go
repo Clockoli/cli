@@ -191,6 +191,8 @@ func flushBackgroundAI(root string, diag io.Writer, op *syncOperation) {
 type aiProjection struct {
 	Coverage           activitystore.PublicationWork
 	Records            map[string]agentrecord.Record
+	Reasoning          map[string]*activitystore.NativeReasoning
+	RetainedEffort     map[string]activitystore.NativeReasoning
 	Measurements       map[string]agentrecord.Measurement
 	SessionModelParts  map[string]string
 	Unrelated          map[string]bool
@@ -205,6 +207,7 @@ type aiProjection struct {
 func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.TransportSnapshot, work activitystore.PublicationWork, zone string) (aiProjection, error) {
 	p := aiProjection{Records: map[string]agentrecord.Record{}, Measurements: map[string]agentrecord.Measurement{}, Unrelated: map[string]bool{}, Rejected: map[string][]agentrecord.Task{}, Assigned: map[string][]agentrecord.Task{}, ValidTasks: map[agentrecord.Task]bool{}, Excluded: work.Excluded, Local: work.Total, Coverage: work}
 	p.SessionModelParts = map[string]string{}
+	p.Reasoning = map[string]*activitystore.NativeReasoning{}
 	resolve := map[string]agentrecord.Task{}
 	for _, row := range snapshot.Snapshot.Records {
 		id := s.ScopedID("clockoli-time-task", scope, row.TaskKind, row.TaskID)
@@ -242,6 +245,9 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 			return p, err
 		}
 		key := sourceKey(ev)
+		if req.Reasoning != nil {
+			p.Reasoning[key] = req.Reasoning
+		}
 		p.Records[key] = agentrecord.Record{Version: 1, SourceKey: key, Agent: req.Agent, PrimaryModel: req.PrimaryModel, ParentUsagePending: req.ParentUsagePending, Date: date, Timezone: zone, ObservedMS: req.Observed, Tasks: tasks}
 	}
 	for ev := range work.Unrelated {
@@ -266,7 +272,7 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 	}
 	names := [6]string{agentrecord.Input, agentrecord.Cached, agentrecord.CacheWrite, agentrecord.Output, "", agentrecord.Total}
 	for identity, row := range work.Measurements {
-		m := agentrecord.Measurement{Key: "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, identity[0], identity[1]), Kind: row.Kind, Basis: row.Basis, AtMS: row.At, Model: row.Model, Metrics: map[string]agentrecord.Metric{}}
+		m := agentrecord.Measurement{Key: "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, identity[0], identity[1]), Kind: row.Kind, Basis: row.Basis, AtMS: row.At, Model: row.Model, Reasoning: row.Reasoning, Metrics: map[string]agentrecord.Metric{}}
 		if row.SessionGroup != "" {
 			anchor := "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, identity[0], row.SessionGroup)
 			m.Key = sessionModelKey(anchor, m.Model)
@@ -306,6 +312,27 @@ func aiFromLedger(s *activitystore.Store, scope string, snapshot clockolitime.Tr
 		}
 		p.Measurements[m.Key] = m
 	}
+	p.RetainedEffort = map[string]activitystore.NativeReasoning{}
+	conflicts := map[string]bool{}
+	for _, row := range work.RetainedReasoning {
+		var key string
+		if row.Kind == "request" {
+			if row.Session == "" {
+				continue
+			}
+			key = "ar1_" + s.ScopedID("git-ai-request-v1", scope, row.Session, row.Identity)
+		} else {
+			key = "ar1_" + s.ScopedID("git-ai-measurement-v1", scope, row.Kind, row.Identity)
+		}
+		if old, ok := p.RetainedEffort[key]; ok && old != row {
+			conflicts[key] = true
+		}
+		p.RetainedEffort[key] = row
+	}
+	for key := range conflicts {
+		delete(p.RetainedEffort, key)
+	}
+
 	return p, nil
 }
 
@@ -506,6 +533,9 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 					}
 				}
 				if lawful && !aiMeasurementSuperseded(m, verifiedMeasurements) {
+					if evidence, ok := p.RetainedEffort[m.Key]; ok && evidence.Kind == m.Kind && evidence.Model == m.Model {
+						m.Reasoning = &evidence.Config
+					}
 					measures[m.Key] = m
 				}
 				continue
@@ -587,8 +617,14 @@ func mergeAI(existing clockoligit.AITree, p aiProjection, now time.Time, report 
 		if r.PrimaryModel == "" {
 			r.PrimaryModel = primaryModelFromMainResponses(r)
 		}
+		if c := p.Reasoning[key]; c != nil && c.Model == r.PrimaryModel {
+			r.PrimaryReasoning = &c.Config
+		}
 		slices.SortFunc(r.Measurements, func(a, b agentrecord.Measurement) int { return strings.Compare(a.Key, b.Key) })
 		old, exists := previous[key]
+		if evidence, ok := p.RetainedEffort[key]; exists && ok && evidence.Kind == "request" && evidence.Model == r.PrimaryModel && r.PrimaryReasoning == nil {
+			r.PrimaryReasoning = &evidence.Config
+		}
 		if !exists {
 			id, e := agentrecord.StableULID(r.ObservedMS, r.SourceKey)
 			if e != nil {

@@ -144,6 +144,8 @@ type localClaudeLine struct {
 	Tag     string          `json:"tag"`
 	AgentID json.RawMessage `json:"agentId"`
 
+	APIID      optionalModel        `json:"id"`
+	RequestRef optionalModel        `json:"requestRef"`
 	UUID       string               `json:"uuid"`
 	ParentUUID string               `json:"parentUuid"`
 	IsMeta     bool                 `json:"isMeta"`
@@ -268,6 +270,13 @@ func (types *localClaudeContentTypes) UnmarshalJSON(data []byte) error {
 // (session, NativeKey); top-level usage is cumulative for the session, not a
 // message delta and must not be added to message snapshots. Claude supplies no
 // reliable turn boundary here.
+type claudeReasoningKey struct{}
+
+// ReadClaudeReasoningPage uses the same bounded reader and identity checks.
+func ReadClaudeReasoningPage(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor) (LocalActivityRead, error) {
+	return ReadLocalClaudeSource(context.WithValue(ctx, claudeReasoningKey{}, true), source, cursor)
+}
+
 func ReadLocalClaudeSource(ctx context.Context, source LocalActivitySource, cursor ClockoliJSONLCursor) (LocalActivityRead, error) {
 	reader := func(ctx context.Context, path string, cursor ClockoliJSONLCursor, onLine func(int64, bool, []byte) error) (ClockoliJSONLReadResult, error) {
 		return readClockoliJSONLSourceWithBudgetAndLineLimit(ctx, path, cursor, onLine, defaultClockoliJSONLBudget(), maxClaudeTranscriptLineSize)
@@ -472,9 +481,31 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 				Kind: "usage", Usage: usage,
 			})
 		}
+		reasoning, _ := ctx.Value(claudeReasoningKey{}).(bool)
+		main := hasID && !event.IsMeta && !event.Sidechain && (len(event.AgentID) == 0 || string(event.AgentID) == "null" || string(event.AgentID) == `""`)
 		var role string
 		var mixedUserTool bool
 		switch event.Type {
+		case "api-request":
+			if reasoning && main && event.APIID != "" && len(event.APIID) <= 256 {
+				var call struct {
+					Params struct {
+						Model  optionalModel `json:"model"`
+						Output struct {
+							Effort string `json:"effort"`
+						} `json:"output_config"`
+					} `json:"params"`
+				}
+				if json.Unmarshal(line, &call) == nil {
+					lineRecords = append(lineRecords, LocalActivityRecord{Offset: start, SessionID: sessionID, Timestamp: event.Timestamp,
+						Kind: "api-request", NativeKey: string(event.APIID), Model: string(call.Params.Model), Effort: call.Params.Output.Effort})
+				}
+			}
+			if len(out.Records)+len(lineRecords) > budget.Records {
+				return ErrClockoliJSONLBudget
+			}
+			out.Records = append(out.Records, lineRecords...)
+			return nil
 		case "attachment", "system":
 			// Metadata can be an actual link in the main UUID chain. Keep
 			// the edge only, never a prompt, tool invocation or completion.
@@ -554,6 +585,9 @@ func readLocalClaudeSourceWithReaderAndBudgetVerified(ctx context.Context, sourc
 			if event.Message.ID != "" {
 				record.NativeKey = event.Message.ID
 				record.Model = string(event.Message.Model)
+				if reasoning && main && len(event.RequestRef) <= 256 {
+					record.RequestRef = string(event.RequestRef)
+				}
 			}
 			if event.Message.Usage != nil {
 				usage, valid := event.Message.Usage.native()

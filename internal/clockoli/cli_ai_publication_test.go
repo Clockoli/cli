@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Clockoli/cli/internal/activitystore"
 	"github.com/Clockoli/cli/internal/agentrecord"
 	"github.com/Clockoli/cli/internal/clockoligit"
 )
@@ -298,5 +299,53 @@ func TestPrimaryModelFromMainResponsesRequiresOneConsistentOperation(t *testing.
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGitAIReasoningEnrichmentOnlyChangesOptionalMetadata(t *testing.T) {
+	at := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	key := func(c string) string { return "ar1_" + strings.Repeat(c, 64) }
+	task := agentrecord.Task{Kind: "github_issue", ID: "url:https://github.com/example/tool/issues/1", URL: "https://github.com/example/tool/issues/1"}
+	id, err := agentrecord.StableULID(at.UnixMilli(), key("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := agentrecord.Record{Version: 1, ID: id, SourceKey: key("a"), Agent: "codex", Date: "2026-12-15", Timezone: "UTC",
+		ObservedMS: at.UnixMilli(), CreatedMS: at.UnixMilli(), UpdatedMS: at.UnixMilli(), PrimaryModel: "model", Tasks: []agentrecord.Task{task}}
+	r.Measurements = []agentrecord.Measurement{{Key: key("b"), Kind: "usage", AtMS: r.ObservedMS, Model: "model", Requests: []string{r.SourceKey}, Tasks: r.Tasks,
+		Metrics: map[string]agentrecord.Metric{agentrecord.Total: agentrecord.NewMetric(agentrecord.Total, 7), agentrecord.Output: agentrecord.NewMetric(agentrecord.Output, 5)}}}
+	file := agentrecord.Path(r.Date)
+	b, err := agentrecord.Encode(file, []agentrecord.Record{r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := clockoligit.AITree{Files: map[string][]byte{file: b}, Records: []agentrecord.Record{r}}
+	p := aiProjection{ValidTasks: map[agentrecord.Task]bool{task: true}, RetainedEffort: map[string]activitystore.NativeReasoning{
+		key("a"): {Kind: "request", Model: "model", Config: agentrecord.ReasoningConfig{Evidence: "turn-context", Effort: "high"}},
+		key("b"): {Kind: "usage", Model: "model", Config: agentrecord.ReasoningConfig{Evidence: "turn-context", Effort: "medium"}},
+	}}
+	update, err := mergeAI(existing, p, at.Add(time.Minute), nil)
+	if err != nil || len(update.Files) != 1 {
+		t.Fatalf("expected one update: %v", err)
+	}
+	after, err := agentrecord.Decode(file, update.Files[file])
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRecord := after[0]
+	if newRecord.PrimaryReasoning.Effort != "high" || newRecord.Measurements[0].Reasoning.Effort != "medium" {
+		t.Fatal("wrong effort allocation")
+	}
+	next := clockoligit.AITree{Files: update.Files, Records: after}
+	replay, err := mergeAI(next, p, at.Add(2*time.Minute), nil)
+	if err != nil || len(replay.Files) != 0 {
+		t.Fatalf("replay changed files: %v %v", len(replay.Files), err)
+	}
+	m := append([]agentrecord.Measurement(nil), newRecord.Measurements...)
+	m[0].Reasoning = nil
+	newRecord.Measurements = m
+	newRecord.PrimaryReasoning = nil
+	if !equalAI(r, newRecord) {
+		t.Fatal("enrichment changed resource totals or identities")
 	}
 }

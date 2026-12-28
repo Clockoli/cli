@@ -202,8 +202,10 @@ func reconcileBackgroundResources(ctx context.Context, root string, report colle
 	if err != nil {
 		return resourceReconciliation{Deferred: 1, Reason: "resource_link_inventory_unavailable"}
 	}
+	claude := reconcileBackgroundClaudeReasoning(ctx, store)
 	if len(active) == 0 {
-		return reconcileBackgroundHermesUsage(ctx, store, root, report, window)
+		claude.add(reconcileBackgroundHermesUsage(ctx, store, root, report, window))
+		return claude
 	}
 	inputs := map[string]committedMatchingInput{}
 	if _, _, err := automaticCollectMatchingInputs(ctx, root, report, map[string]bool{"codex": true}, inputs); err != nil {
@@ -219,11 +221,46 @@ func reconcileBackgroundResources(ctx context.Context, root string, report colle
 		inputs[key] = input
 	}
 	result := reconcileCommittedResources(ctx, store, root, inputs)
-	hermes := reconcileBackgroundHermesUsage(ctx, store, root, report, window)
-	result.Refreshed += hermes.Refreshed
-	result.Deferred += hermes.Deferred
-	if result.Reason == "" {
-		result.Reason, result.Source = hermes.Reason, hermes.Source
+	result.add(claude)
+	result.add(reconcileBackgroundHermesUsage(ctx, store, root, report, window))
+	return result
+}
+
+func (r *resourceReconciliation) add(other resourceReconciliation) {
+	r.Refreshed += other.Refreshed
+	r.Deferred += other.Deferred
+	if r.Reason == "" {
+		r.Reason, r.Source = other.Reason, other.Source
+	}
+}
+
+func reconcileBackgroundClaudeReasoning(ctx context.Context, store *activitystore.Store) (result resourceReconciliation) {
+	active, err := store.LinkedJSONLSources(ctx, "claude")
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "claude_reasoning_inventory_unavailable"}
+	}
+	if len(active) == 0 {
+		return result
+	}
+	sources, err := ai.LocalClaudeSources(ctx)
+	if err != nil {
+		return resourceReconciliation{Deferred: 1, Reason: "claude_reasoning_discovery_failed"}
+	}
+	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for _, source := range sources {
+		id, err := store.SourceID("claude", "jsonl", source.Path)
+		if err != nil || !active[id] {
+			continue
+		}
+		cursor, ok, err := store.Cursor(deadline, id)
+		if err != nil || !ok || cursor.Status != "complete" {
+			continue
+		}
+		if err := activitycollect.CollectClaudeReasoning(deadline, store, source, id, cursor); err != nil {
+			result.Deferred++
+			result.Reason = "claude_reasoning_proof_deferred"
+		}
 	}
 	return result
 }
@@ -342,7 +379,7 @@ func refreshCommittedCodexSource(ctx context.Context, store *activitystore.Store
 		return err
 	}
 	if saved == revision {
-		return nil
+		return activitycollect.CollectCodexReasoning(ctx, store, input.path, input.id, input.cursor, linked, input.prefix)
 	}
 	if err := activitycollect.CollectCommittedCodex(ctx, store, input.path, input.id, input.cursor, linked, input.prefix); err != nil {
 		return err

@@ -218,29 +218,29 @@ type InstructionSpan struct {
 }
 
 func (s *Store) SaveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated ...string) error {
-	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated, nil)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated, nil, nil)
 }
 func (s *Store) SaveWindowSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions ...HermesSessionProof) error {
 	if requests == nil {
 		return ErrConflict
 	}
-	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil, nil)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil, nil, nil)
 }
 
 // SaveCodexResources binds the model evidence and resource rows to the same
 // authenticated prefix. Model evidence needs no associated resource row.
-func (s *Store) SaveCodexResources(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated []string, models map[string]string) error {
-	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated, models)
+func (s *Store) SaveCodexResources(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, unallocated []string, models map[string]string, reasoning []NativeReasoning) error {
+	return s.saveInstructionSpans(ctx, id, cursor, spans, nil, nil, unallocated, models, reasoning)
 }
 
 func (s *Store) SaveHermesResources(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests, models map[string]string, sessions ...HermesSessionProof) error {
 	if requests == nil {
 		return ErrConflict
 	}
-	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil, models)
+	return s.saveInstructionSpans(ctx, id, cursor, spans, requests, sessions, nil, models, nil)
 }
 
-func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof, unallocated []string, models map[string]string) error {
+func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor CursorState, spans []InstructionSpan, requests map[string]string, sessions []HermesSessionProof, unallocated []string, models map[string]string, reasoning []NativeReasoning) error {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -398,6 +398,12 @@ func (s *Store) saveInstructionSpans(ctx context.Context, id string, cursor Curs
 			return e
 		}
 	}
+	if reasoning != nil {
+		if e = writeNativeReasoning(ctx, tx, id, cursor, reasoning); e != nil {
+			return e
+		}
+	}
+
 	return tx.Commit()
 }
 

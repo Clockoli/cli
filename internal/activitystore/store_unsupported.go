@@ -539,3 +539,10 @@ func (*Store) SourcePathID(string, string, string) (string, error) { return "", 
 func (*Store) LinkedJSONLSources(context.Context, string) (map[string]bool, error) {
 	return nil, errUnsupported
 }
+
+func (*Store) NativeReasoningCurrent(context.Context, string, CursorState) (bool, error) {
+	return false, errUnsupported
+}
+func (*Store) SaveNativeReasoning(context.Context, string, CursorState, []NativeReasoning) error {
+	return errUnsupported
+}

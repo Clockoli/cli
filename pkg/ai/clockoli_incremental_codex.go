@@ -127,6 +127,9 @@ type localCodexLine struct {
 		SessionID  string              `json:"session_id"`
 		RootTurn   string              `json:"root_turn_id"`
 		Response   *localCodexCounters `json:"usage"`
+		Effort     optionalModel       `json:"effort"`
+		Reasoning  json.RawMessage     `json:"reasoning"`
+		Settings   json.RawMessage     `json:"thread_settings"`
 		DurationMS *int64              `json:"duration_ms"`
 		Latest     *struct {
 			Thread *localCodexCounters `json:"thread_token_usage"`
@@ -325,6 +328,28 @@ func readLocalCodexSourceWithReaderAndBudget(ctx context.Context, source LocalAc
 				return nil
 			}
 			record.Kind, record.TurnID, record.Model = "turn_context", event.Payload.TurnID, string(event.Payload.Model)
+
+			record.Effort = string(event.Payload.Effort)
+		case len(committed) > 0 && committed[0] && owner == session.id &&
+			(event.Type == "event_msg" && event.Payload.Type == "thread_settings_applied" ||
+				event.Type == "response_item" && event.Payload.Type == "configuration_update"):
+			record.Kind, record.TurnID = "reasoning_update", event.Payload.TurnID
+			if event.Type == "response_item" {
+				var setting struct {
+					Effort optionalModel `json:"effort"`
+				}
+				if json.Unmarshal(event.Payload.Reasoning, &setting) == nil {
+					record.Effort = string(setting.Effort)
+				}
+			} else {
+				var setting struct {
+					Model  optionalModel `json:"model"`
+					Effort optionalModel `json:"reasoning_effort"`
+				}
+				if json.Unmarshal(event.Payload.Settings, &setting) == nil {
+					record.Model, record.Effort = string(setting.Model), string(setting.Effort)
+				}
+			}
 
 		case event.Type == "token_usage_record" && len(committed) > 0 && committed[0]:
 			// Project response identifiers only in the authenticated measurement
