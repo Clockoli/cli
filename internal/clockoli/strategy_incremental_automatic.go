@@ -336,7 +336,7 @@ func refreshHermesUsageSource(ctx context.Context, store *activitystore.Store, r
 	if info, err := os.Stat(filepath.Join(filepath.Dir(path), ".hermes_history")); err == nil {
 		parts = append(parts, strconv.FormatInt(info.Size(), 10), strconv.FormatInt(info.ModTime().UnixNano(), 10))
 	}
-	revision := store.ScopedID("hermes-resource-proofs-v4", parts...)
+	revision := store.ScopedID("hermes-resource-proofs-v5", parts...)
 	dir := filepath.Join(root, "strategy-d-map")
 	if err := automaticMapRoot(dir); err != nil {
 		return err
