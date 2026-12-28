@@ -18,6 +18,7 @@ type strategyIncrementalSummary struct {
 	RepairDeferred                   int
 	Resources                        resourceReconciliation
 	Backlog                          strategyBacklogReport
+	lifecycleScope                   string
 }
 
 type strategyCountingRunner struct {

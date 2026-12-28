@@ -138,10 +138,25 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 	repo := transport.Repository
 	if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
 		d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
+		d.Interactions, d.RemoteRecords = nil, nil
 	}
 	d.Engine = "strategy-d"
+	switch {
+	case runner == nil:
+		d.ProviderState = "unavailable"
+	case d.ProviderState == "" || d.ProviderState == "unavailable":
+		d.ProviderState = "available"
+	}
+	if runner != nil {
+		runner = lifecycleProvider{runner, d}
+	}
 	d.stage("matching")
 	result, extra, err := strategyAutomaticPassWithGeneric(ctx, transport, root, report, selected, generic, time.Now().UTC(), d.contextDepth, d.reviewAfter, model, runner)
+	if result.lifecycleScope != "" {
+		if counts := readLifecycleInteractions(root, result.lifecycleScope, model); counts != nil {
+			d.Interactions = counts
+		}
+	}
 	deferred += extra
 	if result.Backlog.Published > 0 && selected["hermes"] && !collectionWindow.Start.IsZero() {
 		parents := reconcilePublishedHistoricalHermes(ctx, root, collectionWindow)

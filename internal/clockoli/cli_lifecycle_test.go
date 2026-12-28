@@ -157,6 +157,11 @@ exit 255
 			t.Fatalf("%s: %v\n%s", cmd, e, out.String())
 		}
 	}
+	for _, line := range []string{"Clockoli background service started.", "preceding seven days", "Attribution provider: Codex CLI", "clockoli status"} {
+		if !strings.Contains(out.String(), line) {
+			t.Errorf("missing startup detail %q", line)
+		}
+	}
 	if creates != 1 || resumes != 1 || pauses != 1 || !running {
 		t.Fatalf("lifecycle %d %d %d %t", creates, resumes, pauses, running)
 	}
@@ -167,4 +172,5 @@ exit 255
 	if git(remote, "rev-parse", "refs/heads/clockoli/users/42") != ref {
 		t.Fatal("init/stop/status or the fake scheduler changed the branch")
 	}
+	t.Log(out.String())
 }

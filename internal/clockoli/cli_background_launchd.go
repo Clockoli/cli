@@ -53,6 +53,13 @@ func launchdAttribution(home string) backgroundScheduler {
 		status: func() (bool, bool) {
 			return fileExists(file), command("print", target) == nil
 		},
+		runtime: func() schedulerRuntime {
+			output, err := exec.Command("/bin/launchctl", "print", target).Output()
+			if err != nil {
+				return schedulerRuntime{}
+			}
+			return parseLaunchdRuntime(string(output))
+		},
 		resume: func() error {
 			if command("print", target) != nil {
 				return command("bootstrap", domain, file)
@@ -86,4 +93,31 @@ func launchdAttribution(home string) backgroundScheduler {
 			return removeSchedulerFile(file)
 		},
 	}
+}
+
+func parseLaunchdRuntime(output string) schedulerRuntime {
+	r := schedulerRuntime{loaded: true}
+	for _, line := range strings.Split(output, "\n") {
+		// Nested resource coalitions report their own state under two tabs.
+		key, value, ok := strings.Cut(strings.TrimPrefix(line, "\t"), " = ")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "state":
+			r.active = value == "running"
+		case "last exit code":
+			r.failed = value != "0" && !strings.Contains(value, "never exited")
+		case "last terminating signal":
+			r.failed = true
+		case "run interval":
+			if value, ok := strings.CutSuffix(value, " seconds"); ok {
+				seconds, err := strconv.ParseInt(value, 10, 32)
+				if err == nil && seconds > 0 {
+					r.interval = time.Duration(seconds) * time.Second
+				}
+			}
+		}
+	}
+	return r
 }

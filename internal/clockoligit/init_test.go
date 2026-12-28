@@ -195,6 +195,18 @@ func TestInitializeGitConnection(t *testing.T) {
 		t.Fatalf("init: %v\n%s", err, &output)
 	}
 	t.Log(output.String())
+	for _, stage := range []string{
+		"Authenticating with GitHub", "Resolving default and personal branches", "Downloading repository branch tips",
+		"Verifying repository and personal branch ownership", "Reading and checking the personal task index",
+		"Checking remote write access (dry run)",
+	} {
+		if !strings.Contains(output.String(), stage+" — done (") {
+			t.Errorf("missing completed stage %q", stage)
+		}
+	}
+	if strings.Contains(output.String(), "\r") {
+		t.Error("redirected progress must use ordinary lines")
+	}
 	path := filepath.Join(root, connectionDir, configFile)
 	raw, err := os.ReadFile(path)
 	if err != nil {

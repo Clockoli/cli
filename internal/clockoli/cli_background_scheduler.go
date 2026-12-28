@@ -22,10 +22,16 @@ type backgroundJob struct {
 
 type backgroundScheduler struct {
 	status  func() (installed, loaded bool)
+	runtime func() schedulerRuntime
 	enable  func(backgroundJob) error
 	disable func() error
 	resume  func() error
 	pause   func() error
+}
+
+type schedulerRuntime struct {
+	loaded, active, failed bool
+	interval               time.Duration
 }
 
 func localBackgroundScheduler(root string) (backgroundScheduler, error) {

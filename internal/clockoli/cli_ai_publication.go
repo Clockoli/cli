@@ -148,16 +148,16 @@ func shouldPublishBackgroundAI(code int, d *dailyRun) bool {
 		d.Collection >= d.Started && (d.Reason == "semantic_pass_failed" || d.Reason == "semantic_model_unavailable")
 }
 
-func flushBackgroundAI(root string, diag io.Writer, op *syncOperation) {
+func flushBackgroundAI(root string, diag io.Writer, op *syncOperation) *int {
 	status, err := clockoligit.AIStatus()
 	if err != nil || !status.Enabled {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
 	defer cancel()
 	store, err := activitystore.OpenExisting(ctx, activitystore.Options{ConfigDir: root, DBPath: filepath.Join(root, "activity.sqlite")})
 	if err != nil {
-		return
+		return nil
 	}
 	revision, err := store.GitWorkRevision(ctx)
 	store.Close()
@@ -167,8 +167,14 @@ func flushBackgroundAI(root string, diag io.Writer, op *syncOperation) {
 	if revision != "" {
 		revision += ":" + clockoligit.ShadowHealth(time.Now()).Head
 	}
+	var count *int
 	next, err := clockoligit.RunAI(ctx, "flush", revision, func(snapshot clockolitime.TransportSnapshot, existing clockoligit.AITree) (clockoligit.AIChanges, error) {
-		return prepareAIPublication(ctx, root, status.Timezone, snapshot, existing, nil)
+		changes, err := prepareAIPublication(ctx, root, status.Timezone, snapshot, existing, nil)
+		if err == nil {
+			total := len(existing.Records) + changes.Created - changes.Removed
+			count = &total
+		}
+		return changes, err
 	})
 	if op != nil {
 		if err == nil && next.LastSuccess != nil && next.LastCommit != status.LastCommit {
@@ -186,6 +192,10 @@ func flushBackgroundAI(root string, diag io.Writer, op *syncOperation) {
 		fmt.Fprintf(diag, "Git AI reconciliation: unproven_assignments=%d deferred_measurements=%d; independent records eligible for publication\n",
 			next.UnprovenAssignments, next.DeferredMeasurements)
 	}
+	if err != nil || !next.PendingKnown || next.Pending != 0 {
+		return nil
+	}
+	return count
 }
 
 type aiProjection struct {

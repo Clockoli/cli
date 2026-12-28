@@ -124,42 +124,61 @@ func initialize(ctx context.Context, root string, input io.Reader, output io.Wri
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
+	done := w.progress("Authenticating with GitHub")
 	login, err := g.useSSH(readCtx, ref)
+	done(err)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(output, "GitHub SSH account: %s\nRepository: %s\n", login, ref)
+
+	done = w.progress("Resolving default and personal branches")
 	branches, err := g.branches(readCtx, ref)
+	done(err)
 	if err != nil {
 		return err
 	}
-	if err := g.fetch(readCtx, ref, branches); err != nil {
+	done = w.progress("Downloading repository branch tips")
+	err = g.fetch(readCtx, ref, branches)
+	done(err)
+	if err != nil {
 		return err
 	}
+	done = w.progress("Verifying repository and personal branch ownership")
+	g.prefetchInitMarkers(readCtx, branches)
 	rawMarker, err := g.gitFile(readCtx, branches.defaultBranch, ".clockoli/config.json", markerLimit)
 	if err != nil || !validRepositoryMarker(rawMarker) {
 		if err == nil {
 			err = errors.New("invalid or unsupported .clockoli/config.json")
 		}
+		done(err)
 		return fmt.Errorf("default branch %q is not a validated Clockoli time repository; check it in Clockoli: %w", branches.defaultBranch, err)
 	}
 	owner, err := g.owner(readCtx, branches.personal, login, ref.branch != "")
+	done(err)
 	if err != nil {
 		return err
 	}
 	branch := branchForID(owner.GitHubUserID)
+	done = w.progress("Reading and checking the personal task index")
 	index, err := g.gitFile(readCtx, branch, ".clockoli/tasks.json", indexLimit)
+	if err == nil {
+		if checkErr := clockolitime.ValidateGitTaskIndex(index, owner.StorageLogin); checkErr != nil {
+			err = fmt.Errorf("invalid .clockoli/tasks.json for %s; check the personal branch in Clockoli: %w", branch, checkErr)
+		}
+	}
+	done(err)
 	if err != nil {
 		return err
-	}
-	if err := clockolitime.ValidateGitTaskIndex(index, owner.StorageLogin); err != nil {
-		return fmt.Errorf("invalid .clockoli/tasks.json for %s; check the personal branch in Clockoli: %w", owner.StorageLogin, err)
 	}
 	cancel()
 	if err := g.ensureIdentity(ctx, w); err != nil {
 		return err
 	}
-	if err := g.probeWrite(ctx, branch); err != nil {
+	done = w.progress("Checking remote write access (dry run)")
+	err = g.probeWrite(ctx, branch)
+	done(err)
+	if err != nil {
 		return err
 	}
 	cfg := configuration{
@@ -274,6 +293,37 @@ func (g gitClient) fetch(ctx context.Context, ref reference, branches remoteBran
 	}
 	_, err := g.git(ctx, "symbolic-ref", "HEAD", "refs/remotes/origin/"+branches.defaultBranch)
 	return err
+}
+
+// A partial clone would otherwise fetch each marker in its own SSH
+// operation. Fetch only exact blobs from the fetched trees before the same
+// size, type, owner and default repository checks.
+func (g gitClient) prefetchInitMarkers(ctx context.Context, branches remoteBranches) {
+	var objects []string
+	add := func(branch, path string) {
+		raw, err := g.git(ctx, "ls-tree", "refs/remotes/origin/"+branch, "--", path)
+		fields := strings.Fields(raw)
+		if err == nil && len(fields) == 4 && fields[3] == path && fields[1] == "blob" &&
+			(fields[0] == "100644" || fields[0] == "100755") && oidPattern.MatchString(fields[2]) &&
+			!slices.Contains(objects, fields[2]) {
+			objects = append(objects, fields[2])
+		}
+	}
+	add(branches.defaultBranch, ".clockoli/config.json")
+	for _, branch := range branches.personal {
+		add(branch, ".clockoli/user.json")
+	}
+	for len(objects) > 1 && ctx.Err() == nil {
+		// Keep each command line within Windows process limits.
+		n := min(128, len(objects))
+		// The targets are blobs, so skip commit negotiation as Git's
+		// own lazy promisor fetch does.
+		args := append([]string{"-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--filter=blob:none", "origin"}, objects[:n]...)
+		if _, err := g.git(ctx, args...); err != nil {
+			return // Ordinary verified reads can fall back to Git's lazy fetch.
+		}
+		objects = objects[n:]
+	}
 }
 
 func (g gitClient) owner(ctx context.Context, branches []string, login string, explicit bool) (ownerMarker, error) {

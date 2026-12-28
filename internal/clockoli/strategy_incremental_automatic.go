@@ -129,6 +129,7 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 	// Reconciliation reads committed links and native prefixes. A failed
 	// provider attempt must not withhold already confirmed resources.
 	summary.Resources = reconcileCommittedResources(ctx, store, root, inputs)
+	summary.lifecycleScope = scopeID
 	return summary, deferred, err
 }
 

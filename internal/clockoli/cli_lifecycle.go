@@ -192,7 +192,7 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		return e
 	}
 	if previous == "running" && loaded {
-		fmt.Fprintf(out, "Clockoli is already running. Confirmed work is published to %s (%s).\n", connection.Repository, connection.Branch)
+		fmt.Fprintf(out, "The Clockoli background service is already loaded for %s (%s).\nRun clockoli status for processing progress.\n", connection.Repository, connection.Branch)
 		return nil
 	}
 	if e = ensureLifecycleBinding(ctx, root, connection); e != nil {
@@ -232,7 +232,17 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 		_ = saveTrackingMode(root, "stopped")
 		return e
 	}
-	fmt.Fprintln(out, "Clockoli is running in the background.")
+	fmt.Fprintln(out, "Clockoli background service started.")
+	if boundary := lifecycleBoundary(root); boundary != "" {
+		fmt.Fprintln(out, "Collection will resume from the existing history boundary:", boundary)
+	} else {
+		fmt.Fprintln(out, "The first automatic collection includes the preceding seven days.")
+	}
+	fmt.Fprintln(out, "Attribution provider: Codex CLI. The first wake is requested automatically.")
+	if !installed {
+		fmt.Fprintf(out, "Collection every %s. Semantic attribution every %s when due.\n", job.collect, job.match)
+	}
+	fmt.Fprintln(out, "Run clockoli status to check collection, attribution, and Git publication.")
 	return nil
 }
 
@@ -258,53 +268,19 @@ func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connect
 	if err != nil {
 		return err
 	}
-	_, running := scheduler.status()
+	runtimeKnown := scheduler.runtime != nil
+	var runtime schedulerRuntime
+	if runtimeKnown {
+		runtime = scheduler.runtime()
+	} else {
+		_, runtime.loaded = scheduler.status()
+	}
 	git := clockoligit.ShadowHealth(time.Now())
 	p, err := clockoligit.AIStatus()
 	if err != nil {
 		return errors.New("unable to read Git publication status")
 	}
-	state := "stopped"
-	switch {
-	case mode == "stopped" && running:
-		state = "stopping"
-	case running && (git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable" || strings.Contains(p.LastError, "remote: ssh_unavailable") || strings.Contains(p.LastError, "remote: remote_unavailable")):
-		state = "offline"
-	case running && (p.LastError != "" || d.Partial || p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 || d.Resources.Deferred > 0):
-		state = "degraded"
-	case running:
-		state = "running"
-	}
-	stamp := func(ms int64) string {
-		if ms <= 0 {
-			return "—"
-		}
-		return time.UnixMilli(ms).Local().Format(time.RFC3339)
-	}
-	published := int64(0)
-	if p.LastSuccess != nil {
-		published = p.LastSuccess.UnixMilli()
-	}
-	pending := "not yet checked"
-	if p.PendingKnown {
-		pending = fmt.Sprint(p.Pending)
-	}
-	fmt.Fprintf(out, "Clockoli %s\nRepository: %s\nGitHub account: %s\nPersonal branch: %s\nCollection: %s\nAttribution: %s\nGit publication: %s\nPending publication: %s\nRemote write access: %s\n", state, connection.Repository, connection.Account, connection.Branch, stamp(d.Collection), stamp(d.Matching), stamp(published), pending, p.WriteAccess)
-	if p.LastError != "" {
-		fmt.Fprintln(out, "Publication:", p.LastError)
-	}
-	if p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 {
-		fmt.Fprintf(out, "Reconciliation: %d confirmed requests need current evidence; %d measurements deferred\n", p.UnprovenAssignments, p.DeferredMeasurements)
-	}
-	if d.Resources.Deferred > 0 {
-		fmt.Fprintf(out, "Native resources: %d deferred (%s)\n", d.Resources.Deferred, strings.ReplaceAll(d.Resources.Reason, "_", " "))
-	}
-
-	if state == "offline" {
-		fmt.Fprintln(out, "Check the network and the SSH key available to your user session. Clockoli will retry.")
-	}
-	if d.Reason != "" && p.LastError == "" && d.Reason != "git_pending" {
-		fmt.Fprintln(out, "Synchronization:", strings.ReplaceAll(d.Reason, "_", " "))
-	}
+	fmt.Fprintf(out, "Clockoli · %s (%s)\nGitHub account: %s\n", connection.Repository, connection.Branch, connection.Account)
+	renderLifecycleProgress(out, root, mode, d, runtime, runtimeKnown, git, p, time.Now())
 	return nil
 }

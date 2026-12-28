@@ -240,6 +240,8 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 			d.CompletionSince = d.Matching
 		}
 		d.Started = now.UnixMilli()
+		d.Publishing = false
+		d.ProviderPrepared = 0
 		// Collection-only wakes must not repeat a previous pass's charges.
 		d.Cases, d.Published, d.Withheld = 0, 0, 0
 		d.Calls, d.Deferred, d.Groups = new(int), nil, nil
@@ -403,6 +405,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	model, runner, providerErr := provider()
 	if providerErr != nil {
 		if d != nil {
+			d.ProviderState = "unavailable"
 			if d.autonomous {
 				d.applyResourceReconciliation(reconcileBackgroundResources(context.Background(), d.root, report, window), diag)
 			}
