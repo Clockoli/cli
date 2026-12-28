@@ -20,6 +20,7 @@ type strategyBacklogReport struct {
 	Recent      int    `json:"recent,omitempty"`
 	Unavailable int    `json:"source_unavailable,omitempty"`
 	NoCatalog   int    `json:"historical_catalog_unavailable,omitempty"`
+	Cooling     int    `json:"native_projection_cooldown,omitempty"`
 	Examined    int    `json:"examined,omitempty"`
 	Unprojected int    `json:"native_evidence_not_projected,omitempty"`
 	Deferred    int    `json:"deferred,omitempty"`
@@ -35,9 +36,31 @@ type strategyBacklogPosition struct {
 
 type strategyBacklogObservation struct {
 	strategyBacklogPosition
-	Source, Agent string
-	End           time.Time
+	Source, Agent, Revision string
+	End                     time.Time
 }
+
+type strategyBacklogRotation struct {
+	strategyBacklogPosition
+	Resource strategyBacklogPosition
+	Regular  bool
+}
+
+func (r *strategyBacklogRotation) next(resource, regular []strategyBacklogObservation) ([]strategyBacklogObservation, *strategyBacklogPosition) {
+	useResource := len(resource) > 0 && (!r.Regular || len(regular) == 0)
+	r.Regular = useResource
+	if useResource {
+		return resource, &r.Resource
+	}
+	return regular, &r.strategyBacklogPosition
+}
+
+type strategyBacklogMiss struct {
+	Revision string
+	Until    int64
+}
+
+type strategyBacklogCooldown map[string]strategyBacklogMiss
 
 // The database retains the work itself. This cursor is just a fair scan
 // position. It may advance past an unavailable case because the next sweep
@@ -88,13 +111,26 @@ func strategyBacklogRows(ctx context.Context, root, scope string, records []d.Re
 	}
 	defer db.Close()
 	rows, err := db.QueryContext(ctx, `WITH owned AS MATERIALIZED (
-		SELECT DISTINCT o.session_id FROM reconciliation_decisions d
+		SELECT o.session_id,count(DISTINCT l.task_id) AS tasks FROM reconciliation_decisions d
 		JOIN reconciliation_links l ON l.decision_id=d.id
-		JOIN observations o ON o.id=d.evidence_id WHERE d.scope_id=?1
+		JOIN reconciliation_publications p ON p.scope_id=d.scope_id AND p.evidence_id=d.evidence_id
+		  AND p.candidate_set_id=d.candidate_set_id AND p.context_id=d.context_id AND p.retired=0
+		JOIN observations o ON o.id=d.evidence_id WHERE d.scope_id=?1 GROUP BY o.session_id
+	), blocked AS MATERIALIZED (
+		SELECT DISTINCT u.session_id FROM usage_events u JOIN owned ON owned.session_id=u.session_id AND owned.tasks=1
+		JOIN sources s ON s.source_id=u.source_id AND s.harness='hermes'
+		WHERE u.scope_kind='session' AND u.semantics='cumulative'
+		AND (u.input_tokens>0 OR u.cached_tokens>0 OR u.cache_write_tokens>0 OR u.output_tokens>0)
+		AND NOT EXISTS(SELECT 1 FROM hermes_session_proofs p WHERE p.usage_id=u.id)
+		AND NOT EXISTS(SELECT 1 FROM native_executions n WHERE n.child_session_id=u.session_id OR n.usage_id=u.id)
+		AND NOT EXISTS(SELECT 1 FROM instruction_spans i WHERE i.usage_id=u.id)
 	)
-	SELECT o.id,o.timestamp_ms,o.source_id,s.harness,s.status,owned.session_id IS NOT NULL
+	SELECT o.id,o.timestamp_ms,o.source_id,s.harness,s.status,
+	CASE WHEN blocked.session_id IS NOT NULL THEN 2 WHEN owned.session_id IS NOT NULL THEN 1 ELSE 0 END,
+	s.fingerprint
 	FROM observations o JOIN sources s ON s.source_id=o.source_id
 	LEFT JOIN owned ON owned.session_id=o.session_id
+	LEFT JOIN blocked ON blocked.session_id=o.session_id
 	WHERE o.role='user' AND o.kind='message' AND o.timestamp_ms<?2
 	AND NOT EXISTS(SELECT 1 FROM manual_decisions m WHERE m.obs_id=o.id)
 	AND NOT EXISTS(SELECT 1 FROM reconciliation_publications p
@@ -120,7 +156,7 @@ func strategyBacklogRows(ctx context.Context, root, scope string, records []d.Re
 	for rows.Next() {
 		var o strategyBacklogObservation
 		var status string
-		if err := rows.Scan(&o.Evidence, &o.At, &o.Source, &o.Agent, &status, &o.Priority); err != nil {
+		if err := rows.Scan(&o.Evidence, &o.At, &o.Source, &o.Agent, &status, &o.Priority, &o.Revision); err != nil {
 			return nil, report, err
 		}
 		if o.At >= liveStart.UnixMilli() {
@@ -191,19 +227,52 @@ func strategyHistoricalPass(ctx context.Context, store *activitystore.Store, sco
 		return result, err
 	}
 	path := filepath.Join(dir, "historical-"+scope+".json")
-	var previous strategyBacklogPosition
-	if err := automaticMapLoad(path, &previous); err != nil {
+	var rotation strategyBacklogRotation
+	if err := automaticMapLoad(path, &rotation); err != nil {
 		return result, err
 	}
+	cooldownPath := filepath.Join(dir, "historical-cooldown-"+scope+".json")
+	cooldown := strategyBacklogCooldown{}
+	if err := automaticMapLoad(cooldownPath, &cooldown); err != nil {
+		return result, err
+	}
+	nowMS := now.UnixMilli()
+	regular := pending[:0]
+	var resource []strategyBacklogObservation
+	for _, o := range pending {
+		miss := cooldown[o.Evidence]
+		if miss.Revision == o.Revision && miss.Until > nowMS {
+			report.Cooling++
+			continue
+		}
+		delete(cooldown, o.Evidence)
+		if !selected[o.Agent] && (generic == nil || (o.Agent != "kimi" && o.Agent != "kilocode")) {
+			continue
+		}
+		if o.Priority == 2 {
+			resource = append(resource, o)
+		} else {
+			regular = append(regular, o)
+		}
+	}
+	for key, miss := range cooldown {
+		if miss.Until <= nowMS {
+			delete(cooldown, key)
+		}
+	}
+	available, previous := rotation.next(resource, regular)
 	historyCtx, stop := context.WithTimeout(ctx, 3*time.Minute)
 	defer stop()
 	visited := map[string]bool{}
 	// A collected day can contain only host envelopes or copied context.
 	// Use a bounded local lookahead without consuming another inference slot.
 	for probe := 0; probe < 3 && historyCtx.Err() == nil; probe++ {
-		batch := strategyHistoricalBatch(pending, previous, selected, generic != nil)
+		batch := strategyHistoricalBatch(available, *previous, selected, generic != nil)
 		if len(batch) == 0 {
 			report.Reason = "historical_sources_not_ready"
+			if len(available) == 0 && report.Cooling > 0 {
+				report.Reason = "historical_projection_cooldown"
+			}
 			break
 		}
 		if visited[batch[0].Evidence] {
@@ -214,16 +283,30 @@ func strategyHistoricalPass(ctx context.Context, store *activitystore.Store, sco
 		}
 		// A stopped wake cannot lose the case. A completed answer is still
 		// recovered from its per-case receipt when the scan returns to it.
-		previous = batch[len(batch)-1].strategyBacklogPosition
-		if err := automaticMapSave(dir, path, previous); err != nil {
+		*previous = batch[len(batch)-1].strategyBacklogPosition
+		if err := automaticMapSave(dir, path, rotation); err != nil {
 			return result, err
 		}
-		pass, err := strategyHistoricalEvaluation(historyCtx, store, scope, model, root, collected, generic,
+		pass, missing, err := strategyHistoricalEvaluation(historyCtx, store, scope, model, root, collected, generic,
 			records, taskIDs, now, depth, delay, runner, batch)
 		report.Examined += pass.Backlog.Examined
 		report.Deferred += pass.Backlog.Deferred
 		report.Unprojected += pass.Backlog.Unprojected
 		report.Published += pass.Published
+		if len(missing) != 0 {
+			delayUntil := now.Add(strategyDay)
+			if pass.Backlog.Deferred != 0 {
+				delayUntil = now.Add(time.Hour)
+			}
+			for _, o := range batch {
+				if missing[o.Evidence] && len(cooldown) < 4096 {
+					cooldown[o.Evidence] = strategyBacklogMiss{o.Revision, delayUntil.UnixMilli()}
+				}
+			}
+			if saveErr := automaticMapSave(dir, cooldownPath, cooldown); saveErr != nil && err == nil {
+				err = saveErr
+			}
+		}
 		if err != nil || pass.Calls != 0 || pass.Published != 0 {
 			pass.Backlog = report
 			return pass, err
@@ -239,7 +322,7 @@ func strategyHistoricalPass(ctx context.Context, store *activitystore.Store, sco
 func strategyHistoricalEvaluation(ctx context.Context, store *activitystore.Store, scope, model, root string,
 	collected collectionReport, generic *genericPass, records []d.Record, taskIDs map[string]string, now time.Time,
 	depth int, delay time.Duration, runner ap.StructuredRunner, batch []strategyBacklogObservation,
-) (strategyIncrementalSummary, error) {
+) (strategyIncrementalSummary, map[string]bool, error) {
 	report := strategyBacklogReport{Examined: len(batch)}
 	targets, agents, sources := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, o := range batch {
@@ -256,19 +339,21 @@ func strategyHistoricalEvaluation(ctx context.Context, store *activitystore.Stor
 		err = failure
 	}
 	report.Deferred = deferred
-	report.Unprojected = len(targets)
-	for _, event := range events {
-		if targets[event.Evidence] {
-			report.Unprojected--
-		}
+	missing := make(map[string]bool, len(targets))
+	for id := range targets {
+		missing[id] = true
 	}
+	for _, event := range events {
+		delete(missing, event.Evidence)
+	}
+	report.Unprojected = len(missing)
 	if err != nil {
-		return strategyIncrementalSummary{Backlog: report}, err
+		return strategyIncrementalSummary{Backlog: report}, nil, err
 	}
 	selection, err := strategySelectCases(ctx, store, scope, model, events, records, taskIDs, catalogStart.UnixMilli(), end.UnixMilli(),
 		int64(depth), delay.Milliseconds(), strategySelectionOptions{observations: targets, now: now.UnixMilli(), preserveAssigned: true})
 	if err != nil {
-		return strategyIncrementalSummary{Backlog: report}, err
+		return strategyIncrementalSummary{Backlog: report}, nil, err
 	}
 	selection.packetLimit = 1
 	result, err := strategyExecuteSelection(ctx, store, scope, model, root, runner, events, records, taskIDs,
@@ -276,5 +361,5 @@ func strategyHistoricalEvaluation(ctx context.Context, store *activitystore.Stor
 	report.Published = result.Published
 	report.Deferred += result.Deferred + result.RepairDeferred + result.Withheld + result.Awaiting
 	result.Backlog = report
-	return result, err
+	return result, missing, err
 }

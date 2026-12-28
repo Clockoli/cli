@@ -61,6 +61,8 @@ func mapStateLimit(v any) int64 {
 	case automaticMapCheckpoint, *automaticMapCheckpoint:
 		// Locations only. The raw transcript and prompts never enter this file.
 		return 8 << 20
+	case strategyBacklogCooldown, *strategyBacklogCooldown:
+		return 1 << 20
 	}
 	return 4096
 }

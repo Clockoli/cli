@@ -113,7 +113,7 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 	}
 	if len(receiptOnly) == 0 || !receiptOnly[0] {
 		history, historyErr := strategyHistoricalPass(ctx, store, scopeID, model, root, collected, selected, generic,
-			records, tasks, start, asOf.UTC(), depth, reviewDelay, runner, err != nil)
+			records, tasks, start, asOf.UTC(), depth, reviewDelay, runner, err != nil && summary.Calls != 0)
 		summary.Backlog = history.Backlog
 		summary.Cases += history.Cases
 		summary.Calls += history.Calls

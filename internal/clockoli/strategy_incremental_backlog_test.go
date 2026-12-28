@@ -160,7 +160,7 @@ func TestStrategyAutomaticHistoricalBacklogSurvivesAgeAndProviderFailure(t *test
 		t.Fatalf("recent and historical did not both progress on restart: %+v", recovered)
 	}
 	again := run(now.Add(time.Hour), runner)
-	if again.Calls != 0 || again.Published != 0 || again.Backlog.Historical != 1 || again.Backlog.Unprojected != 1 {
+	if again.Calls != 0 || again.Published != 0 || again.Backlog.Historical != 1 || again.Backlog.Cooling != 1 || again.Backlog.Examined != 0 {
 		t.Fatalf("unchanged decisions were not reused: %+v", again)
 	}
 	later := now.Add(4 * strategyDay)
@@ -196,5 +196,25 @@ func TestStrategyHistoricalBatchWrapAndDayLimit(t *testing.T) {
 	}
 	if next := strategyHistoricalBatch(pending, batch[0].strategyBacklogPosition, agents, false); len(next) == 0 || next[0].Evidence != "31" {
 		t.Fatalf("unresolved work was lost after one sweep: %+v", next)
+	}
+}
+
+func TestStrategyResourceBlockersAndGeneralWorkAlternate(t *testing.T) {
+	resource := []strategyBacklogObservation{{strategyBacklogPosition: strategyBacklogPosition{Priority: 2, Evidence: "bill"}}}
+	regular := []strategyBacklogObservation{{strategyBacklogPosition: strategyBacklogPosition{Evidence: "regular"}}}
+	var rotation strategyBacklogRotation
+	rows, cursor := rotation.next(resource, regular)
+	if rows[0].Evidence != "bill" || cursor != &rotation.Resource {
+		t.Fatal("resource blocker did not receive the first slot")
+	}
+	*cursor = rows[0].strategyBacklogPosition
+	rows, cursor = rotation.next(resource, regular)
+	if rows[0].Evidence != "regular" || cursor != &rotation.strategyBacklogPosition {
+		t.Fatal("regular pending work was starved")
+	}
+	*cursor = rows[0].strategyBacklogPosition
+	rows, cursor = rotation.next(resource, regular)
+	if rows[0].Evidence != "bill" || cursor.Evidence != "bill" || rotation.Evidence != "regular" {
+		t.Fatal("switching queues lost their separate progress")
 	}
 }
