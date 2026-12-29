@@ -288,7 +288,7 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		before := counted.calls
 		fresh, e := strategyRunPacket(ctx, counted, model, root, packet, plan.Events, selection)
 		summary.Calls = counted.calls
-		if counted.calls > before {
+		if counted.calls > before && !errors.Is(e, ap.ErrAuthenticationRejected) {
 			// Failed reviews keep the prior decision active and reset the
 			// cooldown. Successful receipts can still publish after a restart.
 			for _, session := range packet.Sessions {

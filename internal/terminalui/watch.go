@@ -10,6 +10,25 @@ import (
 	"time"
 )
 
+// WatchTrackingStatus adds the known service state to the exit hint for this frame.
+func (u UI) WatchTrackingStatus(status string) {
+	if u.watchStatus != nil {
+		*u.watchStatus = status
+	}
+}
+
+func watchFooter(status string, cells int) string {
+	if status != "" {
+		if full := "Ctrl+C — exit view · " + status; size(full) < cells {
+			return full
+		}
+		if short := "Ctrl+C — " + strings.ToLower(status); size(short) < cells {
+			return short
+		}
+	}
+	return "Ctrl+C — exit view"
+}
+
 // Watch redraws only the lines occupied by status. Redirected output gets a
 // single ordinary snapshot, and interruption leaves the last frame in place.
 func Watch(ctx context.Context, out io.Writer, render func(UI) error) error {
@@ -27,6 +46,8 @@ func Watch(ctx context.Context, out io.Writer, render func(UI) error) error {
 		ui = New(out)
 		var frame bytes.Buffer
 		ui.out = &frame
+		var trackingStatus string
+		ui.watchStatus = &trackingStatus
 		if err := render(ui); err != nil {
 			frame.Reset()
 			ui.Note(Failure, err.Error())
@@ -34,14 +55,7 @@ func Watch(ctx context.Context, out io.Writer, render func(UI) error) error {
 		// Keep the exit hint visible, including when the activity must
 		// be clipped on a short terminal.
 		lines := fitWatchFrame(frame.String(), ui.rows-1)
-		footer := "Ctrl+C — exit view · Tracking continues"
-		if size(footer) >= ui.cells {
-			footer = "Ctrl+C — tracking continues"
-		}
-		if size(footer) >= ui.cells {
-			footer = "Ctrl+C — exit view"
-		}
-		lines = append(lines, footer)
+		lines = append(lines, watchFooter(trackingStatus, ui.cells))
 		if previous > 0 {
 			// Move to column one on the first line of the previous frame.
 			if _, err := fmt.Fprintf(out, "\x1b[%dF\x1b[J", previous); err != nil {

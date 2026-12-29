@@ -3,6 +3,7 @@ package clockoli
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -122,7 +123,24 @@ func (p lifecycleProvider) verified(results map[string]strategyIncrementalResult
 	_ = p.run.persistLocal()
 }
 
+const providerAuthRequired = "authentication_required"
+
+func (d *dailyRun) matchDue(now time.Time) bool {
+	if d.ProviderState != providerAuthRequired {
+		return d.due(now)
+	}
+	revision := ap.CodexCredentialRevision()
+	if revision == "" || revision == "missing" || revision == d.AuthRevision {
+		return false
+	}
+	d.ProviderState, d.AuthRevision = "available", ""
+	// Resume the interrupted semantic pass on this ordinary collection wake.
+	d.Retry = true
+	return true
+}
+
 func (p lifecycleProvider) RunStructured(ctx context.Context, request ap.BatchRequest, schema []byte) (ap.StructuredResult, error) {
+	revision := ap.CodexCredentialRevision()
 	p.run.ProviderState = "active"
 	if progress := p.run.Progress; progress != nil && operation != nil && len(operation.Calls) > 0 {
 		call := operation.Calls[len(operation.Calls)-1]
@@ -130,8 +148,11 @@ func (p lifecycleProvider) RunStructured(ctx context.Context, request ap.BatchRe
 	}
 	_ = p.run.persistLocal()
 	result, err := p.next.RunStructured(ctx, request, schema)
-	p.run.ProviderState = "responded"
-	if err != nil {
+	p.run.ProviderState, p.run.AuthRevision = "responded", ""
+	switch {
+	case errors.Is(err, ap.ErrAuthenticationRequired):
+		p.run.ProviderState, p.run.AuthRevision = providerAuthRequired, revision
+	case err != nil:
 		p.run.ProviderState = "failed"
 	}
 	_ = p.run.persistLocal()
@@ -211,6 +232,8 @@ func currentLifecycle(mode string, d dailyRun, sched schedulerRuntime, runtimeKn
 		return lifecycleView{screenStarting, "Running", "CHECKING TASK DATA", terminalui.Working, ""}
 	case stale:
 		return lifecycleView{screenBlocked, "Overdue", "PROCESSING BLOCKED", terminalui.Failure, "A scheduled run is overdue. Check the background service."}
+	case d.ProviderState == providerAuthRequired:
+		return lifecycleView{screenBlocked, "Blocked", "CODEX AUTHENTICATION REQUIRED", terminalui.Failure, "Run codex login to continue."}
 	case d.ProviderState == "unavailable":
 		return lifecycleView{screenBlocked, "Blocked", "PROCESSING BLOCKED", terminalui.Failure, "Make Codex CLI available to the background service."}
 	case d.Reason == "git_input_configuration_unavailable" || d.Reason == "git_input_scope_unbound" || d.Reason == "git_input_lineage_unverified":
@@ -246,7 +269,21 @@ func currentLifecycle(mode string, d dailyRun, sched schedulerRuntime, runtimeKn
 
 func renderLifecycleStatus(ui terminalui.UI, connection clockoligit.ConnectionInfo, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
 	view := currentLifecycle(mode, d, sched, runtimeKnown, git, p, now)
-	ui.Title("Clockoli", view.tone, view.header)
+	headerTone := view.tone
+	if view.header == "Running" && view.screen != screenRetry {
+		headerTone = terminalui.Success
+	}
+	ui.Title("Clockoli", headerTone, view.header)
+	switch {
+	case sched.loaded && mode == "stopped":
+		ui.WatchTrackingStatus("Tracking is stopping")
+	case sched.loaded:
+		ui.WatchTrackingStatus("Tracking continues")
+	case mode == "running":
+		ui.WatchTrackingStatus("Tracking inactive")
+	default:
+		ui.WatchTrackingStatus("Tracking stopped")
+	}
 	if connection.Repository != "" {
 		ui.Text(connection.Repository)
 	}
@@ -285,9 +322,12 @@ func renderLifecycleStatus(ui terminalui.UI, connection clockoligit.ConnectionIn
 		renderStatusSummary(ui, d, p, now, view.screen == screenWaiting)
 	case screenBlocked, screenStopped:
 		ui.Text(view.detail)
+		if view.headline == "CODEX AUTHENTICATION REQUIRED" {
+			ui.Text("Collected activity remains saved locally.")
+		}
 		renderStatusSummary(ui, d, p, now, view.screen == screenWaiting)
 	}
-	if view.screen != screenStopped && view.tone != terminalui.Failure {
+	if view.screen != screenStopped && view.tone != terminalui.Failure && d.ProviderState != providerAuthRequired {
 		ui.Blank()
 		ui.Text("No action required.")
 	}
@@ -298,7 +338,7 @@ func renderNextCollection(ui terminalui.UI, d dailyRun, sched schedulerRuntime, 
 		elapsed := now.Sub(time.UnixMilli(d.Started))
 		if elapsed >= 0 && elapsed < sched.interval {
 			remaining := int64((sched.interval - elapsed + time.Second - 1) / time.Second)
-			ui.Countdown(fmt.Sprintf("%02dm %02ds", remaining/60, remaining%60))
+			ui.Emphasis(fmt.Sprintf("%02dm %02ds", remaining/60, remaining%60))
 			ui.Meter(int64(elapsed), int64(sched.interval), terminalui.Active)
 			return
 		}

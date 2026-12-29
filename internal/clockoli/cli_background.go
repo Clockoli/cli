@@ -71,6 +71,7 @@ type dailyRun struct {
 	ScheduledMatch  int64                  `json:"match_started_ms,omitempty"`
 	Retry           bool                   `json:"retry"`
 	PublishPending  bool                   `json:"publish_pending,omitempty"`
+	AuthRevision    string                 `json:"codex_auth_revision,omitempty"`
 	ProviderState   string                 `json:"provider_state,omitempty"`
 	Progress        *lifecycleProgress     `json:"attribution_progress,omitempty"`
 	Publishing      bool                   `json:"publishing,omitempty"`

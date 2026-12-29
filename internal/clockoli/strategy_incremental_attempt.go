@@ -313,9 +313,9 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 		stats.End, stats.Input, stats.Cached, stats.Output = time.Now().UnixMilli(), rc.Usage.Input, rc.Usage.Cached, rc.Usage.Output
 	}
 	if err != nil {
-		if errors.Is(err, ap.ErrUnavailable) && len(files) == 0 {
-			// The structured provider uses ErrUnavailable only before starting
-			// its subprocess. The existing scheduler may safely try again.
+		if errors.Is(err, ap.ErrUnavailable) && len(files) == 0 || errors.Is(err, ap.ErrAuthenticationRejected) {
+			// A confirmed pre-execution rejection leaves no uncertain or
+			// billable attempt. It can be submitted after a new login.
 			submitted = false
 			return nil, err
 		}

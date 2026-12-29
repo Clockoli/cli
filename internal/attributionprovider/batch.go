@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -387,6 +388,10 @@ func (p Provider) invoke(ctx context.Context, r BatchRequest, schemaBytes []byte
 	}
 	command.Stdin = bytes.NewReader(r.Prompt)
 	command.Stderr = io.Discard
+	var auth authDiagnostics
+	if disableTools {
+		command.Stderr = &auth
+	}
 	out := &batchOutput{kill: func() { killSandboxGroup(command) }}
 	command.Stdout = out
 	start := time.Now()
@@ -409,10 +414,20 @@ func (p Provider) invoke(ctx context.Context, r BatchRequest, schemaBytes []byte
 		return BatchResult{}, ErrInvalidOutput
 	}
 	if err != nil {
+		if disableTools {
+			if authErr := codexAuthError(out.b.Bytes(), auth.data); authErr != nil {
+				return BatchResult{}, authErr
+			}
+		}
 		return BatchResult{}, ErrFailed
 	}
 	result, err := decode(out.b.Bytes())
 	if err != nil {
+		if disableTools && errors.Is(err, ErrFailed) {
+			if authErr := codexAuthError(out.b.Bytes(), auth.data); authErr != nil {
+				return BatchResult{}, authErr
+			}
+		}
 		return BatchResult{}, err
 	}
 	result.Latency = time.Since(start)

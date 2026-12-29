@@ -23,11 +23,12 @@ const (
 )
 
 type UI struct {
-	out    io.Writer
-	ansi   bool
-	cells  int
-	rows   int
-	redraw bool
+	out         io.Writer
+	ansi        bool
+	cells       int
+	rows        int
+	redraw      bool
+	watchStatus *string
 }
 
 func New(out io.Writer) UI {
@@ -168,14 +169,6 @@ func (u UI) Emphasis(value string) {
 		u.Text(value)
 	} else {
 		fmt.Fprintln(u.out, u.styled(value, "1"))
-	}
-}
-
-func (u UI) Countdown(value string) {
-	if size(value) >= u.cells {
-		u.Text(value)
-	} else {
-		fmt.Fprintln(u.out, u.styled(value, "1;33"))
 	}
 }
 

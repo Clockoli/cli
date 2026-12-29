@@ -225,7 +225,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 			d.InputSource, d.InputFreshness, d.InputRevision = mode, "", ""
 		}
 		now := time.Now()
-		matchNow = d.due(now)
+		matchNow = d.matchDue(now)
 		d.Direct = false
 		// A pending nonce survives the timeout. Recheck the same handshake on
 		// each wake without adding another three minutes to collection cadence.

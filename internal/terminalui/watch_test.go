@@ -32,3 +32,22 @@ func TestWatchFrameReservesPromptAndCursorRows(t *testing.T) {
 		t.Fatalf("compact frame lost status: %+v", lines)
 	}
 }
+
+func TestWatchFooterFollowsTrackingState(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		cells  int
+		want   string
+	}{
+		{"Tracking continues", 88, "Ctrl+C — exit view · Tracking continues"},
+		{"Tracking is stopping", 88, "Ctrl+C — exit view · Tracking is stopping"},
+		{"Tracking stopped", 88, "Ctrl+C — exit view · Tracking stopped"},
+		{"Tracking stopped", 33, "Ctrl+C — tracking stopped"},
+		{"Tracking inactive", 88, "Ctrl+C — exit view · Tracking inactive"},
+		{"", 88, "Ctrl+C — exit view"},
+	} {
+		if got := watchFooter(tc.status, tc.cells); got != tc.want {
+			t.Errorf("watch footer = %q, want %q", got, tc.want)
+		}
+	}
+}

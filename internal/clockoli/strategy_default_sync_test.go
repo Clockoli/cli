@@ -17,6 +17,15 @@ import (
 // Exercise the ordinary sync entry point, including collector and bridge,
 // with a local runner. No Codex executable or external provider is involved.
 func TestOrdinarySyncUsesSessionMatchingAndRestart(t *testing.T) {
+	testOrdinarySyncWithProviderFailure(t, false)
+}
+
+func TestOrdinarySyncResumesAfterCodexLogin(t *testing.T) {
+	testOrdinarySyncWithProviderFailure(t, true)
+}
+
+func testOrdinarySyncWithProviderFailure(t *testing.T, authentication bool) {
+	t.Helper()
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +184,60 @@ func TestOrdinarySyncUsesSessionMatchingAndRestart(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(bridge, "request.json"), []byte(`{"version":1,"nonce":"`+nonce+`"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if authentication {
+		nextWake := func() *dailyRun {
+			return &dailyRun{root: filepath.Dir(consent), interval: 30 * time.Minute, contextDepth: 2, reviewAfter: 72 * time.Hour}
+		}
+		wake := func(d *dailyRun) int {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(bridge, "request.json"), []byte(`{"version":1,"nonce":"`+nonce+`"}`+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out.Reset()
+			diag.Reset()
+			return runSyncPassWithProvider(nil, &out, &diag, d, provider)
+		}
+		d := nextWake()
+		if err := d.read(); err != nil {
+			t.Fatal(err)
+		}
+		d.Retry = true
+		if err := d.persistLocal(); err != nil {
+			t.Fatal(err)
+		}
+		auth := filepath.Join(home, ".codex", "auth.json")
+		if err := os.MkdirAll(filepath.Dir(auth), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(auth, []byte("expired fixture metadata"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runner.fail = ap.ErrAuthenticationRejected
+		if code := wake(d); code != 1 || runner.calls != 2 || d.ProviderState != providerAuthRequired {
+			t.Fatalf("login rejection: code=%d calls=%d state=%s: %s %s", code, runner.calls, d.ProviderState, &out, &diag)
+		}
+		for i := 0; i < 3; i++ {
+			d = nextWake()
+			if code := wake(d); code != 0 || runner.calls != 2 || d.ProviderState != providerAuthRequired || d.Phase != "collected" {
+				t.Fatalf("blocked wake: code=%d calls=%d state=%s phase=%s", code, runner.calls, d.ProviderState, d.Phase)
+			}
+		}
+		if err := os.WriteFile(auth, []byte("replacement fixture metadata"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runner.fail = nil
+		d = nextWake()
+		if code := wake(d); code != 0 || runner.calls != 3 || d.ProviderState != "responded" || d.Published != 1 {
+			t.Fatalf("post-login wake: code=%d calls=%d state=%s published=%d: %s %s", code, runner.calls, d.ProviderState, d.Published, &out, &diag)
+		}
+		if code := wake(nextWake()); code != 0 || runner.calls != 3 {
+			t.Fatalf("settled wake: code=%d calls=%d", code, runner.calls)
+		}
+		if calendar, err = os.ReadFile(filepath.Join(bridge, clockolitime.CalendarFile)); err != nil || !bytes.Contains(calendar, []byte(`"tokens":20`)) {
+			t.Fatalf("recovery lost established resources: %v %s", err, calendar)
+		}
+		return
 	}
 	failing := &inertStrategyRunner{fail: errors.New("inert provider failure")}
 	out.Reset()
