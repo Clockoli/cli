@@ -95,6 +95,16 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		return nil
 	}
 	summary.New, summary.Reviewed, summary.Reused, summary.Deferred = selection.New, selection.Reviewed, selection.Reused, selection.Deferred
+	if len(selection.Excluded) != 0 {
+		if err := check(); err != nil {
+			return summary, err
+		}
+		published, err := strategyWithdrawGeneratedTurns(ctx, store, scope, model, selection.Excluded)
+		if err != nil {
+			return summary, err
+		}
+		summary.Published += published
+	}
 	if len(selection.Selected) == 0 && len(selection.RetryIDs) == 0 && len(selection.Repair) == 0 {
 		return summary, nil
 	}
@@ -170,8 +180,15 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		summary.Published += count
 	}
 	for evidence := range selection.Selected {
-		result, found, e := strategyRecoverCase(root, evidence, selection.ContextIDs[evidence], model, cache)
+		result, found, e := strategyRecoverCase(root, evidence, selection.attemptID(evidence), model, cache)
+		if !found && e == nil && selection.ReviewAttempts[evidence] != "" {
+			// Upgrades may find a receipt written under the original exact identity.
+			result, found, e = strategyRecoverCase(root, evidence, selection.ContextIDs[evidence], model, cache)
+		}
 		switch {
+		case found && e == nil && result.CaseContext != selection.ContextIDs[evidence]:
+			// Packet-local aliases cannot be applied to a different catalog.
+			summary.Deferred++
 		case found && e != nil:
 			summary.Deferred++
 		case found && result.Owner == d.TechnicalFailure && hasVerifiedSemanticCase(selection.Prior[evidence]):
@@ -268,8 +285,23 @@ func strategyExecuteSelection(ctx context.Context, store *activitystore.Store, s
 		if e := check(); e != nil {
 			return summary, e
 		}
+		before := counted.calls
 		fresh, e := strategyRunPacket(ctx, counted, model, root, packet, plan.Events, selection)
 		summary.Calls = counted.calls
+		if counted.calls > before {
+			// Failed reviews keep the prior decision active and reset the
+			// cooldown. Successful receipts can still publish after a restart.
+			for _, session := range packet.Sessions {
+				for _, turn := range session.Evaluate {
+					evidence := plan.Events[turn.ID].Evidence
+					if selection.ReviewAttempts[evidence] != "" && (e != nil || fresh[evidence].Owner == d.TechnicalFailure) {
+						if err := store.RecordReconciliationReviewAttempt(ctx, scope, evidence, model, selection.Versions[evidence], selection.ReviewedMS); err != nil {
+							return summary, err
+						}
+					}
+				}
+			}
+		}
 		if e != nil {
 			invocationErr = e
 			break // A provider failure does not justify another call this wake.

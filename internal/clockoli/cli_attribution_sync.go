@@ -245,6 +245,9 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		// Collection-only wakes must not repeat a previous pass's charges.
 		d.Cases, d.Published, d.Withheld = 0, 0, 0
 		d.Calls, d.Deferred, d.Groups = new(int), nil, nil
+		if d.interval > 0 {
+			d.SemanticIntervalMS = d.interval.Milliseconds()
+		}
 		if matchNow {
 			d.ScheduledMatch = d.Started
 		}

@@ -57,7 +57,7 @@ func PrepareIncremental(events []Event, records []Record, selected map[string]bo
 	var order []key
 	seen := map[string]bool{}
 	for _, e := range events {
-		if e.At >= asOf {
+		if e.At >= asOf || e.Excluded {
 			continue
 		}
 		if e.Evidence == "" || e.Root == "" || seen[e.Evidence] {
@@ -69,7 +69,7 @@ func PrepareIncremental(events []Event, records []Record, selected map[string]bo
 			order = append(order, k)
 		}
 		bySession[k] = append(bySession[k], e)
-		if selected[e.Evidence] {
+		if selected[e.Evidence] && !e.ContextOnly {
 			if _, ok := first[k]; !ok {
 				first[k] = e.At
 			}
@@ -94,7 +94,7 @@ func PrepareIncremental(events []Event, records []Record, selected map[string]bo
 			}
 		}
 		for _, e := range bySession[k] {
-			if !selected[e.Evidence] {
+			if !selected[e.Evidence] || e.ContextOnly {
 				flush()
 			} else {
 				if current == nil {

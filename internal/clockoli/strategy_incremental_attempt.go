@@ -114,7 +114,7 @@ func strategyRecoverCase(root, evidence, attemptID, model string, cache map[stri
 		return out, true, cached.err
 	}
 	out, ok = cached.results[evidence]
-	if !ok || attemptID != out.AttemptID {
+	if !ok || (attemptID != out.AttemptID && attemptID != out.CaseContext) {
 		return strategyIncrementalResult{}, true, errors.New("native case absent from semantic attempt")
 	}
 	out.StartedMS = marker.StartedMS
@@ -280,11 +280,19 @@ func strategyRunPacket(ctx context.Context, runner ap.StructuredRunner, model, r
 	}
 	markerRaw, _ := json.Marshal(marker)
 	for _, c := range cases {
-		path := filepath.Join(base, c.Context+".json")
-		if err := strategyWriteOnce(path, markerRaw); err != nil {
-			return nil, errors.New("semantic case already attempted")
+		identities := []string{c.Context}
+		if selection.ReviewAttempts[c.Evidence] != "" {
+			// Keep the exact receipt address used for published-decision
+			// repair, alongside the stable reservation for this review.
+			identities = append(identities, c.CaseContext)
 		}
-		reserved = append(reserved, path)
+		for _, identity := range identities {
+			path := filepath.Join(base, identity+".json")
+			if err := strategyWriteOnce(path, markerRaw); err != nil {
+				return nil, errors.New("semantic case already attempted")
+			}
+			reserved = append(reserved, path)
+		}
 	}
 	if err := strategyWriteOnce(filepath.Join(dir, "submitted"), []byte("1\n")); err != nil {
 		return nil, err

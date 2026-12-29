@@ -13,12 +13,16 @@ import (
 
 type strategyCaseSelection struct {
 	Selected                        map[string]bool
+	Excluded                        map[string]d.Event
+	ReviewDigests                   map[string]string
+	ReviewedMS                      int64
 	ReviewAnchor                    map[string]d.Event
 	ContextIDs                      map[string]string
 	InstructionDigests              map[string]string
 	Versions                        map[string]int64
 	Prior                           map[string]activitystore.ReconciliationCaseSnapshot
 	RetryIDs                        map[string]string
+	ReviewAttempts                  map[string]string
 	Repair                          map[string]bool
 	New, Reviewed, Deferred, Reused int
 	packetLimit                     int
@@ -34,6 +38,9 @@ type strategySelectionOptions struct {
 func (s strategyCaseSelection) attemptID(evidence string) string {
 	if retry := s.RetryIDs[evidence]; retry != "" {
 		return retry
+	}
+	if review := s.ReviewAttempts[evidence]; review != "" {
+		return review
 	}
 	return s.ContextIDs[evidence]
 }
@@ -58,6 +65,17 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		}
 	}
 	phrases := strategyReviewPhrases(records, taskIDs, activeKeys, asOf)
+	taskDescriptions := map[string][]string{}
+	for _, r := range records {
+		if r.Known <= asOf && r.Start < asOf && r.End > windowStart && activeKeys[r.Key] {
+			task := taskIDs[r.Key]
+			if task != "" {
+				description, _ := json.Marshal([]string{task, r.Title, r.Description})
+				taskDescriptions[task] = append(taskDescriptions[task], string(description))
+			}
+		}
+	}
+
 	events = append([]d.Event(nil), events...)
 	sort.SliceStable(events, func(i, j int) bool {
 		a, b := events[i], events[j]
@@ -76,12 +94,15 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		return a.Evidence < b.Evidence
 	})
 	out.Selected = map[string]bool{}
+	out.Excluded = map[string]d.Event{}
+	out.ReviewDigests = map[string]string{}
 	out.ReviewAnchor = map[string]d.Event{}
 	out.ContextIDs = map[string]string{}
 	out.InstructionDigests = map[string]string{}
 	out.Versions = map[string]int64{}
 	out.Prior = map[string]activitystore.ReconciliationCaseSnapshot{}
 	out.RetryIDs = map[string]string{}
+	out.ReviewAttempts = map[string]string{}
 	out.Repair = map[string]bool{}
 	var policy strategySelectionOptions
 	if len(options) != 0 {
@@ -92,6 +113,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		reviewAt = policy.now
 		out.retryAsOf = reviewAt
 	}
+	out.ReviewedMS = reviewAt
 	type session struct{ agent, root string }
 	history := map[session][]d.Event{}
 	reviewHistory := map[session]strategyReviewAnchor{}
@@ -105,16 +127,53 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 		}
 		seen[e.Evidence] = true
 		k := session{e.Agent, e.Root}
+		if e.Excluded {
+			if e.ContextOnly || (policy.observations != nil && !policy.observations[e.Evidence]) {
+				continue
+			}
+			active, hasActive, err := store.ReadReconciliationActiveEngine(ctx, scope, e.Evidence)
+			if err != nil {
+				return out, err
+			}
+			if !hasActive {
+				continue
+			}
+			current, found, err := store.ReadReconciliationCaseSnapshot(ctx, scope, e.Evidence, active.Algorithm, active.Model, active.Prompt)
+			if err != nil {
+				return out, err
+			}
+			if found && !current.Retired && (current.State == "assigned" || current.State == "legacy_unknown") {
+				out.Excluded[e.Evidence] = e
+			}
+			continue
+		}
 		anchor := reviewHistory[k]
 		relevant := anchor.observe(e, phrases, depth)
 		reviewHistory[k] = anchor
 		instructionID := store.ScopedID("strategy-d-instruction-v1", e.Text)
-		parts := []string{scope, e.Evidence, instructionID, catalogID, model, "session-d"}
+		parts := []string{scope, e.Evidence, instructionID, model, "session-d"}
 		parts = append(parts, e.Titles...)
 		for _, prior := range history[k] {
 			parts = append(parts, prior.Evidence, fmt.Sprint(prior.At), prior.Text)
 		}
-		contextID := store.ScopedID("strategy-d-case-v1", parts...)
+		// Keep the exact receipt identity compatible with existing packets.
+		receiptParts := append([]string{scope, e.Evidence, instructionID, catalogID, model, "session-d"}, parts[5:]...)
+		contextID := store.ScopedID("strategy-d-case-v1", receiptParts...)
+		// Review identity covers actual prior turns and relevant task content.
+		// Timer movement and duplicate intervals cannot change it.
+		var descriptions []string
+		for task := range relevant {
+			descriptions = append(descriptions, taskDescriptions[task]...)
+		}
+		sort.Strings(descriptions)
+		parts = append(parts, "--relevant-tasks--")
+		for i, description := range descriptions {
+			if i == 0 || description != descriptions[i-1] {
+				parts = append(parts, description)
+			}
+		}
+		reviewDigest := store.ScopedID("strategy-d-review-v1", parts...)
+		out.ReviewDigests[e.Evidence] = reviewDigest
 		out.ContextIDs[e.Evidence] = contextID
 		out.InstructionDigests[e.Evidence] = instructionID
 		if depth > 0 {
@@ -123,7 +182,7 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 				history[k] = history[k][len(history[k])-int(depth):]
 			}
 		}
-		if policy.observations != nil && !policy.observations[e.Evidence] {
+		if e.ContextOnly || policy.observations != nil && !policy.observations[e.Evidence] {
 			continue
 		}
 		prior, found, err := store.ReadReconciliationCaseSnapshot(ctx, scope, e.Evidence, "strategy-d", model, "session-d")
@@ -161,28 +220,53 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 			// Evidence revisions and missing decision rows are handled above.
 			out.Reused++
 		case prior.State == d.TechnicalFailure:
-			// A receipt, rather than elapsed time alone, is needed to retry.
+			if prior.ContextID == prior.PacketContextID {
+				// A locally withheld case has no provider receipt. Revalidate old
+				// cases once when the local validation policy has changed.
+				if prior.LocalDisposition == "" && !e.Unsafe {
+					out.Selected[e.Evidence] = true
+					out.Reviewed++
+				} else {
+					out.Reused++
+				}
+				continue
+			}
 			out.RetryIDs[e.Evidence] = store.ScopedID("strategy-d-technical-retry-v1", scope, model, e.Evidence, instructionID)
 		case prior.ContextID == contextID:
 			out.Reused++
 		default:
-			due := reviewAt-e.At >= reviewDelayMS
-			if prior.State == "unrelated" && len(activeTasks) > 0 {
+			equivalent := prior.ReviewDigest == "" || prior.ReviewDigest == reviewDigest
+			lastReview := prior.ReviewedMS
+			switch prior.State {
+			case "awaiting_task":
+				// No classification was attempted with the empty catalog.
+				if len(activeKeys) == 0 {
+					out.Reused++
+					continue
+				}
+				equivalent = false
+				if lastReview == 0 {
+					lastReview = e.At
+				}
+			case "assigned":
+				// The explicit import/match path retains its existing review
+				// behavior. Background matching preserves assigned cases above.
+				equivalent = false
+				if lastReview == 0 {
+					lastReview = e.At
+				}
+			}
+			due := !equivalent && lastReview > 0 && reviewAt-lastReview >= reviewDelayMS
+			if (prior.State == "unrelated" || prior.State == "unresolved") && len(relevant) > 0 && len(activeTasks) > 0 {
 				previous, err := store.ReconciliationCaseCandidates(ctx, scope, e.Evidence, "strategy-d", model, "session-d", prior.Version)
 				if err != nil {
 					return out, err
 				}
-				added, plausible := false, false
+				plausible := false
 				for task := range activeTasks {
 					if !previous[task] {
-						added = true
 						plausible = plausible || relevant[task]
 					}
-				}
-				if added && !plausible {
-					// A wider catalog alone must not resubmit unrelated work.
-					out.Reused++
-					continue
 				}
 				if plausible && anchor.event.Evidence != e.Evidence && anchor.event.Evidence != "" {
 					out.ReviewAnchor[e.Evidence] = anchor.event
@@ -190,10 +274,15 @@ func strategySelectCases(ctx context.Context, store *activitystore.Store, scope,
 				due = due || plausible
 			}
 			if due {
+				if prior.State == "unrelated" || prior.State == "unresolved" {
+					out.ReviewAttempts[e.Evidence] = store.ScopedID("strategy-d-review-attempt-v1", scope, model, e.Evidence, reviewDigest, fmt.Sprint(prior.Version))
+				}
 				out.Selected[e.Evidence] = true
 				out.Reviewed++
-			} else {
+			} else if !equivalent {
 				out.Deferred++
+			} else {
+				out.Reused++
 			}
 		}
 	}

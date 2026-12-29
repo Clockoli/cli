@@ -40,6 +40,7 @@ type Event struct {
 	Text                           string `json:"-"`
 	At, Ordinal                    int64
 	Supplemental                   bool
+	ContextOnly, Excluded          bool
 	Unsafe                         bool     `json:"-"`
 	Titles                         []string `json:"-"`
 }

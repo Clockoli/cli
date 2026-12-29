@@ -1073,3 +1073,37 @@ func TestEnrichStoredClaudeThinkingOnce(t *testing.T) {
 		t.Fatal(err, n, o, r)
 	}
 }
+
+func TestNativeCollectionProgressAcrossBoundedWakes(t *testing.T) {
+	s, _, src := fixture(t)
+	ctx := context.Background()
+	source, err := s.SourceID(src.Harness, src.Type, src.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := make([]string, 20008)
+	lines[0] = meta
+	for i := 1; i < len(lines); i++ {
+		lines[i] = started
+	}
+	appendLines(t, src.Path, lines...)
+	var previous int64
+	for wake := 0; wake < 3; wake++ {
+		out, err := Collect(ctx, s, src)
+		cursor, found, cursorErr := s.Cursor(ctx, source)
+		if cursorErr != nil || !found || cursor.Offset <= previous || out.AdvancedBytes != cursor.Offset-previous {
+			t.Fatalf("wake %d: cursor %+v outcome %+v error %v", wake, cursor, out, cursorErr)
+		}
+		if wake < 2 && (!errors.Is(err, ai.ErrClockoliJSONLBudget) || out.UnreadBytes <= 0 || cursor.Status != "complete") {
+			t.Fatalf("wake %d: bounded progress unavailable: %+v %v", wake, out, err)
+		}
+		if wake == 2 && (err != nil || out.Status != "complete" || out.UnreadBytes != 0) {
+			t.Fatalf("EOF: %+v %v", out, err)
+		}
+		previous = cursor.Offset
+	}
+	before := summary(t, s)
+	if out, err := Collect(ctx, s, src); err != nil || out.Observations != 0 || out.AdvancedBytes != 0 || summary(t, s).Observations != before.Observations {
+		t.Fatalf("EOF replay: %+v %v", out, err)
+	}
+}

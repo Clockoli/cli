@@ -135,6 +135,10 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 			SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: revision, SemanticState: state,
 			Activate: state == "assigned" || state == "unrelated",
 		}
+		set.ReviewDigest, set.ReviewedMS = selection.ReviewDigests[e.Evidence], selection.ReviewedMS
+		if withheld[q] {
+			set.LocalDisposition = "validation_v2"
+		}
 		if set.Activate {
 			if active, found, e := store.ReadReconciliationActiveEngine(ctx, scope, e.Evidence); e != nil {
 				return 0, e
@@ -171,4 +175,50 @@ func strategyPublishIncremental(ctx context.Context, store *activitystore.Store,
 		return 0, err
 	}
 	return published, nil
+}
+
+// Supersede only a previously published generated IDE prompt. An empty
+// unrelated envelope withdraws its automatic links through ordinary Git
+// reconciliation, while the local disposition records why it is excluded.
+func strategyWithdrawGeneratedTurns(ctx context.Context, store *activitystore.Store, scope, model string, excluded map[string]d.Event) (int, error) {
+	revision, valid, err := store.TimeScopeRevision(ctx, scope)
+	if err != nil || !valid {
+		return 0, activitystore.ErrConflict
+	}
+	sets := make([]activitystore.ReconciliationCandidateSet, 0, len(excluded))
+	for evidence, event := range excluded {
+		protected, err := store.ReconciliationManualProtected(ctx, scope, evidence)
+		if err != nil {
+			return 0, err
+		}
+		if protected {
+			continue
+		}
+		ob, found, err := store.ReconciliationObservationByID(ctx, evidence)
+		if err != nil || !found || ob.Role != "user" || ob.TimestampMS != event.At {
+			return 0, activitystore.ErrConflict
+		}
+		active, found, err := store.ReadReconciliationActiveEngine(ctx, scope, evidence)
+		if err != nil || !found {
+			return 0, activitystore.ErrConflict
+		}
+		set := activitystore.ReconciliationCandidateSet{
+			ScopeID: scope, EvidenceID: evidence, AlgorithmVersion: "strategy-d", ModelID: model, PromptVersion: "session-d",
+			SourceID: ob.SourceID, SourceCursor: ob.SourceCursor, ScopeRevision: revision, SemanticState: "unrelated",
+			LocalDisposition: "excluded_ide", Activate: true,
+			ActiveFromAlgorithm: active.Algorithm, ActiveFromModel: active.Model, ActiveFromPrompt: active.Prompt,
+		}
+		set.ExpectedVersion, err = store.ReconciliationCandidateSetVersion(ctx, set)
+		if err != nil {
+			return 0, err
+		}
+		set.ContextID = store.ScopedID("strategy-d-excluded-ide-v1", scope, evidence, model)
+		set.CaseContextID = set.ContextID
+		set.CandidateSetID = store.ScopedID("strategy-d-incremental-set-v1", scope, evidence, set.ContextID)
+		sets = append(sets, set)
+	}
+	if len(sets) == 0 {
+		return 0, nil
+	}
+	return store.PublishReconciliationCandidateSetsPreservingManual(ctx, sets)
 }

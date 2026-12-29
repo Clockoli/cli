@@ -18,10 +18,11 @@ import (
 // Outcome is safe to show to users: it contains no source identity or content.
 // Counts are committed row events, not exact deduplicated token or time totals.
 type Outcome struct {
-	Status       string `json:"status"` // complete, partial, unavailable
-	ErrorCode    string `json:"error_code,omitempty"`
-	Observations int    `json:"observations"`
-	UsageEvents  int    `json:"usage_events"`
+	AdvancedBytes, UnreadBytes int64  `json:"-"`
+	Status                     string `json:"status"` // complete, partial, unavailable
+	ErrorCode                  string `json:"error_code,omitempty"`
+	Observations               int    `json:"observations"`
+	UsageEvents                int    `json:"usage_events"`
 }
 
 type sourceReader func(context.Context, ai.LocalActivitySource, ai.ClockoliJSONLCursor) (ai.LocalActivityRead, error)
@@ -423,7 +424,12 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if e != nil {
 			return Outcome{Status: "unavailable", ErrorCode: "io"}, e
 		}
-		return Outcome{Status: status, ErrorCode: code, Observations: len(batch.Observations), UsageEvents: len(batch.Usage)}, readErr
+		out := Outcome{Status: status, ErrorCode: code, Observations: len(batch.Observations), UsageEvents: len(batch.Usage)}
+		if batch.Source.Status == "complete" {
+			out.AdvancedBytes = max(0, next.Offset-previous.Offset)
+			out.UnreadBytes = max(0, next.SourceSize-next.Offset)
+		}
+		return out, readErr
 	}
 	return Outcome{Status: "unavailable", ErrorCode: "unknown"}, activitystore.ErrConflict
 }

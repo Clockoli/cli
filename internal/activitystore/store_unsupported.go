@@ -174,6 +174,8 @@ type ReconciliationTimeEntry struct {
 	StartMS, EndMS int64  `json:"-"`
 }
 type ReconciliationCandidateSet struct {
+	ReviewDigest, LocalDisposition                                string                   `json:"-"`
+	ReviewedMS                                                    int64                    `json:"-"`
 	ScopeID, EvidenceID, AlgorithmVersion, ModelID, PromptVersion string                   `json:"-"`
 	ExpectedVersion                                               int64                    `json:"-"`
 	CandidateSetID, ContextID, CaseContextID, SourceID            string                   `json:"-"`
@@ -186,13 +188,15 @@ type ReconciliationCandidateSet struct {
 	Decisions                                                     []ReconciliationDecision `json:"-"`
 }
 type ReconciliationCaseSnapshot struct {
-	Version           int64  `json:"-"`
-	ContextID         string `json:"-"`
-	PacketContextID   string `json:"-"`
-	InstructionDigest string `json:"-"`
-	State             string `json:"-"`
-	Retired           bool   `json:"-"`
-	MissingDecisions  bool   `json:"-"`
+	ReviewDigest, LocalDisposition string `json:"-"`
+	ReviewedMS                     int64  `json:"-"`
+	Version                        int64  `json:"-"`
+	ContextID                      string `json:"-"`
+	PacketContextID                string `json:"-"`
+	InstructionDigest              string `json:"-"`
+	State                          string `json:"-"`
+	Retired                        bool   `json:"-"`
+	MissingDecisions               bool   `json:"-"`
 }
 type ReconciliationActiveEngine struct {
 	Algorithm, Model, Prompt string `json:"-"`
@@ -242,6 +246,10 @@ func (*Store) ReconciliationManualProtected(context.Context, string, string) (bo
 func (*Store) ReconciliationCandidateSetVersion(context.Context, ReconciliationCandidateSet) (int64, error) {
 	return 0, errUnsupported
 }
+func (*Store) RecordReconciliationReviewAttempt(context.Context, string, string, string, int64, int64) error {
+	return errUnsupported
+}
+
 func (*Store) ReconciliationCaseCandidates(context.Context, string, string, string, string, string, int64) (map[string]bool, error) {
 	return nil, errUnsupported
 }

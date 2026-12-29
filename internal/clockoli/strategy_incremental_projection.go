@@ -20,7 +20,7 @@ import (
 // already verified by the ordinary collector. It does not create an alternate
 // source identity or accept unmatched user text for inference. Hermes requires
 // its separate compression and steering reconstruction before admission.
-func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, extracted attributionsource.Extraction, inventory map[string]attributionsource.Entry, windowStart, asOf time.Time) ([]d.Event, error) {
+func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, extracted attributionsource.Extraction, inventory map[string]attributionsource.Entry, windowStart, asOf time.Time, collection ...time.Time) ([]d.Event, error) {
 	if !windowStart.Before(asOf) {
 		return nil, errors.New("invalid incremental projection window")
 	}
@@ -33,6 +33,9 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 	}
 	contextStart := windowStart.Add(-72 * time.Hour)
 	r := retrospective{store: store, contextLo: contextStart, start: windowStart, end: asOf, cleanEvaluatedIDs: true}
+	if len(collection) != 0 {
+		r.committedProjection, r.collectionStart = true, collection[0]
+	}
 	for _, seg := range extracted.Segments {
 		entry, ok := inventory[seg.SourceID]
 		source, exists := bySource[seg.SourceID]
@@ -82,7 +85,7 @@ func strategyIncrementalEvents(ctx context.Context, store *activitystore.Store, 
 		if root == "" {
 			return nil, errors.New("native logical session unavailable")
 		}
-		e := d.Event{Agent: seg.Agent, Root: root, Session: root, Evidence: evidence, Source: storedSource, At: stamp.UnixMilli(), Text: seg.NativeText, Titles: nil}
+		e := d.Event{Agent: seg.Agent, Root: root, Session: root, Evidence: evidence, Source: storedSource, At: stamp.UnixMilli(), Text: seg.NativeText, Excluded: seg.Excluded, Titles: nil}
 		if seg.Agent == "codex" || seg.Agent == "claude" {
 			// The verified JSONL byte offset is stable across appends and preserves
 			// native order when several instructions share one timestamp.

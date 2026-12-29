@@ -157,6 +157,7 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 			d.Interactions = counts
 		}
 	}
+	d.NativeDeferred = extra
 	deferred += extra
 	if result.Backlog.Published > 0 && selected["hermes"] && !collectionWindow.Start.IsZero() {
 		parents := reconcilePublishedHistoricalHermes(ctx, root, collectionWindow)

@@ -29,7 +29,7 @@ var ErrConflict = errors.New("activitystore: cursor conflict")
 var ErrUninitialized = errors.New("activitystore: storage uninitialized")
 var ErrUpgradeRequired = errors.New("activitystore: schema upgrade required")
 
-const schemaVersion = 44
+const schemaVersion = 45
 
 type Options struct {
 	ConfigDir string
@@ -1516,6 +1516,27 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, e = tx.ExecContext(ctx, `DELETE FROM native_reasoning_cursors
  WHERE source_id IN (SELECT source_id FROM sources WHERE harness='codex' AND status='complete');
  PRAGMA user_version=44`); e != nil {
+			return e
+		}
+	}
+
+	if v < 45 {
+		for _, column := range []struct{ name, definition string }{
+			{"review_digest", "TEXT NOT NULL DEFAULT ''"},
+			{"local_disposition", "TEXT NOT NULL DEFAULT ''"},
+			{"reviewed_ms", "INTEGER NOT NULL DEFAULT 0"},
+		} {
+			var present bool
+			if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reconciliation_publications') WHERE name=?)", column.name).Scan(&present); e != nil {
+				return e
+			}
+			if !present {
+				if _, e = tx.ExecContext(ctx, "ALTER TABLE reconciliation_publications ADD COLUMN "+column.name+" "+column.definition); e != nil {
+					return e
+				}
+			}
+		}
+		if _, e = tx.ExecContext(ctx, "PRAGMA user_version=45"); e != nil {
 			return e
 		}
 	}

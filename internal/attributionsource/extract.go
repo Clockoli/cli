@@ -28,7 +28,7 @@ type ExtractedSegment struct {
 	NativeText                                               string `json:"-"` // Ephemeral original user content; never persisted by this API.
 	UID                                                      string // Native Hermes message UID when present.
 	Offset                                                   int64  // JSONL byte offset; -1 for SQLite sources.
-	Inherited                                                bool
+	Inherited, Excluded                                      bool
 }
 
 func (ExtractedSegment) MarshalJSON() ([]byte, error) { return nil, errors.New("local evidence") }

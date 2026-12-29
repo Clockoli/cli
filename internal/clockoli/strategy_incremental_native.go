@@ -28,6 +28,10 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 		return nil, nil, deferred, err
 	}
 	projectionStart := windowStart.Add(-72 * time.Hour)
+	var collectionStart time.Time
+	if boundary := lifecycleBoundary(root); boundary != "" {
+		collectionStart, _ = time.Parse(time.RFC3339Nano, boundary)
+	}
 	from, to := projectionStart.UTC().Format("2006-01-02T15:04:05.000Z"), asOf.UTC().Format("2006-01-02T15:04:05.000Z")
 	mapCtx, cancel := context.WithTimeout(ctx, automaticSourceMapDeadline)
 	defer cancel()
@@ -99,7 +103,7 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 			deferred++
 			continue
 		}
-		more, e := strategyIncrementalEvents(ctx, store, extracted, one, windowStart, asOf)
+		more, e := strategyIncrementalEvents(ctx, store, extracted, one, windowStart, asOf, collectionStart)
 		if e != nil {
 			delete(verified, id)
 			deferred++
@@ -122,7 +126,7 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 			if e != nil || (len(only) != 0 && !only[0][id]) {
 				continue
 			}
-			more, input, e := strategyOpenCodeNative(openCodeCtx, store, source.Path, id, windowStart, projectionStart, asOf)
+			more, input, e := strategyOpenCodeNative(openCodeCtx, store, source.Path, id, windowStart, projectionStart, asOf, collectionStart)
 			if e != nil {
 				deferred++
 				continue
@@ -155,7 +159,7 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 				continue
 			}
 			for _, batch := range batches {
-				more, e := strategyIncrementalEvents(hermesCtx, store, attributionsource.Extraction{}, batch, windowStart, asOf)
+				more, e := strategyIncrementalEvents(hermesCtx, store, attributionsource.Extraction{}, batch, windowStart, asOf, collectionStart)
 				if e != nil {
 					// The inventory packs independent lineages together.
 					// An incomplete join must not discard all of its siblings.
@@ -170,7 +174,7 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 							break
 						}
 						one := map[string]attributionsource.Entry{key: batch[key]}
-						projected, err := strategyIncrementalEvents(hermesCtx, store, attributionsource.Extraction{}, one, windowStart, asOf)
+						projected, err := strategyIncrementalEvents(hermesCtx, store, attributionsource.Extraction{}, one, windowStart, asOf, collectionStart)
 						if err != nil {
 							deferred++
 							continue
@@ -209,7 +213,7 @@ func strategyAutomaticNative(ctx context.Context, store *activitystore.Store, ro
 	return accepted, verified, deferred + len(conflicting), nil
 }
 
-func strategyOpenCodeNative(ctx context.Context, store *activitystore.Store, path, id string, start, contextStart, end time.Time) ([]d.Event, committedMatchingInput, error) {
+func strategyOpenCodeNative(ctx context.Context, store *activitystore.Store, path, id string, start, contextStart, end time.Time, collection ...time.Time) ([]d.Event, committedMatchingInput, error) {
 	cursor, found, err := store.Cursor(ctx, id)
 	if err != nil || !found || cursor.Status != "complete" {
 		return nil, committedMatchingInput{}, changedMatchingSource{id}
@@ -219,6 +223,9 @@ func strategyOpenCodeNative(ctx context.Context, store *activitystore.Store, pat
 		return nil, committedMatchingInput{}, err
 	}
 	result := retrospective{store: store, contextLo: contextStart, start: start, end: end, cleanEvaluatedIDs: true}
+	if len(collection) != 0 {
+		result.committedProjection, result.collectionStart = true, collection[0]
+	}
 	for _, user := range snapshot.Users {
 		at, err := time.Parse(time.RFC3339Nano, user.Timestamp)
 		if err != nil {

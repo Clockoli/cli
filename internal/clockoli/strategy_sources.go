@@ -30,6 +30,8 @@ type retrospective struct {
 	rawHermesPreperiod        bool
 	store                     *activitystore.Store
 	lo, contextLo, start, end time.Time
+	collectionStart           time.Time
+	committedProjection       bool
 	sources                   []ai.LocalActivitySource
 	events                    []d.Event
 	scope, out, in            string
@@ -48,12 +50,27 @@ func (r *retrospective) add(ctx context.Context, e d.Event, steer bool) error {
 	if e.At < r.contextStart().UnixMilli() || e.At >= r.end.UnixMilli() {
 		return nil
 	}
-	ob, ok, err := r.store.ReconciliationObservationByID(ctx, e.Evidence)
-	if err != nil {
-		return err
+	if r.committedProjection && !r.collectionStart.IsZero() && e.At < r.collectionStart.UnixMilli() {
+		// Earlier committed native text is context. It cannot become a ledger case.
+		e.ContextOnly = true
+		if e.Excluded {
+			return nil
+		}
+	} else {
+		ob, ok, err := r.store.ReconciliationObservationByID(ctx, e.Evidence)
+		if err != nil {
+			return err
+		}
+		if !ok || ob.Role != "user" || ob.TimestampMS != e.At {
+			if r.committedProjection {
+				return nil // Omit only the observation without verified ownership.
+			}
+			return fmt.Errorf("%s native observation mismatch at %d", e.Agent, e.Ordinal)
+		}
 	}
-	if !ok || ob.Role != "user" || ob.TimestampMS != e.At {
-		return fmt.Errorf("%s native observation mismatch at %d", e.Agent, e.Ordinal)
+	if e.Excluded {
+		r.events = append(r.events, e)
+		return nil
 	}
 	raw := ""
 	if e.Agent == "hermes" {
@@ -63,13 +80,14 @@ func (r *retrospective) add(ctx context.Context, e d.Event, steer bool) error {
 		e.Text = d.Normalize(d.Clean(e.Text), e.Agent, "")
 	} else {
 		if !steer {
-			e.Text, err = attributioncorpus.ProjectInstruction(e.Text)
+			projected, err := attributioncorpus.ProjectInstruction(e.Text)
 			if err != nil {
 				e.Text = "[local sanitization failed]"
 				e.Unsafe = true
 				r.events = append(r.events, e)
 				return nil
 			}
+			e.Text = projected
 		}
 		if e.Text == "" || e.Agent == "codex" && d.Wrapper(e.Text) {
 			return nil

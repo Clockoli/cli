@@ -42,10 +42,20 @@ func (i codexInvocation) exclusion(text string, requests []request) string {
 	if i.automated || (i.exec && strings.HasPrefix(text, attributionprovider.BatchPreamble)) {
 		return "excluded_clockoli_invocation"
 	}
-	if i.ide && len(requests) == 2 && strings.HasPrefix(strings.TrimSpace(text), "Write a Git commit message for the supplied changes.") {
-		preface, _ := requests[0].text.(string)
-		if strings.HasPrefix(strings.TrimSpace(preface), "# AGENTS.md instructions") {
-			return "excluded_ide_commit_template"
+	if i.ide {
+		text = strings.TrimSpace(text)
+		if strings.HasPrefix(text, "context: renderer=air.sessionNotes.") {
+			return "excluded_ide_context"
+		}
+		if strings.HasPrefix(text, "Write a Git commit message for the supplied changes.") {
+			for _, r := range requests {
+				preface, _ := r.text.(string)
+				preface = strings.TrimSpace(preface)
+				if strings.HasPrefix(preface, "# AGENTS.md instructions") ||
+					strings.HasPrefix(preface, "<environment_context>") && strings.HasSuffix(preface, "</environment_context>") {
+					return "excluded_ide_commit_template"
+				}
+			}
 		}
 	}
 	return ""

@@ -466,6 +466,11 @@ func (b *builder) jsonl(ctx context.Context, sid string, entry Entry) error {
 			text, _ := r.text.(string)
 			if reason := invocation.exclusion(text, requests); reason != "" {
 				b.result.Counts[reason]++
+				if b.tx == nil && entry.Prefix != nil && (reason == "excluded_ide_commit_template" || reason == "excluded_ide_context") {
+					// A coordinate can revoke a historical human-turn decision.
+					// The generated instruction never enters the semantic corpus.
+					b.extractedSegments = append(b.extractedSegments, ExtractedSegment{SourceID: sid, Agent: entry.Agent, Offset: r.offset, Timestamp: r.stamp, Excluded: true})
+				}
 				continue
 			}
 		}

@@ -19,11 +19,12 @@ import (
 )
 
 type lifecycleInteractions struct {
-	Matched    int `json:"matched"`
-	Unrelated  int `json:"unrelated"`
-	Unresolved int `json:"unresolved"`
-	Awaiting   int `json:"awaiting_task"`
-	Technical  int `json:"technical_failure"`
+	Matched       int `json:"matched"`
+	Unrelated     int `json:"unrelated"`
+	Unresolved    int `json:"unresolved"`
+	Awaiting      int `json:"awaiting_task"`
+	Technical     int `json:"technical_failure"`
+	LocalRejected int `json:"local_rejected,omitempty"`
 }
 
 // Capture one aggregate for the verified scope and classifier revision of the
@@ -41,13 +42,14 @@ func readLifecycleInteractions(root, scope, model string) *lifecycleInteractions
 	var c lifecycleInteractions
 	err = db.QueryRowContext(ctx, `SELECT
 		count(CASE WHEN semantic_state='assigned' THEN 1 END),
-		count(CASE WHEN semantic_state='unrelated' THEN 1 END),
+		count(CASE WHEN semantic_state='unrelated' AND local_disposition='' THEN 1 END),
 		count(CASE WHEN semantic_state='unresolved' THEN 1 END),
 		count(CASE WHEN semantic_state='awaiting_task' THEN 1 END),
-		count(CASE WHEN semantic_state='technical_failure' THEN 1 END)
+		count(CASE WHEN semantic_state='technical_failure' AND case_context_id!=context_id THEN 1 END),
+ count(CASE WHEN semantic_state='technical_failure' AND case_context_id=context_id THEN 1 END)
 		FROM reconciliation_publications WHERE scope_id=? AND algorithm_version='strategy-d'
 		AND prompt_version='session-d' AND model_id=? AND retired=0`,
-		scope, model).Scan(&c.Matched, &c.Unrelated, &c.Unresolved, &c.Awaiting, &c.Technical)
+		scope, model).Scan(&c.Matched, &c.Unrelated, &c.Unresolved, &c.Awaiting, &c.Technical, &c.LocalRejected)
 	if err != nil {
 		return nil
 	}
@@ -146,17 +148,37 @@ func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInf
 		active = d.Finished == 0 || d.Publishing
 	}
 	service, tone := "Stopped", terminalui.Muted
+	lastWake := max(d.Started, d.Finished)
+	stale := sched.loaded && !active && sched.interval > 0 && lastWake > 0 &&
+		now.Sub(time.UnixMilli(lastWake)) > 3*sched.interval
+	limited, advancing := false, false
+	for _, source := range d.Sources {
+		limited = limited || source.ErrorCode == "budget"
+		advancing = advancing || source.ErrorCode == "budget" && source.AdvancedBytes > 0
+	}
+	blocked := d.Backlog.Reason == "historical_sources_not_ready" && d.Backlog.Published == 0 ||
+		d.Backlog.Reason == "pending_inventory_failed"
+	reviewedBlocked := d.Interactions != nil && d.Interactions.LocalRejected > 0
+	processingComplete := !limited && !d.Partial && d.Matching > 0 && d.Collection > 0 &&
+		d.Backlog.Recent+d.Backlog.Historical == 0 && p.PendingKnown && p.Pending == 0 && p.LastError == ""
+
 	switch {
 	case mode == "stopped" && sched.loaded:
 		service, tone = "Stopping", terminalui.Active
 	case !sched.loaded && mode == "running":
 		service, tone = "Action required", terminalui.Failure
+	case stale:
+		service, tone = "Scheduler stale", terminalui.Failure
 	case sched.loaded && !active && (d.ProviderState == "unavailable" || sched.failed && !d.Retry):
 		service, tone = "Action required", terminalui.Failure
 	case sched.loaded && d.Started == 0:
 		service, tone = "Starting", terminalui.Active
 	case sched.loaded && !active && (d.Retry || d.ProviderState == "failed" || p.LastError != "" || git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable"):
 		service, tone = "Retry pending", terminalui.Active
+	case sched.loaded && !active && (blocked || reviewedBlocked):
+		service, tone = "Processing blocked", terminalui.Active
+	case sched.loaded && !active && processingComplete:
+		service, tone = "Up to date", terminalui.Success
 	case sched.loaded:
 		service, tone = "Running", terminalui.Success
 	}
@@ -195,19 +217,55 @@ func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInf
 		ui.Field("Published", fmt.Sprintf("%d records on Git", *d.RemoteRecords))
 	}
 	if waiting := d.Backlog.Recent + d.Backlog.Historical; waiting > 0 {
-		ui.Field("Pending review", fmt.Sprintf("%d observations awaiting a decision or verification", waiting))
+		ui.Field("Unverified inventory", fmt.Sprintf("%d observation rows, including technical events", waiting))
 	}
 	for _, source := range d.Sources {
 		if source.State == "partial" {
 			why := "collection is incomplete"
 			if source.ErrorCode == "budget" {
 				why = "collection limit reached. More history can be read on a later cycle"
+				if source.AdvancedBytes > 0 {
+					why = fmt.Sprintf("collection limit reached · %.1f MiB advanced", float64(source.AdvancedBytes)/(1<<20))
+					if source.UnreadBytes > 0 {
+						why += fmt.Sprintf(" · %.1f MiB unread in scanned journals", float64(source.UnreadBytes)/(1<<20))
+					}
+				}
 			} else if source.ErrorCode != "" {
 				why += " (" + strings.ReplaceAll(source.ErrorCode, "_", " ") + ")"
 			}
 			ui.Note(terminalui.Active, source.Harness+": "+why)
 		} else if source.ErrorCode != "" {
 			ui.Note(terminalui.Active, source.Harness+": "+strings.ReplaceAll(source.ErrorCode, "_", " "))
+		}
+	}
+	if sched.loaded && !active {
+		switch {
+		case stale:
+			ui.Note(terminalui.Failure, "No recent scheduler wake. Check the background job before restarting it.")
+		case blocked:
+			ui.Note(terminalui.Active, "Native evidence or task input is unavailable. Clockoli will check again.")
+		case limited && advancing:
+			ui.Field("Collection state", "Reading bounded history · no action needed")
+		case limited:
+			ui.Field("Collection state", "More history remains")
+		}
+		if !stale && sched.interval > 0 && d.Started > 0 {
+			next := time.UnixMilli(d.Started).Add(sched.interval)
+			if next.After(now) {
+				ui.Field("Next collection", "around "+statusTime(next.UnixMilli()))
+			} else {
+				ui.Field("Next collection", "waiting for scheduler")
+			}
+		}
+		if !stale && d.SemanticIntervalMS > 0 && d.matchAnchor() > 0 {
+			due := time.UnixMilli(d.matchAnchor() + d.SemanticIntervalMS)
+			if d.Retry {
+				ui.Field("Next attribution", "automatic retry on a scheduled wake")
+			} else if due.After(now) {
+				ui.Field("Next attribution", "eligible from "+statusTime(due.UnixMilli()))
+			} else {
+				ui.Field("Next attribution", "eligible on the next scheduled wake")
+			}
 		}
 	}
 	if !sched.loaded && mode == "running" {
@@ -239,11 +297,17 @@ func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInf
 	if p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 {
 		ui.Note(terminalui.Active, fmt.Sprintf("%d requests need current evidence · %d measurements deferred", p.UnprovenAssignments, p.DeferredMeasurements))
 	}
+	if d.NativeDeferred > 0 {
+		ui.Note(terminalui.Active, fmt.Sprintf("%d native source checks deferred in the last attribution pass", d.NativeDeferred))
+	}
 	if d.Resources.Deferred > 0 {
 		ui.Note(terminalui.Active, fmt.Sprintf("%d native measurements deferred (%s)", d.Resources.Deferred, strings.ReplaceAll(d.Resources.Reason, "_", " ")))
 	}
 	if c := d.Interactions; c != nil && c.Awaiting+c.Unresolved+c.Technical > 0 {
 		ui.Field("Saved for review", fmt.Sprintf("%d unresolved · %d awaiting a task · %d technical failures", c.Unresolved, c.Awaiting, c.Technical))
+	}
+	if c := d.Interactions; c != nil && c.LocalRejected > 0 {
+		ui.Field("Local validation", fmt.Sprintf("%d requests withheld before inference", c.LocalRejected))
 	}
 }
 

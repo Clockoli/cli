@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Clockoli/cli/internal/privatefs"
 )
 
 func TestParseReference(t *testing.T) {
@@ -377,7 +379,7 @@ func TestNonInteractiveSSHDeadline(t *testing.T) {
 func privateTestRoot(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "clockoli")
-	if err := os.Mkdir(path, 0700); err != nil {
+	if err := privatefs.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
 	return path

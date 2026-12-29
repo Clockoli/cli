@@ -20,13 +20,15 @@ import (
 )
 
 type collectionHarness struct {
-	Harness      string `json:"harness"`
-	State        string `json:"state"`
-	ErrorCode    string `json:"error_code,omitempty"`
-	Sources      int    `json:"sources"`
-	Missing      int    `json:"missing"`
-	Observations int    `json:"observations"`
-	UsageEvents  int    `json:"usage_events"`
+	AdvancedBytes int64  `json:"advanced_bytes,omitempty"`
+	UnreadBytes   int64  `json:"unread_bytes,omitempty"`
+	Harness       string `json:"harness"`
+	State         string `json:"state"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	Sources       int    `json:"sources"`
+	Missing       int    `json:"missing"`
+	Observations  int    `json:"observations"`
+	UsageEvents   int    `json:"usage_events"`
 }
 
 // State describes this invocation's selected harnesses; Summary describes all
@@ -270,6 +272,8 @@ func collectPass(args []string, stdout, stderr io.Writer, configured **genericPa
 					collectedCodex[codexID] = true
 				}
 			}
+			item.AdvancedBytes += out.AdvancedBytes
+			item.UnreadBytes += out.UnreadBytes
 			item.Observations += out.Observations
 			item.UsageEvents += out.UsageEvents
 			if readErr != nil || out.Status != "complete" {

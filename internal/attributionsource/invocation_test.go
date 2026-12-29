@@ -70,3 +70,20 @@ func TestBoundedCodexInvocationProvenance(t *testing.T) {
 		t.Fatal(result.Counts)
 	}
 }
+
+func TestIDEContextAndCommitTemplatesRequireNativeProvenance(t *testing.T) {
+	texts := []string{"<environment_context>\n<cwd>/work/project</cwd>\n</environment_context>", "Write a Git commit message for the supplied changes.\nExample diff", "context: renderer=air.sessionNotes. Example host event", "Make the release reproducible"}
+	for _, tc := range []struct {
+		source, origin, thread string
+		generated              bool
+	}{
+		{"vscode", "air-plugin:phpstorm", "", true},
+		{"vscode", "air-plugin:phpstorm", "user", false},
+		{"vscode", "Codex Desktop", "user", false},
+	} {
+		got := InvocationMask([]map[string]any{{"source": tc.source, "originator": tc.origin, "thread_source": tc.thread}}, texts)
+		if got[0] || got[1] != tc.generated || got[2] != tc.generated || got[3] {
+			t.Fatalf("invocation mask: %+v %+v", tc, got)
+		}
+	}
+}

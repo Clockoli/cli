@@ -86,8 +86,8 @@ func TestLifecycleProgressReadsOnlySelectedLedgerDecisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`CREATE TABLE reconciliation_publications(scope_id,model_id,algorithm_version,prompt_version,semantic_state,retired);
-	INSERT INTO reconciliation_publications VALUES
+	_, err = db.Exec(`CREATE TABLE reconciliation_publications(scope_id,model_id,algorithm_version,prompt_version,semantic_state,retired,local_disposition DEFAULT '',case_context_id DEFAULT 'case',context_id DEFAULT 'packet');
+	INSERT INTO reconciliation_publications(scope_id,model_id,algorithm_version,prompt_version,semantic_state,retired) VALUES
 	('own','chosen','strategy-d','session-d','assigned',0),
 	('own','chosen','strategy-d','session-d','unrelated',0),
 	('own','chosen','strategy-d','session-d','unresolved',0),
@@ -102,7 +102,7 @@ func TestLifecycleProgressReadsOnlySelectedLedgerDecisions(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := readLifecycleInteractions(root, "own", "chosen"); got == nil || *got != (lifecycleInteractions{1, 1, 1, 1, 1}) {
+	if got := readLifecycleInteractions(root, "own", "chosen"); got == nil || *got != (lifecycleInteractions{1, 1, 1, 1, 1, 0}) {
 		t.Fatalf("counts = %+v", got)
 	}
 }
@@ -111,5 +111,37 @@ func TestLifecycleLaunchdIdleIsLoaded(t *testing.T) {
 	got := parseLaunchdRuntime("job = {\n\tstate = not running\n\tlast exit code = 0\n\tresource coalition = {\n\t\tstate = active\n\t}\n\trun interval = 180 seconds\n}")
 	if got != (schedulerRuntime{loaded: true, interval: 3 * time.Minute}) {
 		t.Fatalf("runtime = %+v", got)
+	}
+}
+
+func TestLifecycleScheduledWaitingAndBlockedProcessing(t *testing.T) {
+	now := time.Date(2026, time.December, 29, 10, 30, 0, 0, time.UTC)
+	recent := now.Add(-time.Minute).UnixMilli()
+	run := dailyRun{dailyHealth: dailyHealth{Collection: recent, Matching: recent, Partial: true}, Started: recent, Finished: recent, SemanticIntervalMS: (30 * time.Minute).Milliseconds()}
+	sched := schedulerRuntime{loaded: true, interval: 3 * time.Minute}
+	render := func(d dailyRun) string {
+		var out bytes.Buffer
+		renderLifecycleProgress(&out, clockoligit.ConnectionInfo{}, "running", d, sched, true, clockoligit.ShadowStatus{}, clockoligit.AIOutput{PendingKnown: true}, now)
+		return out.String()
+	}
+	scheduled := render(run)
+	if !strings.Contains(scheduled, "Next collection") || !strings.Contains(scheduled, "Next attribution") || strings.Contains(scheduled, "blocked") {
+		t.Fatalf("scheduled wait: %s", scheduled)
+	}
+	run.Backlog = strategyBacklogReport{Historical: 3, Reason: "historical_sources_not_ready"}
+	blocked := render(run)
+	if !strings.Contains(blocked, "Processing blocked") || !strings.Contains(blocked, "observation rows, including technical events") {
+		t.Fatalf("blocked: %s", blocked)
+	}
+	run.Started = now.Add(-11 * time.Minute).UnixMilli()
+	run.Finished = run.Started
+	if stale := render(run); !strings.Contains(stale, "Scheduler stale") || strings.Contains(stale, "Next collection") {
+		t.Fatalf("stale: %s", stale)
+	}
+	run.Started, run.Finished = recent, recent
+	run.Backlog = strategyBacklogReport{}
+	run.Partial = false
+	if complete := render(run); !strings.Contains(complete, "Up to date") {
+		t.Fatalf("complete: %s", complete)
 	}
 }

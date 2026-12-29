@@ -36,18 +36,20 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
-	InputSource      string          `json:"input_source,omitempty"`
-	InputFreshness   string          `json:"input_freshness,omitempty"`
-	InputRevision    string          `json:"input_revision,omitempty"`
-	Engine           string          `json:"engine,omitempty"`
-	EvidenceVersion  int             `json:"evidence_version,omitempty"`
-	Buffered         map[string]bool `json:"collected_while_busy,omitempty"`
-	Recent           bool            `json:"recent_peers,omitempty"`
-	Pending          map[string]bool `json:"pending_agents,omitempty"`
-	Catalog          string          `json:"catalog_digest,omitempty"`
-	Maintenance      int64           `json:"maintenance_ms,omitempty"`
-	CacheMaintenance int64           `json:"cache_maintenance_ms,omitempty"`
-	Direct           bool            `json:"direct_only,omitempty"`
+	NativeDeferred     int             `json:"native_deferred,omitempty"`
+	SemanticIntervalMS int64           `json:"semantic_interval_ms,omitempty"`
+	InputSource        string          `json:"input_source,omitempty"`
+	InputFreshness     string          `json:"input_freshness,omitempty"`
+	InputRevision      string          `json:"input_revision,omitempty"`
+	Engine             string          `json:"engine,omitempty"`
+	EvidenceVersion    int             `json:"evidence_version,omitempty"`
+	Buffered           map[string]bool `json:"collected_while_busy,omitempty"`
+	Recent             bool            `json:"recent_peers,omitempty"`
+	Pending            map[string]bool `json:"pending_agents,omitempty"`
+	Catalog            string          `json:"catalog_digest,omitempty"`
+	Maintenance        int64           `json:"maintenance_ms,omitempty"`
+	CacheMaintenance   int64           `json:"cache_maintenance_ms,omitempty"`
+	Direct             bool            `json:"direct_only,omitempty"`
 	dailyHealth
 	Groups          map[string]dailyMatch  `json:"groups,omitempty"`
 	Sources         []collectionHarness    `json:"sources,omitempty"`
@@ -123,12 +125,16 @@ func lockSync(dir string) (*flock.Flock, error) {
 	return l, nil
 }
 
-func (d *dailyRun) due(now time.Time) bool {
+func (d *dailyRun) matchAnchor() int64 {
 	anchor := d.ScheduledMatch
 	if anchor <= 0 || anchor > d.Matching && d.Reason != "semantic_pass_failed" && d.Reason != "semantic_model_unavailable" {
 		anchor = d.Matching
 	}
-	last := time.UnixMilli(anchor)
+	return anchor
+}
+
+func (d *dailyRun) due(now time.Time) bool {
+	last := time.UnixMilli(d.matchAnchor())
 	return d.Retry || d.Groups["codex"].Reason == "source_selection_changed" || d.Phase == "paused" || d.Phase == "waiting" || d.Matching == 0 || now.Before(last) || now.Sub(last) >= d.interval
 }
 
