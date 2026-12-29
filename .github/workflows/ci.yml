@@ -123,3 +123,30 @@ jobs:
             SQLITE_FORK_SOURCE.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+      # Keep a signed CI build available while GitHub's native ARM64
+      # runner queue is unavailable. The native test lane remains separate.
+      - name: Package Apple Silicon fallback on the Intel macOS runner
+        if: matrix.artifact == 'clockoli-macos-amd64'
+        shell: bash
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: '0'
+        run: |
+          bundle=arm64-fallback
+          mkdir "$bundle"
+          go build -trimpath -ldflags "-X github.com/Clockoli/cli/internal/clockoli.buildRevision=${GITHUB_SHA}" -o "$bundle/clockoli" .
+          file "$bundle/clockoli" | grep -E 'Mach-O.*arm64'
+          codesign --force --sign - "$bundle/clockoli"
+          codesign --verify --strict "$bundle/clockoli"
+          python3 scripts/third_party_notices.py --binary "$bundle/clockoli" --output "$bundle/THIRD_PARTY_NOTICES.txt" --graph-output "$bundle/COMPILED_DEPENDENCIES.json"
+          cp LICENSE UPSTREAM.txt SOURCE_AVAILABILITY.txt SQLITE_FORK_SOURCE.tar.gz "$bundle/"
+          (cd "$bundle" && shasum -a 256 clockoli > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.artifact == 'clockoli-macos-amd64'
+        with:
+          name: clockoli-macos-arm64-fallback
+          path: arm64-fallback/
+          if-no-files-found: error
+          retention-days: 7
