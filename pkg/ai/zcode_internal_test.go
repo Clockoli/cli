@@ -341,17 +341,17 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
 		rows, started.UnixMilli(), started.UnixMilli())
 	require.NoError(t, err)
 
-	provider := (ZCode{After: started.Add(-time.Minute)}).sqliteProvider(path)
-	// Force interruption inside a batch, after some complete rows. The real
-	// byte-budget path must checkpoint exactly the usage already returned.
+	parser := ZCode{After: started.Add(-time.Minute)}
+	provider := parser.sqliteProvider(path)
+	// Force interruption inside a batch, after some complete rows. The public
+	// parser must return the completed prefix with the incomplete-scan error.
 	ctx := aiSQLiteBudgetContext(t.Context())
 	ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).bytes = aiSQLiteByteLimit - 1500
-	got, err := parseGenericAISQLiteDB(ctx, provider, path)
-	// The DB wrapper logs a per-table byte-limit error and returns the completed
-	// rows. Both tables must retain their original cutoff for the next run.
-	require.NoError(t, err)
+	got, err := parser.Parse(ctx)
+	require.ErrorContains(t, err, "byte budget")
 	require.NotEmpty(t, got)
 	require.Less(t, len(got), aiSQLiteBatchSize)
+	assertZCodeTotals(t, got, int64(len(got))*8, int64(len(got))*2, int64(len(got))*4, 0)
 
 	for _, table := range provider.sqliteTables {
 		cursorPath, err := genericAISQLiteCursorPath(t.Context(), provider, path, table)
@@ -362,17 +362,22 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
 		require.Equal(t, provider.config.After, cursor.Cutoff)
 	}
 
-	provider.config.After = started.Add(time.Hour)
+	parser.After = started.Add(time.Hour)
+	provider.config.After = parser.After
 
 	for range 100 {
 		ctx, cancel := aiSQLiteContext(t.Context())
-		more, parseErr := parseGenericAISQLiteDB(ctx, provider, path)
+		more, parseErr := parser.Parse(ctx)
 		deadlineErr := ctx.Err()
 
 		cancel()
 
 		if parseErr != nil {
-			require.ErrorIs(t, parseErr, deadlineErr)
+			if deadlineErr != nil {
+				require.ErrorIs(t, parseErr, deadlineErr)
+			} else {
+				require.ErrorContains(t, parseErr, "byte budget")
+			}
 		}
 
 		got = append(got, more...)

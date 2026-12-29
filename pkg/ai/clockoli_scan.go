@@ -12,6 +12,10 @@ import (
 func LocalScan(ctx context.Context, name, cacheDir string, since time.Time) (Heartbeats, error) {
 	ctx = ini.WithResourcesDir(ctx, cacheDir)
 	ctx = aiSQLiteBudgetContext(ctx)
+	if name == "hermes" {
+		// A large local history needs longer than the incremental sync budget.
+		ctx = aiSQLiteBudgetWithTimeout(ctx, 15*time.Second)
+	}
 	ctx = context.WithValue(ctx, wslHomesKey{}, wslHomes(ctx))
 	config := ParserConfig{After: since, FallbackUserAgent: "clockoli/0.1"}
 	var parser Parser
@@ -19,9 +23,9 @@ func LocalScan(ctx context.Context, name, cacheDir string, since time.Time) (Hea
 	case "codex":
 		parser = Codex(config)
 	case "claude":
-		parser = Claude(config)
+		parser = localClaude{Claude(config)}
 	case "hermes":
-		parser = Hermes(config)
+		parser = localHermes{Hermes(config)}
 	case "opencode":
 		parser = newCheckpointOpenCode(config)
 	default:

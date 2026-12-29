@@ -223,8 +223,8 @@ func parseConfigFiles(ctx context.Context, v *viper.Viper) error {
 			continue
 		}
 
-		if err := ini.ReadInConfig(v, configFile); err != nil {
-			return fmt.Errorf("failed to load configuration file: %s", err)
+		if err := ini.ReadInConfigContext(ctx, v, configFile); err != nil {
+			return fmt.Errorf("failed to load configuration file: %w", err)
 		}
 	}
 

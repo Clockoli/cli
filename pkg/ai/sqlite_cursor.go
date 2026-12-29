@@ -488,19 +488,25 @@ func genericAISQLiteRowHeartbeats(
 ) (Heartbeats, error) {
 	if provider.sqliteEvents != nil {
 		events := provider.sqliteEvents(table, row)
+		if provider.observer != nil {
+			return nil, provider.observer.transformed(table, events)
+		}
 		return genericAIHeartbeatsFromEvents(context.Background(), provider, path, slices.Values(events), state)
 	}
 
-	values := []any{genericAISQLiteDecodeRow(row)}
+	values := []any{genericAISQLiteObservedRow(row, table, provider.observer)}
 	if provider.containerKey != "" {
 		values = genericAISQLiteContainerValues(values, provider.containerKey)
 	}
 
 	events := make([]genericAIEvent, 0, len(values))
 	for _, value := range values {
-		events = append(events, genericAIEventFromValue(value))
+		events = append(events, provider.observer.decode(value))
 	}
 
+	if provider.observer != nil {
+		return nil, provider.observer.err
+	}
 	if singleRow && len(events) == 1 && events[0].timestamp.IsZero() {
 		if info, err := os.Stat(path); err == nil {
 			events[0].timestamp = info.ModTime()

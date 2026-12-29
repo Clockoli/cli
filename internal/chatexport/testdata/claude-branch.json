@@ -1,0 +1,7 @@
+[{"uuid":"example-conversation","name":"Review the release","chat_messages":[
+  {"uuid":"u1","parent_message_uuid":"00000000-0000-4000-8000-000000000000","sender":"human","created_at":"2026-08-26T12:00:00Z","content":[{"type":"text","text":"Review the release"}]},
+  {"uuid":"a1","parent_message_uuid":"u1","sender":"assistant","created_at":"2026-08-26T12:01:00Z","content":[{"type":"text","text":"Draft ready"}]},
+  {"uuid":"u2","parent_message_uuid":"a1","sender":"human","created_at":"2026-08-26T12:02:00Z","content":[{"type":"text","text":"Check the examples"}],"attachments":[{"file_name":"example.txt"}],"files":[{"file_name":"example.txt"}]},
+  {"uuid":"u3","parent_message_uuid":"a1","sender":"human","created_at":"2026-08-26T12:03:00Z","content":[{"type":"text","text":"Check the revised examples"}]},
+  {"uuid":"a2","parent_message_uuid":"u3","sender":"assistant","created_at":"2026-08-26T12:04:00Z","content":[{"type":"text","text":"Revised draft ready"}]}
+]}]

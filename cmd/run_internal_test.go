@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	cmdheartbeat "github.com/Clockoli/cli/cmd/heartbeat"
+	"github.com/Clockoli/cli/internal/processlock"
 	"github.com/Clockoli/cli/pkg/exitcode"
 	"github.com/Clockoli/cli/pkg/ini"
 	"github.com/Clockoli/cli/pkg/log"
@@ -400,6 +402,21 @@ func TestRunCmd_BackoffNotLogged(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, string(output))
+}
+
+func TestParseConfigFilesHonorsCancellationUnderLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.cfg")
+	require.NoError(t, os.WriteFile(path, []byte("[settings]\napi_key = secret\n"), 0o600))
+	lock, err := processlock.AcquireForFile(t.Context(), path, "config", time.Second)
+	require.NoError(t, err)
+	defer lock.Release()
+	v := vipertools.MustNew()
+	v.Set("config", path)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	err = parseConfigFiles(ctx, v)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, v.GetString("settings.api_key"))
 }
 
 func TestParseConfigFiles(t *testing.T) {

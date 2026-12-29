@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
@@ -23,6 +24,7 @@ import (
 )
 
 type genericAIProvider struct {
+	observer            *genericObservation
 	parser              Parser
 	config              ParserConfig
 	roots               []string
@@ -38,6 +40,15 @@ type genericAIProvider struct {
 	inputIncludesCache  bool
 	tokenCounterMode    genericAICounterMode
 	lineCounterMode     genericAICounterMode
+	entryInfo           func(os.DirEntry) (os.FileInfo, error)
+}
+
+type genericAIResultKey struct{}
+
+type genericAIResult struct {
+	files  Heartbeats
+	sqlite Heartbeats
+	ready  bool
 }
 
 type genericAIEvent struct {
@@ -86,25 +97,32 @@ var genericAICWDPattern = regexp.MustCompile(
 )
 
 func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (Heartbeats, error) {
-	paths, err := provider.transcriptPaths()
-	if err != nil {
-		return nil, err
+	if o, ok := ctx.Value(genericObservationKey{}).(*genericObservation); ok {
+		if o == nil || o.scan == nil {
+			return nil, errGenericObservation
+		}
+		provider.observer = o
+		return nil, o.scan(ctx, provider)
 	}
+	paths, discoveryErr := provider.transcriptPaths()
 
 	var heartbeats Heartbeats
-
-	logger := log.Extract(ctx)
+	readErr := discoveryErr
 
 	for _, path := range paths {
+		var prefix Heartbeats
 		parsed, err := parseCheckpointSource(provider.config, path, func() (Heartbeats, error) {
-			return parseGenericAITranscript(ctx, provider, path)
+			beats, parseErr := parseGenericAITranscript(ctx, provider, path)
+			prefix = beats
+			return beats, parseErr
 		})
 		if err != nil {
+			heartbeats = append(heartbeats, prefix...)
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return heartbeats, errors.Join(readErr, ctxErr)
 			}
 
-			logger.Warnf("failed parsing %s transcript %q: %s", provider.parser.Name(), path, err)
+			readErr = errors.Join(readErr, fmt.Errorf("%s transcript read incomplete: %w", provider.parser.Name(), genericAIPrivatePathError(err)))
 
 			continue
 		}
@@ -112,18 +130,50 @@ func parseGenericAIProvider(ctx context.Context, provider genericAIProvider) (He
 		heartbeats = append(heartbeats, parsed...)
 	}
 
-	sqliteHeartbeats, err := parseGenericAISQLite(ctx, provider)
-	if err != nil {
-		return nil, err
+	// File discovery can overlap earlier sessions; SQLite cursors must keep
+	// the caller's global cutoff independent of that file checkpoint.
+	sqliteProvider := provider
+	if !provider.config.sqliteAfter.IsZero() {
+		sqliteProvider.config.After = provider.config.sqliteAfter
 	}
+	sqliteProvider.config.checkpoint = nil
+	// Publish file provenance before entering SQLite: a later panic cannot
+	// return through this function to mark the sideband ready.
+	if result, ok := ctx.Value(genericAIResultKey{}).(*genericAIResult); ok {
+		result.files, result.ready = heartbeats, true
+	}
+	sqliteHeartbeats, err := parseGenericAISQLite(ctx, sqliteProvider)
+	return append(heartbeats, sqliteHeartbeats...), errors.Join(readErr, err)
+}
 
-	return append(heartbeats, sqliteHeartbeats...), nil
+// Avoid exposing provider file names in parser errors, including paths embedded
+// by the OS or the SQLite driver. Keep cancellation distinguishable to callers.
+func genericAIPrivatePathError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	// These fixed diagnostics contain no file or URI and drive resumable scans.
+	if strings.Contains(err.Error(), "sqlite parsing exceeded byte budget") {
+		return errors.New("sqlite parsing exceeded byte budget")
+	}
+	if strings.Contains(err.Error(), "sqlite row exceeds transcript size limit") {
+		return errors.New("sqlite row exceeds transcript size limit")
+	}
+	return errors.New("provider source read failed")
 }
 
 func (g genericAIProvider) transcriptPaths() ([]string, error) {
 	seen := make(map[string]bool)
 
 	var paths []string
+	var discoveryErr error
+	entryInfo := g.entryInfo
+	if entryInfo == nil {
+		entryInfo = os.DirEntry.Info
+	}
 
 	for _, root := range g.roots {
 		if root == "" {
@@ -132,15 +182,20 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
 
 		info, err := os.Stat(root)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) && aiDiscoveryPathAbsent(root) {
 				continue
 			}
 
-			return nil, fmt.Errorf("failed to stat %s data path %q: %s", g.parser.Name(), root, err)
+			discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to stat %s data path: %w", g.parser.Name(), genericAIPrivatePathError(err)))
+			continue
 		}
 
 		if !info.IsDir() {
-			if g.accepts(root) && timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
+			accepted, acceptErr := g.accepts(root)
+			if acceptErr != nil {
+				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to inspect %s data path: %w", g.parser.Name(), genericAIPrivatePathError(acceptErr)))
+			}
+			if accepted && timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
 				paths = append(paths, root)
 			}
 
@@ -149,15 +204,27 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
 
 		err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				return walkErr
-			}
-
-			if entry.IsDir() || !g.accepts(path) || seen[path] {
+				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to walk %s data path: %w", g.parser.Name(), genericAIPrivatePathError(walkErr)))
 				return nil
 			}
 
-			info, err := entry.Info()
-			if err != nil || !timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
+			if entry.IsDir() || seen[path] {
+				return nil
+			}
+			accepted, acceptErr := g.accepts(path)
+			if acceptErr != nil {
+				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to inspect %s data path: %w", g.parser.Name(), genericAIPrivatePathError(acceptErr)))
+			}
+			if !accepted {
+				return nil
+			}
+
+			info, err := entryInfo(entry)
+			if err != nil {
+				discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to inspect %s data path: %w", g.parser.Name(), genericAIPrivatePathError(err)))
+				return nil
+			}
+			if !timestampAtOrAfterCutoff(info.ModTime(), g.config.After) {
 				return nil
 			}
 
@@ -167,54 +234,56 @@ func (g genericAIProvider) transcriptPaths() ([]string, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to walk %s data path %q: %s", g.parser.Name(), root, err)
+			discoveryErr = errors.Join(discoveryErr, fmt.Errorf("failed to walk %s data path: %w", g.parser.Name(), genericAIPrivatePathError(err)))
 		}
 	}
 
-	return paths, nil
+	return paths, discoveryErr
 }
 
-func (g genericAIProvider) accepts(path string) bool {
+func (g genericAIProvider) accepts(path string) (bool, error) {
 	name := filepath.Base(path)
 	if g.preferMessagesFile && strings.HasSuffix(name, ".json") {
 		if strings.HasSuffix(name, ".messages.json") {
-			return true
+			return true, nil
 		}
 
 		messagesPath := strings.TrimSuffix(path, ".json") + ".messages.json"
 		if _, err := os.Stat(messagesPath); err == nil {
-			return !genericAITranscriptHasTokens(messagesPath)
+			hasTokens, scanErr := genericAITranscriptHasTokens(messagesPath)
+			return !hasTokens && scanErr == nil, scanErr
 		}
 	}
 
 	if g.fileNames[name] {
-		return true
+		return true, nil
 	}
 
-	return g.extensions[strings.ToLower(filepath.Ext(name))]
+	return g.extensions[strings.ToLower(filepath.Ext(name))], nil
 }
 
-func genericAITranscriptHasTokens(path string) bool {
+func genericAITranscriptHasTokens(path string) (bool, error) {
 	//nolint:gosec // The path is a sibling under a discovered provider directory.
 	contents, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		return false
+		return false, genericAIPrivatePathError(err)
 	}
 
-	for _, value := range genericAIJSONValues(contents) {
+	values, scanErr := genericAIJSONValues(contents)
+	for _, value := range values {
 		if object, ok := value.(map[string]any); ok {
 			for _, child := range genericAIContainerValues(object, "messages") {
 				if genericAIInt64(genericAIFind(child, genericAIInputKeys()...)) > 0 ||
 					genericAIInt64(genericAIFind(child, genericAICachedInputKeys()...)) > 0 ||
 					genericAIInt64(genericAIFind(child, genericAICacheCreationKeys()...)) > 0 ||
 					genericAIInt64(genericAIFind(child, genericAIOutputKeys()...)) > 0 {
-					return true
+					return true, scanErr
 				}
 			}
 		}
 	}
 
-	return false
+	return false, scanErr
 }
 
 func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, path string) (Heartbeats, error) {
@@ -230,10 +299,10 @@ func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, p
 	//nolint:gosec // The path was discovered under the provider's data directory.
 	contents, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("failed reading transcript: %s", err)
+		return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(err))
 	}
 
-	values := genericAIJSONValues(contents)
+	values, scanErr := genericAIJSONValues(contents)
 	if len(values) == 1 && provider.containerKey != "" {
 		if object, ok := values[0].(map[string]any); ok {
 			values = genericAIContainerValues(object, provider.containerKey)
@@ -241,30 +310,40 @@ func parseGenericAITranscript(ctx context.Context, provider genericAIProvider, p
 	}
 
 	if len(values) == 0 {
+		if scanErr != nil {
+			return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(scanErr))
+		}
 		return genericAIPlaintextHeartbeats(provider.parser, provider.config, path, contents), nil
 	}
 
-	return genericAIHeartbeats(ctx, provider, path, values)
+	heartbeats, err := genericAIHeartbeats(ctx, provider, path, values)
+	if err != nil {
+		return heartbeats, err
+	}
+	if scanErr != nil {
+		return heartbeats, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(scanErr))
+	}
+	return heartbeats, nil
 }
 
 func genericAIJSONLines(ctx context.Context, providerName string, path string) ([]any, error) {
 	//nolint:gosec // The path was discovered under the provider's data directory.
 	fh, err := os.Open(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("failed opening transcript: %s", err)
+		return nil, fmt.Errorf("failed opening transcript: %w", genericAIPrivatePathError(err))
 	}
 	defer fh.Close() // nolint:errcheck,gosec
 
 	info, err := fh.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("failed stating transcript: %s", err)
+		return nil, fmt.Errorf("failed stating transcript: %w", genericAIPrivatePathError(err))
 	}
 
 	skipFirstLine := false
 
 	if info.Size() > maxTranscriptLineSize {
 		if _, err := fh.Seek(info.Size()-maxTranscriptLineSize, 0); err != nil {
-			return nil, fmt.Errorf("failed seeking transcript: %s", err)
+			return nil, fmt.Errorf("failed seeking transcript: %w", genericAIPrivatePathError(err))
 		}
 
 		skipFirstLine = true
@@ -277,7 +356,7 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
 		scanner.Scan()
 
 		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("failed reading transcript: %s", err)
+			return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(err))
 		}
 	}
 
@@ -297,8 +376,9 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
 
 		var value any
 		if err := json.Unmarshal(line, &value); err != nil {
-			logger.Warnf("failed parsing %s transcript line from %q: %s", providerName, path, err)
-			logger.Debugf("failed parsing transcript line: %s", line)
+			// The malformed line may contain prompts or credentials. Even
+			// verbose diagnostics must not quote source bytes.
+			logger.Warnf("failed parsing %s transcript line", providerName)
 
 			continue
 		}
@@ -307,20 +387,20 @@ func genericAIJSONLines(ctx context.Context, providerName string, path string) (
 	}
 
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("failed reading transcript: %s", err)
+		return nil, fmt.Errorf("failed reading transcript: %w", genericAIPrivatePathError(err))
 	}
 
 	return values, nil
 }
 
-func genericAIJSONValues(contents []byte) []any {
+func genericAIJSONValues(contents []byte) ([]any, error) {
 	var document any
 	if json.Unmarshal(contents, &document) == nil {
 		if values, ok := document.([]any); ok {
-			return values
+			return values, nil
 		}
 
-		return []any{document}
+		return []any{document}, nil
 	}
 
 	var values []any
@@ -335,7 +415,10 @@ func genericAIJSONValues(contents []byte) []any {
 		}
 	}
 
-	return values
+	if err := scanner.Err(); err != nil {
+		return values, genericAIPrivatePathError(err)
+	}
+	return values, nil
 }
 
 func genericAIContainerValues(object map[string]any, key string) []any {
@@ -451,14 +534,14 @@ func genericAIHeartbeats(
 
 // genericAIEvents buffers the first event to preserve the file timestamp fallback
 // for single-value transcripts without materializing an entire SQLite table.
-func genericAIEvents(path string, values iter.Seq[any]) iter.Seq[genericAIEvent] {
+func genericAIEvents(path string, values iter.Seq[any], observer *genericObservation) iter.Seq[genericAIEvent] {
 	return func(yield func(genericAIEvent) bool) {
 		var first genericAIEvent
 
 		count := 0
 
 		for value := range values {
-			event := genericAIEventFromValue(value)
+			event := observer.decode(value)
 			count++
 
 			if count == 1 {
@@ -493,7 +576,7 @@ func genericAIHeartbeatsFromValues(
 	path string,
 	values iter.Seq[any],
 ) (Heartbeats, error) {
-	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values), &genericAIParseState{})
+	return genericAIHeartbeatsFromEvents(ctx, provider, path, genericAIEvents(path, values, provider.observer), &genericAIParseState{})
 }
 
 func genericAIHeartbeatsFromEvents(

@@ -12,17 +12,46 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Clockoli/cli/internal/clockoligit"
+	"github.com/Clockoli/cli/internal/terminalui"
 	"github.com/Clockoli/cli/pkg/ai"
 	"github.com/Clockoli/cli/pkg/heartbeat"
 	"github.com/Clockoli/cli/pkg/log"
 )
 
 const Version = "0.1.0-dev"
+
+// Set by the packaging workflow. Local builds can use Go's VCS metadata.
+var buildRevision string
+
+func reportVersion(out io.Writer) {
+	revision := buildRevision
+	if revision == "" {
+		if build, ok := debug.ReadBuildInfo(); ok {
+			for _, setting := range build.Settings {
+				if setting.Key == "vcs.revision" {
+					revision = setting.Value
+					break
+				}
+			}
+		}
+	}
+	if revision == "" {
+		revision = "Unknown"
+	}
+	ui := terminalui.New(out)
+	ui.Heading("Clockoli " + Version)
+	ui.Text("Build: " + revision[:min(8, len(revision))])
+	ui.Text("Platform: " + runtime.GOOS + "/" + runtime.GOARCH)
+}
 
 type event struct {
 	Harness   string    `json:"harness"`
@@ -127,13 +156,83 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 2 && args[0] == "status" && args[1] == "--watch" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := terminalui.Watch(ctx, stdout, func(ui terminalui.UI) error {
+			connection, err := clockoligit.Connection()
+			return showLifecycleUI(ui, connection, err, localBackgroundScheduler)
+		}); err != nil {
+			terminalui.New(stderr).Note(terminalui.Failure, "Clockoli: "+err.Error())
+			return 1
+		}
+		return 0
+	}
+	if len(args) > 0 && (args[0] == "init" || args[0] == "start" || args[0] == "stop" || args[0] == "status" && (len(args) == 1 || len(args) == 2 && (args[1] == "--help" || args[1] == "-h"))) {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			if args[0] == "status" {
+				fmt.Fprintln(stdout, "Usage: clockoli status [--watch]")
+			} else {
+				fmt.Fprintln(stdout, "Usage: clockoli "+args[0])
+			}
+			return 0
+		}
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "Usage: clockoli "+args[0])
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := runLifecycle(ctx, args[0], stdout); err != nil {
+			terminalui.New(stderr).Note(terminalui.Failure, "Clockoli: "+err.Error())
+			return 1
+		}
+		return 0
+	}
+	if len(args) > 0 && args[0] == "import-chats" {
+		return runImportChats(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "match-chats" {
+		return runMatchChats(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "import-chatgpt" {
+		return runImportChatGPT(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "match-chatgpt" {
+		return runMatchChatGPT(args[1:], stdout, stderr)
+	}
+	if len(args) == 2 && args[0] == "help" && args[1] == "diagnostics" {
+		writeDiagnosticsHelp(stdout)
+		return 0
+	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli scan [--since RFC3339] [--harness all|codex|claude|hermes|opencode]\n       clockoli version")
+		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli init | start | stop | status [--watch]")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {
-		fmt.Fprintln(stdout, Version)
+		reportVersion(stdout)
 		return 0
+	}
+	if args[0] == "generic" {
+		return runGeneric(args[1:], stdout, stderr)
+	}
+	if args[0] == "attribution" {
+		return runAttribution(args, stdout, stderr)
+	}
+	if args[0] == "status" || args[0] == "stats" || args[0] == "diagnose" {
+		return runPersistentRead(args, stdout, stderr)
+	}
+	if args[0] == "collect" {
+		return runPersistentCollect(args, stdout, stderr)
+	}
+	if args[0] == "import" {
+		return runTimeImport(args, stdout, stderr)
+	}
+	if args[0] == "enrich" {
+		return runTimeEnrichment(args, stdout, stderr)
+	}
+	if args[0] == "match" || args[0] == "report" || args[0] == "candidates" || args[0] == "explain" || args[0] == "decide" {
+		return runTimeAttribution(args, stdout, stderr)
 	}
 	if args[0] != "scan" {
 		fmt.Fprintln(stderr, "Unknown Clockoli command. Run clockoli --help.")

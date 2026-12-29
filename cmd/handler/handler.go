@@ -104,8 +104,8 @@ func findProjectConfigFile(
 	v = projectV
 
 	// load project-level configuration file into viper instance
-	if err := ini.ReadInConfig(v, fp); err != nil {
-		return params.Params{}, false, fmt.Errorf("failed to load project-level configuration file: %s", err)
+	if err := ini.ReadInConfigContext(ctx, v, fp); err != nil {
+		return params.Params{}, false, fmt.Errorf("failed to load project-level configuration file: %w", err)
 	}
 
 	// load parameters from viper instance

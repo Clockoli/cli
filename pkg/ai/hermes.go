@@ -10,17 +10,6 @@ type Hermes ParserConfig
 
 // Parse parses Hermes logs for AI heartbeats.
 func (g Hermes) Parse(ctx context.Context) (Heartbeats, error) {
-	stores, err := hermesStorePaths(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return parseGenericAIProvider(ctx, genericAIProvider{
-		parser: g, config: ParserConfig(g), sqliteRoots: stores,
-		sqliteTables: []string{"sessions", "messages"}, sqliteEvents: hermesSQLiteEvents, sqliteParserVersion: 1,
-	})
-}
-
-func hermesStorePaths(ctx context.Context) ([]string, error) {
 	home, err := aiUserHome(ctx)
 	if err != nil {
 		return nil, err
@@ -33,7 +22,12 @@ func hermesStorePaths(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
-	return append([]string{filepath.Join(root, "state.db")}, stores...), nil
+	stores = append([]string{filepath.Join(root, "state.db")}, stores...)
+
+	return parseGenericAIProvider(ctx, genericAIProvider{
+		parser: g, config: ParserConfig(g), sqliteRoots: stores,
+		sqliteTables: []string{"sessions", "messages"}, sqliteEvents: hermesSQLiteEvents, sqliteParserVersion: 1,
+	})
 }
 
 // Name returns the Hermes Agent parser name.

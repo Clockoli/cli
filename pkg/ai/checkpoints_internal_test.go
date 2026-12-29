@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Clockoli/cli/pkg/heartbeat"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/Clockoli/cli/pkg/heartbeat"
 )
 
 func TestSyncCheckpointsSessionsAndParsers(t *testing.T) {
@@ -167,7 +167,7 @@ func TestSyncCheckpointQuietSessionDoesNotLowerDiscovery(t *testing.T) {
 	assert.Equal(t, checkpointReadAfter(base.Add(time.Hour)), empty.discoveryAfter())
 }
 
-func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
+func TestAISyncSQLiteOnlyParsersUseCursorsAndMixedParsersCheckpointFiles(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -176,11 +176,17 @@ func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
 	v.Set("internal-config", filepath.Join(home, "internal.cfg"))
 	v.Set("internal.ai_logs_last_parsed_at", time.Now().Add(-time.Hour).Format(time.RFC3339Nano))
 
+	// SQLite-only parsers have no file checkpoint; mixed parsers checkpoint
+	// only transcript files while their SQLite row cursors remain separate.
 	sqliteParsers := []string{
 		(Gemini{}).Name(), (Cody{}).Name(), (Copilot{}).Name(), (Cursor{}).Name(), (Goose{}).Name(),
 		(OpenCode{}).Name(), (Qoder{}).Name(), (Windsurf{}).Name(), (Crush{}).Name(), (CursorAgent{}).Name(),
 		(Forge{}).Name(), (Hermes{}).Name(), (KiloCode{}).Name(), (QuickDesk{}).Name(), (Warp{}).Name(),
 		(ZCode{}).Name(), (Zed{}).Name(),
+	}
+	mixed := map[string]bool{
+		(Crush{}).Name(): true, (CursorAgent{}).Name(): true, (Forge{}).Name(): true,
+		(KiloCode{}).Name(): true, (QuickDesk{}).Name(): true, (Warp{}).Name(): true, (Zed{}).Name(): true,
 	}
 
 	// State left behind by an earlier build that checkpointed a sqlite parser,
@@ -204,7 +210,12 @@ func TestAISyncSQLiteParsersDoNotUseCheckpoints(t *testing.T) {
 	assert.Contains(t, state.Parsers, (Claude{}).Name())
 
 	for _, name := range sqliteParsers {
-		assert.NotContains(t, state.Parsers, name, "sqlite parser %s must not be checkpointed", name)
+		if mixed[name] {
+			require.Contains(t, state.Parsers, name, "mixed parser %s needs a file checkpoint", name)
+			assert.Empty(t, state.Parsers[name].Sources)
+		} else {
+			assert.NotContains(t, state.Parsers, name, "sqlite-only parser %s must not be checkpointed", name)
+		}
 	}
 
 	assert.NotContains(t, string(raw), "cursors")

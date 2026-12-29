@@ -27,6 +27,40 @@ import (
 	"github.com/Clockoli/cli/pkg/vipertools"
 )
 
+func TestWithAISyncFreshConfigParentStillParsesAgentHeartbeats(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("WAKATIME_HOME", filepath.Join(home, "wakatime"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	entity, err := filepath.Abs("testdata/main.go")
+	require.NoError(t, err)
+	entity = filepath.ToSlash(entity)
+	transcriptDir := filepath.Join(home, ".claude", "projects", "sample-project")
+	require.NoError(t, os.MkdirAll(transcriptDir, 0o700))
+	transcript := filepath.Join(transcriptDir, "session.jsonl")
+	line := `{"timestamp":"2026-03-18T12:30:00Z","toolUseResult":{"filePath":"` + entity + `","content":"synthetic"}}` + "\n"
+	require.NoError(t, os.WriteFile(transcript, []byte(line), 0o600))
+	lastActivity := time.Date(2026, 3, 18, 12, 30, 0, 0, time.UTC)
+	require.NoError(t, os.Chtimes(transcript, lastActivity, lastActivity))
+	v := viper.New()
+	parent := filepath.Join(home, "fresh", "nested")
+	v.Set("internal-config", filepath.Join(parent, "internal.cfg"))
+	v.Set("internal.ai_logs_last_parsed_at", "2026-03-18T11:00:00Z")
+	parsed := false
+	handle := ai.WithAISync(ai.Config{V: v})(func(_ context.Context, hh []heartbeat.Heartbeat) ([]heartbeat.Result, error) {
+		for _, h := range hh {
+			if h.Category == heartbeat.AICodingCategory.String() && h.Time == float64(lastActivity.Unix()) {
+				parsed = true
+			}
+		}
+		return nil, nil
+	})
+	_, err = handle(t.Context(), []heartbeat.Heartbeat{{Entity: entity, EntityType: heartbeat.FileType, Time: float64(lastActivity.Add(time.Hour).Unix())}})
+	require.NoError(t, err)
+	require.True(t, parsed, "fresh config parent skipped AI parsing")
+}
+
 func TestWithAISyncDoesNotUpdateLastParsedAtBeforeParsing(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

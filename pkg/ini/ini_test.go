@@ -547,7 +547,7 @@ func TestWriteErr(t *testing.T) {
 	assert.Equal(t, "got undefined wakatime config file instance", err.Error())
 }
 
-func TestWriteSaveErr(t *testing.T) {
+func TestWriteRejectsDirectoryTarget(t *testing.T) {
 	w := ini.WriterConfig{
 		File:           iniv1.Empty(),
 		ConfigFilepath: t.TempDir(),
@@ -556,7 +556,7 @@ func TestWriteSaveErr(t *testing.T) {
 	err := w.Write(t.Context(), "settings", map[string]string{"debug": "true"})
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "error saving wakatime config")
+	assert.Contains(t, err.Error(), "failed to acquire config mutex")
 }
 
 func copyFile(t *testing.T, source, destination string) {

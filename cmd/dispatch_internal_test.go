@@ -180,6 +180,7 @@ func TestRunE_SyncAIActivitySyncsOfflineHeartbeats(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home)
+			t.Setenv("HERMES_HOME", filepath.Join(home, ".hermes"))
 
 			queueFilepath := filepath.Join(t.TempDir(), "offline.bdb")
 			data, err := os.ReadFile("testdata/heartbeat_go.json")
