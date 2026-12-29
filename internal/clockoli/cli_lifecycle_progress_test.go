@@ -16,43 +16,65 @@ import (
 func TestLifecycleProgressScenarios(t *testing.T) {
 	now := time.Date(2026, time.December, 29, 10, 30, 0, 0, time.UTC)
 	started := now.Add(-12 * time.Second).UnixMilli()
-	collected := dailyHealth{Collection: started, Matching: started}
-	matching := dailyHealth{Phase: "matching"}
 	idle := schedulerRuntime{loaded: true, interval: 3 * time.Minute}
-	busy := schedulerRuntime{loaded: true, active: true}
-	connection := clockoligit.ConnectionInfo{Repository: "example/time", Account: "example"}
+	active := schedulerRuntime{loaded: true, active: true, interval: 3 * time.Minute}
+	matching := dailyRun{dailyHealth: dailyHealth{Phase: "matching"}, Started: started, ProviderState: "active", Progress: &lifecycleProgress{Total: 40, Packet: 20, PacketStarted: started, Matched: 10, Unrelated: 3, Unresolved: 1}}
+	collection := dailyRun{dailyHealth: dailyHealth{Phase: "collecting"}, Started: started, Collecting: &collectionActivity{Harness: "codex", Index: 2, Total: 5, CheckedBytes: 32 << 20}}
+	waiting := dailyRun{dailyHealth: dailyHealth{Collection: started, Matching: started}, Started: started, Finished: started, SemanticIntervalMS: (30 * time.Minute).Milliseconds(), Interactions: &lifecycleInteractions{Matched: 50, Unrelated: 2, Unresolved: 1}, Progress: &lifecycleProgress{Total: 1000}}
 	for _, tc := range []struct {
 		name   string
+		mode   string
 		sched  schedulerRuntime
 		run    dailyRun
-		output clockoligit.AIOutput
+		git    clockoligit.AIOutput
 		want   []string
 		absent []string
 	}{
-		{"first startup", idle, dailyRun{}, clockoligit.AIOutput{}, []string{"Starting", "Waiting for the first scheduled wake"}, []string{"Up to date", "100%"}},
-		{"initial collection", busy, dailyRun{dailyHealth: dailyHealth{Phase: "collecting"}, Started: started}, clockoligit.AIOutput{}, []string{"Collecting", "Reading native histories", "Native total unknown"}, []string{" / "}},
-		{"active attribution", busy, dailyRun{dailyHealth: matching, Started: started, ProviderState: "active", Progress: &lifecycleProgress{Total: 124, Packet: 124, PacketStarted: started}}, clockoligit.AIOutput{}, []string{"Codex processing 124 requests · 12s elapsed", "0 / 124"}, []string{"100%"}},
-		{"known progress", busy, dailyRun{dailyHealth: matching, Started: started, Progress: &lifecycleProgress{Total: 124, Matched: 21, Unrelated: 25, Unresolved: 2, Technical: 3}}, clockoligit.AIOutput{}, []string{"[#############-------------------] 51 / 124 in this plan", "Matched 21", "Unrelated 25", "Unresolved 2", "Technical failures 3", "73 in this plan"}, nil},
-		{"partial collection with finished plan", busy, dailyRun{dailyHealth: dailyHealth{Phase: "matching", Partial: true}, Progress: &lifecycleProgress{Total: 1, Matched: 1}}, clockoligit.AIOutput{}, []string{"1 / 1 in this plan"}, []string{"Fully synchronized"}},
-		{"pending publication", busy, dailyRun{Started: started, Publishing: true}, clockoligit.AIOutput{PendingKnown: true, Pending: 48, Requests: &clockoligit.AIRequestProgress{Published: 32, Eligible: 70}}, []string{"Publishing to Git", "32 / 70 published", "48 record changes"}, nil},
-		{"normal idle", idle, dailyRun{dailyHealth: collected, Started: started, Finished: now.UnixMilli(), Progress: &lifecycleProgress{Total: 124}, ProviderState: "responded", Sources: []collectionHarness{{Harness: "codex", State: "partial", ErrorCode: "budget", Observations: 1798}}}, clockoligit.AIOutput{PendingKnown: true, LastSuccess: &now}, []string{"Waiting for the next cycle", "Next collection", "Last publication", "history continues next cycle", "0 / 124 in the last plan"}, []string{"Initial collection", "Agent sources", "1798"}},
-		{"provider and Git failure", idle, dailyRun{dailyHealth: collected, Started: started, Retry: true, ProviderState: "failed", Reason: "semantic_pass_failed"}, clockoligit.AIOutput{LastError: "remote: ssh_unavailable"}, []string{"Publication blocked", "Last Codex request failed", "GitHub SSH unavailable", "retry on a scheduled wake"}, []string{"Up to date"}},
-		{"failed scheduler", schedulerRuntime{}, dailyRun{}, clockoligit.AIOutput{}, []string{"Scheduler inactive", "Run clockoli start"}, nil},
+		{"startup", "running", idle, dailyRun{}, clockoligit.AIOutput{}, []string{"STARTING BACKGROUND TRACKING", "Getting ready"}, []string{"published", "WAITING FOR NEXT COLLECTION"}},
+		{"discovering", "running", active, dailyRun{dailyHealth: dailyHealth{Phase: "collecting"}, Started: started, Retry: true}, clockoligit.AIOutput{}, []string{"COLLECTING AGENT HISTORY", "Finding agent sources", "Check requests for matching"}, []string{"sources checked", "published"}},
+		{"collection", "running", active, collection, clockoligit.AIOutput{}, []string{"COLLECTING AGENT HISTORY", "Codex · source 3 of 5", "2 / 5 sources checked", "32.0 MiB verified", "12s elapsed"}, []string{"requests processed", "PUBLISHING TO GITHUB"}},
+		{"matching", "running", active, matching, clockoligit.AIOutput{}, []string{"MATCHING REQUESTS TO TASKS", "14 / 40 requests processed", "26 remaining", "10 matched · 3 unrelated · 1 unresolved", "Codex is reviewing 20 requests · 12s elapsed"}, []string{"sources checked", "WAITING FOR NEXT COLLECTION"}},
+		{"publishing", "running", active, dailyRun{Started: started, Publishing: true}, clockoligit.AIOutput{PendingKnown: true, Pending: 42, Requests: &clockoligit.AIRequestProgress{Published: 10, Eligible: 50}}, []string{"PUBLISHING TO GITHUB", "10 / 50 requests published", "Syncing 42 changes"}, []string{"requests processed", "All confirmed records published"}},
+		{"waiting", "running", idle, waiting, clockoligit.AIOutput{Enabled: true, PendingKnown: true, LastSuccess: &now, Requests: &clockoligit.AIRequestProgress{Published: 50, Eligible: 50}}, []string{"WAITING FOR NEXT COLLECTION", "02m 48s", "Matching eligible in 29m 48s", "50 published · 2 unrelated · 1 unresolved", "All confirmed records published", "Last sync"}, []string{"1000", "requests processed", "COLLECTING AGENT HISTORY"}},
+		{"retry", "running", idle, dailyRun{Started: started, Retry: true, ProviderState: "failed"}, clockoligit.AIOutput{}, []string{"WAITING FOR AUTOMATIC RETRY", "last Codex request failed", "02m 48s"}, []string{"Remaining", "CHECKING TASK DATA"}},
+		{"blocked", "running", idle, dailyRun{Started: started, ProviderState: "unavailable"}, clockoligit.AIOutput{}, []string{"PROCESSING BLOCKED", "Make Codex CLI available"}, []string{"WAITING FOR NEXT COLLECTION", "No action required"}},
+		{"inactive", "running", schedulerRuntime{}, dailyRun{}, clockoligit.AIOutput{}, []string{"PROCESSING BLOCKED", "Run clockoli start"}, []string{"No action required"}},
+		{"stopped", "stopped", schedulerRuntime{}, waiting, clockoligit.AIOutput{}, []string{"TRACKING IS STOPPED", "Run clockoli start"}, []string{"02m 48s", "WATCH FOR NEXT COLLECTION"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			renderLifecycleProgress(&out, connection, "running", tc.run, tc.sched, true, clockoligit.ShadowStatus{}, tc.output, now)
-			for _, want := range tc.want {
-				if !strings.Contains(out.String(), want) {
-					t.Errorf("missing %q in:\n%s", want, &out)
+			renderLifecycleProgress(&out, clockoligit.ConnectionInfo{Repository: "example/time"}, tc.mode, tc.run, tc.sched, true, clockoligit.ShadowStatus{}, tc.git, now)
+			for _, text := range tc.want {
+				if !strings.Contains(out.String(), text) {
+					t.Errorf("missing %q:\n%s", text, out.String())
 				}
 			}
-			for _, absent := range tc.absent {
-				if strings.Contains(out.String(), absent) {
-					t.Errorf("unexpected %q in:\n%s", absent, &out)
+			for _, text := range tc.absent {
+				if strings.Contains(out.String(), text) {
+					t.Errorf("unexpected %q:\n%s", text, out.String())
 				}
 			}
 		})
+	}
+}
+
+func TestLifecycleMatchingDoesNotAdvanceDuringProviderCall(t *testing.T) {
+	now := time.Unix(1000, 0)
+	active := schedulerRuntime{loaded: true, active: true}
+	run := dailyRun{dailyHealth: dailyHealth{Phase: "matching"}, Started: now.UnixMilli(), ProviderState: "active", Progress: &lifecycleProgress{Total: 30, Packet: 20, PacketStarted: now.UnixMilli(), Matched: 10}}
+	render := func(t time.Time) string {
+		var out bytes.Buffer
+		renderLifecycleProgress(&out, clockoligit.ConnectionInfo{}, "running", run, active, true, clockoligit.ShadowStatus{}, clockoligit.AIOutput{}, t)
+		return out.String()
+	}
+	for _, at := range []time.Time{now, now.Add(10 * time.Second)} {
+		if result := render(at); !strings.Contains(result, "10 / 30 requests processed") || !strings.Contains(result, "20 remaining") {
+			t.Fatalf("invented progress: %s", result)
+		}
+	}
+	run.Progress.Matched = 30
+	if got := render(now.Add(11 * time.Second)); !strings.Contains(got, "30 / 30 requests processed") {
+		t.Fatalf("verified progress not reflected: %s", got)
 	}
 }
 
@@ -125,24 +147,24 @@ func TestLifecycleScheduledWaitingAndBlockedProcessing(t *testing.T) {
 		return out.String()
 	}
 	scheduled := render(run)
-	if !strings.Contains(scheduled, "in 2m 00s") || !strings.Contains(scheduled, "eligible in 29m 00s") || strings.Contains(scheduled, "blocked") {
+	if !strings.Contains(scheduled, "02m 00s") || !strings.Contains(scheduled, "eligible in 29m 00s") || strings.Contains(scheduled, "blocked") {
 		t.Fatalf("scheduled wait: %s", scheduled)
 	}
 	run.Backlog = strategyBacklogReport{Historical: 3, Reason: "historical_sources_not_ready"}
 	blocked := render(run)
-	if !strings.Contains(blocked, "Processing blocked") || strings.Contains(blocked, "observation rows") {
+	if !strings.Contains(blocked, "PROCESSING BLOCKED") || strings.Contains(blocked, "observation rows") {
 		t.Fatalf("blocked: %s", blocked)
 	}
 	run.Started = now.Add(-11 * time.Minute).UnixMilli()
 	run.Finished = run.Started
-	if stale := render(run); !strings.Contains(stale, "Scheduler stale") || strings.Contains(stale, "Next collection") {
+	if stale := render(run); !strings.Contains(stale, "A scheduled run is overdue") || strings.Contains(stale, "Next collection") {
 		t.Fatalf("stale: %s", stale)
 	}
 	run.Started, run.Finished = recent, recent
 	run.Backlog = strategyBacklogReport{}
 	run.Partial = false
 	run.Interactions = &lifecycleInteractions{Matched: 3}
-	if complete := render(run); !strings.Contains(complete, "Fully synchronized") {
+	if complete := render(run); !strings.Contains(complete, "All confirmed records published") {
 		t.Fatalf("complete: %s", complete)
 	}
 }

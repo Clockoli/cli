@@ -163,216 +163,285 @@ func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInf
 	renderLifecycleStatus(terminalui.New(out), connection, mode, d, sched, runtimeKnown, git, p, now)
 }
 
-func renderLifecycleStatus(ui terminalui.UI, connection clockoligit.ConnectionInfo, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
+type lifecycleScreen int
+
+const (
+	screenStarting lifecycleScreen = iota
+	screenCollecting
+	screenMatching
+	screenPublishing
+	screenWaiting
+	screenRetry
+	screenBlocked
+	screenStopped
+)
+
+type lifecycleView struct {
+	screen   lifecycleScreen
+	header   string
+	headline string
+	tone     terminalui.Tone
+	detail   string
+}
+
+func currentLifecycle(mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) lifecycleView {
 	active := sched.loaded && sched.active
 	if sched.loaded && !runtimeKnown && d.Started > 0 && d.Started <= now.UnixMilli() && now.Sub(time.UnixMilli(d.Started)) < 20*time.Minute {
 		active = d.Finished == 0 || d.Publishing
 	}
-	collecting := active && !d.Publishing && d.Phase == "collecting"
-	matching := active && !d.Publishing && d.Phase == "matching"
-	publishing := active && d.Publishing
 	lastWake := max(d.Started, d.Finished)
 	stale := sched.loaded && !active && sched.interval > 0 && lastWake > 0 && now.Sub(time.UnixMilli(lastWake)) > 3*sched.interval
-	limited := false
-	for _, source := range d.Sources {
-		limited = limited || source.State == "partial" || source.Missing > 0
-	}
-	blocked := d.Backlog.Reason == "historical_sources_not_ready" && d.Backlog.Published == 0 ||
-		d.Backlog.Reason == "pending_inventory_failed" || d.Interactions != nil && d.Interactions.LocalRejected > 0
-	gitBlocked := strings.Contains(p.LastError, "ssh_unavailable") || strings.Contains(p.LastError, "lineage") ||
-		strings.Contains(p.LastError, "unexpected AI changes") || strings.Contains(p.LastError, "push rejected") || strings.Contains(p.LastError, "write access") ||
-		git.Reason == "ssh_unavailable"
+	gitIssue := p.LastError + git.Reason
 	retry := d.Retry || d.ProviderState == "failed" || p.LastError != "" || git.Reason == "remote_unavailable"
-	complete := !limited && !d.Partial && d.NativeDeferred == 0 && d.Resources.Deferred == 0 &&
-		p.UnprovenAssignments == 0 && p.DeferredMeasurements == 0 && d.Matching > 0 && d.Collection > 0 &&
-		d.Backlog.Recent+d.Backlog.Historical == 0 && p.Enabled && p.PendingKnown && p.Pending == 0 &&
-		d.Interactions != nil && d.Interactions.Awaiting+d.Interactions.Unresolved+d.Interactions.Technical == 0
 
-	state, tone, action := "Stopped", terminalui.Muted, "Run clockoli start to resume."
 	switch {
 	case mode == "stopped" && sched.loaded:
-		state, tone, action = "Stopping", terminalui.Active, "No action needed."
+		return lifecycleView{screenStopped, "Stopping", "STOPPING BACKGROUND TRACKING", terminalui.Active, ""}
 	case !sched.loaded && mode == "running":
-		state, tone, action = "Scheduler inactive", terminalui.Failure, "Run clockoli start to load the scheduler."
+		return lifecycleView{screenBlocked, "Inactive", "PROCESSING BLOCKED", terminalui.Failure, "The background service is inactive. Run clockoli start."}
 	case !sched.loaded:
-	case publishing:
-		state, tone, action = "Publishing", terminalui.Active, "No action needed."
-	case collecting:
-		state, tone, action = "Collecting", terminalui.Active, "No action needed."
-	case matching:
-		state, tone, action = "Matching", terminalui.Active, "No action needed."
+		return lifecycleView{screenStopped, "Stopped", "TRACKING IS STOPPED", terminalui.Active, "Run clockoli start to resume tracking."}
+	case active && d.Publishing:
+		return lifecycleView{screenPublishing, "Running", "PUBLISHING TO GITHUB", terminalui.Working, ""}
+	case active && d.Phase == "collecting":
+		return lifecycleView{screenCollecting, "Running", "COLLECTING AGENT HISTORY", terminalui.Working, ""}
+	case active && d.Phase == "matching":
+		return lifecycleView{screenMatching, "Running", "MATCHING REQUESTS TO TASKS", terminalui.Working, ""}
+	case active && d.Phase == "waiting":
+		return lifecycleView{screenStarting, "Running", "CHECKING TASK DATA", terminalui.Working, ""}
 	case stale:
-		state, tone, action = "Scheduler stale", terminalui.Failure, "Check the background job. A scheduled wake is overdue."
+		return lifecycleView{screenBlocked, "Overdue", "PROCESSING BLOCKED", terminalui.Failure, "A scheduled run is overdue. Check the background service."}
 	case d.ProviderState == "unavailable":
-		state, tone, action = "Attribution blocked", terminalui.Failure, "Make Codex CLI available to the background service."
+		return lifecycleView{screenBlocked, "Blocked", "PROCESSING BLOCKED", terminalui.Failure, "Make Codex CLI available to the background service."}
 	case d.Reason == "git_input_configuration_unavailable" || d.Reason == "git_input_scope_unbound" || d.Reason == "git_input_lineage_unverified":
-		state, tone, action = "Attribution blocked", terminalui.Failure, "Check the verified Git connection and task history."
-	case strings.HasPrefix(d.Reason, "git_input_"):
-		state, tone, action = "Waiting for task data", terminalui.Active, "Clockoli will retry the Git snapshot. No action needed."
-	case gitBlocked:
-		state, tone, action = "Publication blocked", terminalui.Failure, lifecycleGitIssue(p.LastError+git.Reason)
+		return lifecycleView{screenBlocked, "Blocked", "PROCESSING BLOCKED", terminalui.Failure, "Check the Git connection and task history."}
+	case d.Backlog.Reason == "pending_inventory_failed":
+		return lifecycleView{screenBlocked, "Blocked", "PROCESSING BLOCKED", terminalui.Failure, "Clockoli could not read pending work. Check the local activity store."}
+	case strings.Contains(gitIssue, "ssh_unavailable") || strings.Contains(gitIssue, "lineage") ||
+		strings.Contains(gitIssue, "unexpected AI changes") || strings.Contains(gitIssue, "push rejected") || strings.Contains(gitIssue, "write access"):
+		return lifecycleView{screenBlocked, "Blocked", "PUBLICATION BLOCKED", terminalui.Failure, lifecycleGitIssue(gitIssue)}
 	case sched.failed && !retry:
-		state, tone, action = "Scheduler error", terminalui.Failure, "Check the last scheduled invocation."
+		return lifecycleView{screenBlocked, "Error", "PROCESSING BLOCKED", terminalui.Failure, "The last scheduled run failed. Check the background service."}
+	case strings.HasPrefix(d.Reason, "git_input_"):
+		return lifecycleView{screenRetry, "Running", "WAITING FOR TASK DATA", terminalui.Active, "Clockoli will check Git again."}
 	case retry:
-		state, tone, action = "Waiting for automatic retry", terminalui.Active, "No action needed. Clockoli will check again."
-	case blocked:
-		state, tone, action = "Processing blocked", terminalui.Active, "Clockoli will recheck available evidence. No action needed."
+		detail := "Clockoli will try again on a scheduled run."
+		if p.LastError != "" || git.Reason == "remote_unavailable" {
+			detail = lifecycleGitIssue(gitIssue)
+		} else if d.ProviderState == "failed" {
+			detail = "The last Codex request failed. Clockoli will check again."
+		}
+		return lifecycleView{screenRetry, "Running", "WAITING FOR AUTOMATIC RETRY", terminalui.Active, detail}
+	case d.Backlog.Reason == "historical_sources_not_ready" && d.Backlog.Published == 0 ||
+		d.Interactions != nil && d.Interactions.LocalRejected > 0:
+		return lifecycleView{screenBlocked, "Waiting", "PROCESSING BLOCKED", terminalui.Active, "Some requests need more evidence. Clockoli will check again when it becomes available."}
 	case active:
-		state, tone, action = "Preparing the next cycle", terminalui.Active, "No action needed."
+		return lifecycleView{screenStarting, "Running", "PREPARING THE NEXT RUN", terminalui.Working, ""}
 	case d.Started == 0:
-		state, tone, action = "Starting", terminalui.Active, "No action needed. Waiting for the first scheduled wake."
-	case complete:
-		state, tone, action = "Fully synchronized", terminalui.Success, "No action needed."
+		return lifecycleView{screenStarting, "Starting", "STARTING BACKGROUND TRACKING", terminalui.Working, ""}
 	default:
-		state, tone, action = "Waiting for the next cycle", terminalui.Muted, "No action needed."
-	}
-	ui.Title("Clockoli", tone, state)
-	if connection.Repository != "" {
-		ui.Text(connection.Repository + " · " + connection.Account)
-	}
-	ui.Field("Action", action)
-	ui.Blank()
-
-	ui.Heading("Collection")
-	if collecting {
-		ui.Field("Stage", "Reading native histories · "+stageElapsed(now, d, 0))
-	}
-	var committed, unread int64
-	for _, source := range d.Sources {
-		committed += source.CommittedBytes
-		unread += source.UnreadBytes
-	}
-	if committed > 0 {
-		ui.Progress(committed, committed+unread, fmt.Sprintf("%s / %s scanned", nativeSize(committed), nativeSize(committed+unread)))
-	}
-	if unread > 0 {
-		ui.Field("Unread", nativeSize(unread)+" in scanned journals")
-	} else if committed == 0 {
-		ui.Indeterminate("Native total unknown", collecting, now)
-	}
-	if count := d.VerifiedRequests; count != nil {
-		ui.Field("Human requests", fmt.Sprintf("%d verified in the recent projection", *count))
-	} else {
-		ui.Field("Human requests", "Awaiting native verification")
-	}
-	if sched.loaded && !collecting && !stale {
-		due := time.UnixMilli(d.Started).Add(sched.interval)
-		if sched.interval > 0 && d.Started > 0 && due.After(now) {
-			ui.Field("Next collection", "in "+countdown(due.Sub(now)))
-		} else {
-			ui.Field("Next collection", "waiting for scheduler")
-		}
-	}
-	for _, source := range d.Sources {
-		switch source.ErrorCode {
-		case "":
-			continue
-		case "budget":
-			ui.Note(terminalui.Active, source.Harness+" history continues next cycle")
-		case "record_incomplete":
-			ui.Note(terminalui.Active, source.Harness+" is waiting for the last journal record")
-		default:
-			ui.Note(terminalui.Active, source.Harness+" collection needs another check ("+strings.ReplaceAll(source.ErrorCode, "_", " ")+")")
-		}
-	}
-
-	ui.Blank()
-	ui.Heading("Attribution")
-	if matching {
-		label := "Preparing or saving decisions"
-		started := int64(0)
-		if d.ProviderState == "active" {
-			label = "Codex processing"
-			if p := d.Progress; p != nil && p.Packet > 0 {
-				label += fmt.Sprintf(" %d requests", p.Packet)
-				started = p.PacketStarted
-			}
-		}
-		ui.Field("Stage", label+" · "+stageElapsed(now, d, started))
-	}
-	if plan := d.Progress; matching && plan != nil && plan.Total > 0 {
-		done := plan.processed()
-		ui.Progress(int64(done), int64(plan.Total), fmt.Sprintf("%d / %d in this plan", done, plan.Total))
-		renderDecisions(ui, plan.Matched, plan.Unrelated, plan.Unresolved, plan.Technical)
-		ui.Field("Remaining", fmt.Sprintf("%d in this plan", max(0, plan.Total-done)))
-	} else {
-		if plan := d.Progress; plan != nil && plan.Total > 0 {
-			ui.Progress(int64(plan.processed()), int64(plan.Total), fmt.Sprintf("%d / %d in the last plan", plan.processed(), plan.Total))
-		} else {
-			ui.Indeterminate("Eligible request total unknown", matching, now)
-		}
-		if c := d.Interactions; c != nil {
-			ui.Field("Processed", fmt.Sprintf("%d saved decisions", c.Matched+c.Unrelated+c.Unresolved+c.Technical+c.LocalRejected))
-			renderDecisions(ui, c.Matched, c.Unrelated, c.Unresolved, c.Technical+c.LocalRejected)
-			if c.Awaiting > 0 {
-				ui.Field("Remaining", fmt.Sprintf("Unknown · %d awaiting a task", c.Awaiting))
-			} else if complete {
-				ui.Field("Remaining", "No verified work pending")
-			} else {
-				ui.Field("Remaining", "Unknown until verified")
-			}
-		}
-	}
-	switch {
-	case !sched.loaded || stale || matching:
-	case d.Retry || d.ProviderState == "failed":
-		ui.Field("Next attribution", "retry on a scheduled wake")
-	case d.SemanticIntervalMS > 0 && d.matchAnchor() > 0:
-		due := time.UnixMilli(d.matchAnchor() + d.SemanticIntervalMS)
-		if due.After(now) {
-			ui.Field("Next attribution", "eligible in "+countdown(due.Sub(now)))
-		} else {
-			ui.Field("Next attribution", "eligible on the next wake")
-		}
-	case d.Matching == 0:
-		ui.Field("Next attribution", "awaiting first eligible work")
-	}
-	if d.ProviderState == "failed" && !matching {
-		ui.Note(terminalui.Active, "Last Codex request failed")
-	}
-	if blocked && !matching && d.NativeDeferred > 0 {
-		ui.Note(terminalui.Active, "Native evidence needs another check")
-	}
-	if d.Interactions != nil && d.Interactions.LocalRejected > 0 {
-		ui.Note(terminalui.Active, fmt.Sprintf("%d requests withheld before inference", d.Interactions.LocalRejected))
-	}
-
-	ui.Blank()
-	ui.Heading("Git synchronization")
-	if publishing {
-		ui.Field("Stage", "Publishing to Git · "+stageElapsed(now, d, 0))
-	}
-	if counts := p.Requests; p.PendingKnown && counts != nil {
-		if counts.Eligible > 0 {
-			ui.Progress(int64(counts.Published), int64(counts.Eligible), fmt.Sprintf("%d / %d published", counts.Published, counts.Eligible))
-		} else {
-			ui.Field("Published", "0 eligible requests")
-		}
-	} else if d.RemoteRecords != nil {
-		ui.Field("Published", fmt.Sprintf("%d at last verification · eligible total unknown", *d.RemoteRecords))
-	} else {
-		ui.Indeterminate("Publication total unknown", publishing, now)
-	}
-	if p.PendingKnown {
-		ui.Field("Pending Git", fmt.Sprintf("%d record changes", p.Pending))
-	} else {
-		ui.Field("Pending Git", "Awaiting verification")
-	}
-	if p.LastSuccess != nil {
-		ui.Field("Last publication", statusTime(p.LastSuccess.UnixMilli()))
-	}
-	if !gitBlocked && p.LastError != "" {
-		ui.Note(terminalui.Active, lifecycleGitIssue(p.LastError))
-	} else if git.Reason == "remote_unavailable" {
-		ui.Note(terminalui.Active, "Git connection unavailable. The scheduler will retry.")
-	}
-	if p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 {
-		ui.Note(terminalui.Active, fmt.Sprintf("%d requests need current evidence · %d measurements deferred", p.UnprovenAssignments, p.DeferredMeasurements))
+		return lifecycleView{screenWaiting, "Running", "WAITING FOR NEXT COLLECTION", terminalui.Active, ""}
 	}
 }
 
-func renderDecisions(ui terminalui.UI, matched, unrelated, unresolved, failures int) {
-	ui.Text(fmt.Sprintf("Matched %d · Unrelated %d · Unresolved %d · Technical failures %d", matched, unrelated, unresolved, failures))
+func renderLifecycleStatus(ui terminalui.UI, connection clockoligit.ConnectionInfo, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
+	view := currentLifecycle(mode, d, sched, runtimeKnown, git, p, now)
+	ui.Title("Clockoli", view.tone, view.header)
+	if connection.Repository != "" {
+		ui.Text(connection.Repository)
+	}
+	ui.Blank()
+	ui.Emphasis(view.headline)
+	ui.Blank()
+
+	switch view.screen {
+	case screenCollecting:
+		renderCollectionActivity(ui, d, now)
+	case screenMatching:
+		renderMatchingActivity(ui, d, now)
+	case screenPublishing:
+		renderPublicationActivity(ui, p, d, now)
+	case screenStarting:
+		ui.Spinner("Getting ready", now)
+		ui.Text("Next · Read agent history")
+	case screenWaiting, screenRetry:
+		renderNextCollection(ui, d, sched, now)
+		if view.detail != "" {
+			ui.Text(view.detail)
+		}
+		if view.screen == screenWaiting {
+			ui.Blank()
+			if d.SemanticIntervalMS > 0 && d.matchAnchor() > 0 {
+				remaining := time.UnixMilli(d.matchAnchor() + d.SemanticIntervalMS).Sub(now)
+				if remaining > 0 {
+					ui.Text("Matching eligible in " + countdown(remaining))
+				} else {
+					ui.Text("Matching eligible on the next scheduled run")
+				}
+			} else {
+				ui.Text("Matching begins after eligible work is found")
+			}
+		}
+		renderStatusSummary(ui, d, p, now, view.screen == screenWaiting)
+	case screenBlocked, screenStopped:
+		ui.Text(view.detail)
+		renderStatusSummary(ui, d, p, now, view.screen == screenWaiting)
+	}
+	if view.screen != screenStopped && view.tone != terminalui.Failure {
+		ui.Blank()
+		ui.Text("No action required.")
+	}
+}
+
+func renderNextCollection(ui terminalui.UI, d dailyRun, sched schedulerRuntime, now time.Time) {
+	if d.Started > 0 && sched.interval > 0 {
+		elapsed := now.Sub(time.UnixMilli(d.Started))
+		if elapsed >= 0 && elapsed < sched.interval {
+			remaining := int64((sched.interval - elapsed + time.Second - 1) / time.Second)
+			ui.Countdown(fmt.Sprintf("%02dm %02ds", remaining/60, remaining%60))
+			ui.Meter(int64(elapsed), int64(sched.interval), terminalui.Active)
+			return
+		}
+	}
+	ui.Text("Waiting for the scheduler")
+}
+
+func renderCollectionActivity(ui terminalui.UI, d dailyRun, now time.Time) {
+	if source := d.Collecting; source != nil && source.Index >= 0 && source.Index < source.Total {
+		ui.Emphasis(fmt.Sprintf("%s · source %d of %d", agentDisplayName(source.Harness), source.Index+1, source.Total))
+		ui.Meter(int64(source.Index), int64(source.Total), terminalui.Working)
+		checks := fmt.Sprintf("%d / %d sources checked", source.Index, source.Total)
+		if source.CheckedBytes > 0 {
+			checks += " · " + nativeSize(source.CheckedBytes) + " verified"
+		}
+		ui.Spinner(checks+" · "+stageElapsed(now, d, 0), now)
+	} else {
+		ui.Scanning(now)
+		ui.Text("Finding agent sources · " + stageElapsed(now, d, 0))
+	}
+	var statuses []string
+	for _, source := range d.Sources {
+		label := ""
+		switch {
+		case source.ErrorCode == "budget":
+			label = "more to read"
+		case source.ErrorCode == "record_incomplete":
+			label = "waiting for the last record"
+		case source.State == "partial":
+			label = "will recheck"
+		case source.State == "complete":
+			label = "read"
+		}
+		if label != "" {
+			statuses = append(statuses, agentDisplayName(source.Harness)+" "+label)
+		}
+	}
+	if len(statuses) > 0 {
+		ui.Text("Last scan · " + strings.Join(statuses, " · "))
+	}
+	ui.Blank()
+	if d.Retry {
+		ui.Text("Next · Check requests for matching")
+	} else {
+		ui.Text("Next · Check for records ready to publish")
+	}
+}
+
+func agentDisplayName(name string) string {
+	switch name {
+	case "codex":
+		return "Codex"
+	case "claude":
+		return "Claude Code"
+	case "hermes":
+		return "Hermes"
+	case "opencode":
+		return "OpenCode"
+	default:
+		return "Agent history"
+	}
+}
+
+func renderMatchingActivity(ui terminalui.UI, d dailyRun, now time.Time) {
+	plan := d.Progress
+	if plan != nil && plan.Total > 0 && plan.processed() <= plan.Total {
+		done := plan.processed()
+		ui.Emphasis(fmt.Sprintf("%d / %d requests processed", done, plan.Total))
+		ui.Meter(int64(done), int64(plan.Total), terminalui.Working)
+		ui.Text(fmt.Sprintf("%d remaining", plan.Total-done))
+		ui.Text(decisionSummary(plan.Matched, plan.Unrelated, plan.Unresolved, plan.Technical))
+	} else {
+		ui.Scanning(now)
+	}
+	if d.ProviderState == "active" {
+		start := int64(0)
+		label := "Codex is reviewing requests"
+		if plan != nil && plan.Packet > 0 {
+			label = fmt.Sprintf("Codex is reviewing %d requests", plan.Packet)
+			start = plan.PacketStarted
+		}
+		ui.Spinner(label+" · "+stageElapsed(now, d, start), now)
+	} else {
+		ui.Text("Checking requests and decisions · " + stageElapsed(now, d, 0))
+	}
+	ui.Blank()
+	ui.Text("Next · Save decisions and check for records ready to publish")
+}
+
+func decisionSummary(matched, unrelated, unresolved, failures int) string {
+	summary := fmt.Sprintf("%d matched · %d unrelated · %d unresolved", matched, unrelated, unresolved)
+	if failures > 0 {
+		summary += fmt.Sprintf(" · %d failed", failures)
+	}
+	return summary
+}
+
+func renderPublicationActivity(ui terminalui.UI, p clockoligit.AIOutput, d dailyRun, now time.Time) {
+	switch {
+	case p.PendingKnown && p.Pending > 0 && p.Requests != nil && p.Requests.Eligible > 0 && p.Requests.Published < p.Requests.Eligible:
+		ui.Emphasis(fmt.Sprintf("%d / %d requests published", p.Requests.Published, p.Requests.Eligible))
+		ui.Meter(int64(p.Requests.Published), int64(p.Requests.Eligible), terminalui.Working)
+		ui.Spinner(fmt.Sprintf("Syncing %d changes · %s", p.Pending, stageElapsed(now, d, 0)), now)
+	case p.PendingKnown && p.Pending > 0:
+		ui.Spinner(fmt.Sprintf("Syncing %d changes · %s", p.Pending, stageElapsed(now, d, 0)), now)
+	default:
+		ui.Scanning(now)
+		ui.Text("Checking published records · " + stageElapsed(now, d, 0))
+	}
+	ui.Blank()
+	ui.Text("Next · Verify the update on GitHub")
+}
+
+func renderStatusSummary(ui terminalui.UI, d dailyRun, p clockoligit.AIOutput, now time.Time, showSuccess bool) {
+	var parts []string
+	if p.Requests != nil && p.PendingKnown {
+		parts = append(parts, fmt.Sprintf("%d published", p.Requests.Published))
+	} else if d.RemoteRecords != nil {
+		parts = append(parts, fmt.Sprintf("%d published", *d.RemoteRecords))
+	}
+	if c := d.Interactions; c != nil {
+		parts = append(parts, fmt.Sprintf("%d unrelated", c.Unrelated), fmt.Sprintf("%d unresolved", c.Unresolved))
+		if c.Technical > 0 {
+			parts = append(parts, fmt.Sprintf("%d failed", c.Technical))
+		}
+	}
+	if len(parts) > 0 {
+		ui.Blank()
+		ui.Emphasis(strings.Join(parts, " · "))
+	}
+	if showSuccess && p.Enabled && p.PendingKnown && p.Pending == 0 && p.LastError == "" && p.UnprovenAssignments == 0 {
+		ui.Note(terminalui.Success, "All confirmed records published")
+	} else if p.PendingKnown && p.Pending > 0 {
+		ui.Text(fmt.Sprintf("%d changes still to publish", p.Pending))
+	}
+	if p.LastSuccess != nil {
+		last := p.LastSuccess.Local()
+		format := "2 Jan 15:04:05"
+		if now.Local().YearDay() == last.YearDay() && now.Local().Year() == last.Year() {
+			format = "15:04:05"
+		}
+		ui.Text("Last sync · " + last.Format(format))
+	}
 }
 
 func nativeSize(n int64) string {

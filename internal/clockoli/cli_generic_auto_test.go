@@ -39,7 +39,7 @@ func TestGenericAuthorizedAutomaticGroup(t *testing.T) {
 	for attempt := 0; attempt < 2; attempt++ {
 		var collected, errors bytes.Buffer
 		var g *genericPass
-		if code := collectPass([]string{"collect"}, &collected, &errors, &g); code != 0 {
+		if code := collectPass([]string{"collect"}, &collected, &errors, &g, nil); code != 0 {
 			t.Fatal(errors.String())
 		}
 		var collection collectionReport

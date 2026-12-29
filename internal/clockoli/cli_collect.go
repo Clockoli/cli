@@ -45,11 +45,20 @@ type collectionReport struct {
 // remain explicit instead of silently reporting a complete all-agent result.
 func runPersistentCollect(args []string, stdout, stderr io.Writer) int {
 	var configured *genericPass
-	return collectPass(args, stdout, stderr, &configured)
+	return collectPass(args, stdout, stderr, &configured, nil)
+}
+
+// collectionActivity is display-only. Index counts previously checked
+// paths in the current harness inventory; no current file path is stored.
+type collectionActivity struct {
+	Harness      string `json:"harness"`
+	Index        int    `json:"index"`
+	Total        int    `json:"total"`
+	CheckedBytes int64  `json:"checked_bytes,omitempty"`
 }
 
 // A nil output suppresses extra discovery for restricted sync commands.
-func collectPass(args []string, stdout, stderr io.Writer, configured **genericPass) int {
+func collectPass(args []string, stdout, stderr io.Writer, configured **genericPass, progress func(collectionActivity)) int {
 	flags := flag.NewFlagSet("collect", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("db", "", "local activity database")
@@ -222,7 +231,7 @@ func collectPass(args []string, stdout, stderr io.Writer, configured **genericPa
 			}
 			sort.SliceStable(sources, func(i, j int) bool { return ranks[sources[i].Path] < ranks[sources[j].Path] })
 		}
-		for _, source := range sources {
+		for index, source := range sources {
 			var codexID string
 			if item.Harness == "codex" {
 				id, err := activitycollect.ResolveCodexSource(ctx, store, source)
@@ -234,6 +243,9 @@ func collectPass(args []string, stdout, stderr io.Writer, configured **genericPa
 					continue
 				}
 				codexID = id
+			}
+			if progress != nil {
+				progress(collectionActivity{Harness: item.Harness, Index: index, Total: len(sources), CheckedBytes: item.CommittedBytes})
 			}
 			var out activitycollect.Outcome
 			var readErr error

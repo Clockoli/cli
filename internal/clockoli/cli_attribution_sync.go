@@ -241,6 +241,7 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 		}
 		d.Started = now.UnixMilli()
 		d.Publishing = false
+		d.Collecting = nil
 		if matchNow {
 			d.Progress = nil
 		}
@@ -307,7 +308,24 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 	if !*codexOnly && !*hermesOnly && *session == "" {
 		opt = &generic
 	}
-	code := collectPass([]string{"collect", "--activity-start-utc", window.Start.Format(time.RFC3339Nano), "--activity-end-utc", window.End.Format(time.RFC3339Nano)}, &collected, diag, opt)
+	var observeCollection func(collectionActivity)
+	if d != nil {
+		var last time.Time
+		observeCollection = func(current collectionActivity) {
+			// Fast sources can finish between terminal redraws. Publish a
+			// bounded sample of their actual progress, without delaying reads.
+			now := time.Now()
+			if d.Collecting != nil && d.Collecting.Harness == current.Harness && now.Sub(last) < 250*time.Millisecond {
+				return
+			}
+			d.Collecting, last = &current, now
+			_ = d.persistLocal()
+		}
+	}
+	code := collectPass([]string{"collect", "--activity-start-utc", window.Start.Format(time.RFC3339Nano), "--activity-end-utc", window.End.Format(time.RFC3339Nano)}, &collected, diag, opt, observeCollection)
+	if d != nil {
+		d.Collecting = nil
+	}
 	if code != 0 {
 		return attributionResult(out, diag, attributionSyncReport("partial", "collection_unavailable"), 1)
 	}

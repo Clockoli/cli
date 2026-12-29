@@ -31,7 +31,17 @@ func Watch(ctx context.Context, out io.Writer, render func(UI) error) error {
 			frame.Reset()
 			ui.Note(Failure, err.Error())
 		}
-		lines := fitWatchFrame(frame.String(), ui.rows)
+		// Keep the exit hint visible, including when the activity must
+		// be clipped on a short terminal.
+		lines := fitWatchFrame(frame.String(), ui.rows-1)
+		footer := "Ctrl+C — exit view · Tracking continues"
+		if size(footer) >= ui.cells {
+			footer = "Ctrl+C — tracking continues"
+		}
+		if size(footer) >= ui.cells {
+			footer = "Ctrl+C — exit view"
+		}
+		lines = append(lines, footer)
 		if previous > 0 {
 			// Move to column one on the first line of the previous frame.
 			if _, err := fmt.Fprintf(out, "\x1b[%dF\x1b[J", previous); err != nil {

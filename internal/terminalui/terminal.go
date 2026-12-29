@@ -19,6 +19,7 @@ const (
 	Active
 	Failure
 	Muted
+	Working
 )
 
 type UI struct {
@@ -80,13 +81,13 @@ func (u UI) Title(label string, tone Tone, status string) {
 
 func (u UI) marker(tone Tone) string {
 	if u.ansi {
-		return [...]string{"✓", "◌", "!", "·"}[tone]
+		return [...]string{"✓", "◌", "!", "·", "●"}[tone]
 	}
-	return [...]string{"[ok]", "[..]", "[!]", "[-]"}[tone]
+	return [...]string{"[ok]", "[..]", "[!]", "[-]", "[>>]"}[tone]
 }
 
 func (u UI) tint(s string, tone Tone) string {
-	return u.styled(s, [...]string{"32", "33", "31", "2"}[tone])
+	return u.styled(s, [...]string{"32", "33", "31", "2", "94"}[tone])
 }
 
 func (u UI) Note(tone Tone, value string) {
@@ -161,23 +162,54 @@ func (u UI) progress(completed, total int64, count string, maxWidth int) {
 	fmt.Fprintf(u.out, "[%s%s] %s\n", u.tint(strings.Repeat(full, n), Success), u.tint(strings.Repeat(empty, cells-n), Muted), count)
 }
 
-// Indeterminate uses a moving segment only during active work. The
-// accompanying label states that the total is unknown.
-func (u UI) Indeterminate(label string, active bool, now time.Time) {
-	cells := min(24, u.cells-size(label)-4)
-	if cells < 6 {
-		u.Text(label)
+// Emphasis uses the terminal foreground for readable labels and values.
+func (u UI) Emphasis(value string) {
+	if size(value) >= u.cells {
+		u.Text(value)
+	} else {
+		fmt.Fprintln(u.out, u.styled(value, "1"))
+	}
+}
+
+func (u UI) Countdown(value string) {
+	if size(value) >= u.cells {
+		u.Text(value)
+	} else {
+		fmt.Fprintln(u.out, u.styled(value, "1;33"))
+	}
+}
+
+func (u UI) Meter(done, total int64, tone Tone) {
+	if total <= 0 || done < 0 || done > total {
 		return
 	}
-	if !active {
-		fmt.Fprintf(u.out, "[%s] %s\n", u.tint(strings.Repeat("·", cells), Muted), label)
+	cells := min(36, u.cells-3)
+	if cells < 4 {
 		return
 	}
-	at := int(now.Unix() % int64(cells-2))
-	if at < 0 {
-		at = 0
+	n := int(float64(done) / float64(total) * float64(cells))
+	full, empty := "#", "-"
+	if u.ansi {
+		full, empty = "█", "─"
 	}
-	fmt.Fprintf(u.out, "[%s%s%s] %s\n", strings.Repeat("·", at), u.tint("━━━", Active), strings.Repeat("·", cells-3-at), label)
+	fmt.Fprintln(u.out, "["+u.tint(strings.Repeat(full, n), tone)+strings.Repeat(empty, cells-n)+"]")
+}
+
+// Scanning animates a rail without assigning a fraction to unknown work.
+func (u UI) Scanning(now time.Time) {
+	cells := min(36, u.cells-3)
+	if cells < 4 {
+		return
+	}
+	at := int(uint64(now.Unix()) % uint64(cells-2))
+	fmt.Fprintln(u.out, "["+strings.Repeat("·", at)+u.tint("━━━", Working)+strings.Repeat("·", cells-3-at)+"]")
+}
+
+func (u UI) Spinner(label string, now time.Time) {
+	frames := []rune("◐◓◑◒")
+	mark := string(frames[uint64(now.Unix())%uint64(len(frames))])
+	prefix := mark + " "
+	u.write(prefix, u.tint(prefix, Working), "  ", label)
 }
 
 func (u UI) Stage(label string) func(error) {

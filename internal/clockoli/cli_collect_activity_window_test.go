@@ -150,3 +150,37 @@ func TestNormalCollectBoundsNativeActivityAndKeepsLaterChanges(t *testing.T) {
 		t.Fatalf("OpenCode changed window must reconcile eligible evidence: %+v summary=%+v", got, got.Summary)
 	}
 }
+
+func TestCollectionActivityReportsActualSourcesAndVerifiedBytes(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	project := filepath.Join(root, "claude", "projects", "fixture")
+	if err := os.MkdirAll(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"source-a", "source-b"} {
+		line := `{"type":"user","sessionId":"` + id + `","uuid":"` + id +
+			`","timestamp":"2026-12-03T13:00:00Z","message":{"role":"user","content":"fixture"}}` + "\n"
+		if err := os.WriteFile(filepath.Join(project, id+".jsonl"), []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var snapshots []collectionActivity
+	var out, diag bytes.Buffer
+	db := filepath.Join(root, "private", "activity.sqlite")
+	args := []string{"collect", "--db", db, "--harness", "claude"}
+	if code := collectPass(args, &out, &diag, nil, func(snapshot collectionActivity) {
+		snapshots = append(snapshots, snapshot)
+	}); code != 0 {
+		t.Fatalf("collect code %d: %s", code, diag.String())
+	}
+	if len(snapshots) != 2 || snapshots[0] != (collectionActivity{Harness: "claude", Total: 2}) {
+		t.Fatalf("unexpected initial source progress: %+v", snapshots)
+	}
+	second := snapshots[1]
+	if second.Harness != "claude" || second.Index != 1 || second.Total != 2 || second.CheckedBytes <= 0 {
+		t.Fatalf("expected measured progress after first source: %+v", second)
+	}
+}
