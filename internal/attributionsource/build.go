@@ -459,12 +459,11 @@ func (b *builder) jsonl(ctx context.Context, sid string, entry Entry) error {
 	if entry.Prefix != nil && b.tx == nil {
 		b.extractedSources[len(b.extractedSources)-1].NativeSessionID = native
 	}
-	for _, r := range requests {
+	for index, r := range requests {
 		// Native session metadata can follow the first response item. Classify
 		// after reading the complete stream, before indexing any request text.
 		if entry.Agent == "codex" && !b.cohortStart.IsZero() {
-			text, _ := r.text.(string)
-			if reason := invocation.exclusion(text, requests); reason != "" {
+			if reason := invocation.exclusion(index, requests); reason != "" {
 				b.result.Counts[reason]++
 				if b.tx == nil && entry.Prefix != nil && (reason == "excluded_ide_commit_template" || reason == "excluded_ide_context") {
 					// A coordinate can revoke a historical human-turn decision.

@@ -138,8 +138,6 @@ func (s *Store) ReadReconciliationCaseSnapshot(ctx context.Context, scopeID, evi
 	return v, true, nil
 }
 
-// ReconciliationCaseCandidates returns the exact candidate identities from
-// the current publication. Callers must keep the publication version for CAS.
 // RecordReconciliationReviewAttempt keeps the previous decision active while
 // recording when a provider review was attempted. A failed review never
 // replaces its confirmed predecessor.
@@ -151,6 +149,8 @@ func (s *Store) RecordReconciliationReviewAttempt(ctx context.Context, scope, ev
 	return err
 }
 
+// ReconciliationCaseCandidates returns the exact candidate identities from
+// the current publication. Callers must keep the publication version for CAS.
 func (s *Store) ReconciliationCaseCandidates(ctx context.Context, scope, evidence, algorithm, model, prompt string, version int64) (map[string]bool, error) {
 	if !digest(scope) || !digest(evidence) || !validLabel(algorithm) || !validLabel(model) || !validLabel(prompt) || version <= 0 {
 		return nil, errors.New("activitystore: invalid reconciliation case key")

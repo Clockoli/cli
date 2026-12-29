@@ -311,6 +311,9 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if read.Partial || readErr != nil {
 			status = "partial"
 			code = failureCode(readErr)
+			if readErr == nil && read.Cursor.Offset < read.Cursor.SourceSize {
+				code = "record_incomplete"
+			}
 		}
 		var expected *activitystore.CursorState
 		if exists {
@@ -400,7 +403,11 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		// A partial last line adds no evidence. Keep the prior complete cursor,
 		// record the failed scan independently and retry this suffix on the next wake.
 		if exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
-			return deferredJSONLAppend(ctx, store, sourceID, source.Harness, previous, code, readErr)
+			out, err := deferredJSONLAppend(ctx, store, sourceID, source.Harness, previous, code, readErr)
+			if err == nil {
+				out.UnreadBytes = next.SourceSize - next.Offset
+			}
+			return out, err
 		}
 		// A budget stop or a partial final line leaves a committed record
 		// boundary. The scan outcome remains partial, with no EOF cache entry.
@@ -504,7 +511,7 @@ func markPartial(ctx context.Context, store *activitystore.Store, id string, sou
 func partialCode(code string) string {
 	// Store error-code allowlist predates budget stops. Keep the public outcome
 	// distinct, but never persist this as a parse or invalid-data error.
-	if code == "budget" {
+	if code == "budget" || code == "record_incomplete" {
 		return "unknown"
 	}
 	if code == "" {

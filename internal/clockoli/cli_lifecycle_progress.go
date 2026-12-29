@@ -230,6 +230,8 @@ func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInf
 						why += fmt.Sprintf(" · %.1f MiB unread in scanned journals", float64(source.UnreadBytes)/(1<<20))
 					}
 				}
+			} else if source.ErrorCode == "record_incomplete" {
+				why = "waiting for the last journal record to finish"
 			} else if source.ErrorCode != "" {
 				why += " (" + strings.ReplaceAll(source.ErrorCode, "_", " ") + ")"
 			}

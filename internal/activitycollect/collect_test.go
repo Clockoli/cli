@@ -1107,3 +1107,27 @@ func TestNativeCollectionProgressAcrossBoundedWakes(t *testing.T) {
 		t.Fatalf("EOF replay: %+v %v", out, err)
 	}
 }
+
+func TestCollectionReportsUnfinishedRecordWithoutBlockingPrefix(t *testing.T) {
+	s, _, src := fixture(t)
+	ctx := context.Background()
+	appendLines(t, src.Path, meta, started)
+	if _, err := Collect(ctx, s, src); err != nil {
+		t.Fatal(err)
+	}
+	prefix := summary(t, s)
+	if err := os.WriteFile(src.Path, []byte(meta+"\n"+started+"\n"+complete), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Collect(ctx, s, src)
+	if err != nil || out.ErrorCode != "record_incomplete" || out.UnreadBytes != int64(len(complete)) || out.AdvancedBytes != 0 || summary(t, s).Observations != prefix.Observations {
+		t.Fatalf("partial append: %+v %v", out, err)
+	}
+	if err := os.WriteFile(src.Path, []byte(meta+"\n"+started+"\n"+complete+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = Collect(ctx, s, src)
+	if err != nil || out.Status != "complete" || out.Observations != 1 || summary(t, s).Observations != prefix.Observations+1 {
+		t.Fatalf("completed append: %+v %v", out, err)
+	}
+}

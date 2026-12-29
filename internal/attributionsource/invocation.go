@@ -36,7 +36,8 @@ func (i *codexInvocation) observe(meta map[string]any) {
 	}
 }
 
-func (i codexInvocation) exclusion(text string, requests []request) string {
+func (i codexInvocation) exclusion(index int, requests []request) string {
+	text, _ := requests[index].text.(string)
 	// An older exec trace may lack cwd. Require the protocol envelope
 	// as well as the non-interactive launcher, never just its opening line.
 	if i.automated || (i.exec && strings.HasPrefix(text, attributionprovider.BatchPreamble)) {
@@ -48,13 +49,23 @@ func (i codexInvocation) exclusion(text string, requests []request) string {
 			return "excluded_ide_context"
 		}
 		if strings.HasPrefix(text, "Write a Git commit message for the supplied changes.") {
-			for _, r := range requests {
+			prefaced := false
+			for _, r := range requests[:index] {
 				preface, _ := r.text.(string)
 				preface = strings.TrimSpace(preface)
-				if strings.HasPrefix(preface, "# AGENTS.md instructions") ||
-					strings.HasPrefix(preface, "<environment_context>") && strings.HasSuffix(preface, "</environment_context>") {
-					return "excluded_ide_commit_template"
+				switch {
+				case strings.HasPrefix(preface, "# AGENTS.md instructions") ||
+					strings.HasPrefix(preface, "<environment_context>") && strings.HasSuffix(preface, "</environment_context>"):
+					prefaced = true
+				case strings.HasPrefix(preface, "context: renderer=air.sessionNotes."):
+					continue
+				default:
+					// An ordinary preceding request makes this a follow-up.
+					return ""
 				}
+			}
+			if prefaced {
+				return "excluded_ide_commit_template"
 			}
 		}
 	}
@@ -72,8 +83,8 @@ func InvocationMask(metadata []map[string]any, texts []string) []bool {
 		req[i].text = text
 	}
 	mask := make([]bool, len(req))
-	for i, text := range texts {
-		mask[i] = inv.exclusion(text, req) != ""
+	for i := range texts {
+		mask[i] = inv.exclusion(i, req) != ""
 	}
 	return mask
 }
