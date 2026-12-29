@@ -16,7 +16,7 @@ jobs:
           - os: ubuntu-latest
             binary: clockoli
             artifact: clockoli-ubuntu-latest
-          - os: macos-latest
+          - os: macos-15
             binary: clockoli
             artifact: clockoli-macos-arm64
             goarch: arm64
