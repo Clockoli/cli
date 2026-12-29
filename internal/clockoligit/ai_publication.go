@@ -25,24 +25,33 @@ type AIOutput struct {
 	Branch     string `json:"branch,omitempty"`
 	Timezone   string `json:"timezone,omitempty"`
 
-	LastCommit           string            `json:"last_commit,omitempty"`
-	LastSuccess          *time.Time        `json:"last_success,omitempty"`
-	LastError            string            `json:"latest_error,omitempty"`
-	WriteAccess          string            `json:"remote_write_access,omitempty"`
-	UnprovenAssignments  int               `json:"unproven_assignments,omitempty"`
-	DeferredMeasurements int               `json:"deferred_measurements,omitempty"`
-	Pending              int               `json:"pending_records"`
-	Created              int               `json:"created_records"`
-	Updated              int               `json:"updated_records"`
-	Removed              int               `json:"removed_records"`
-	Files                int               `json:"changed_files"`
-	PendingKnown         bool              `json:"pending_count_known"`
-	ElapsedMS            int64             `json:"elapsed_ms,omitempty"`
-	Known                map[string]string `json:"known"`
-	PendingTree          map[string]string `json:"pending_tree,omitempty"`
-	PendingCommit        string            `json:"pending_commit,omitempty"`
-	LedgerRevision       string            `json:"ledger_revision,omitempty"`
+	LastCommit           string             `json:"last_commit,omitempty"`
+	LastSuccess          *time.Time         `json:"last_success,omitempty"`
+	LastError            string             `json:"latest_error,omitempty"`
+	WriteAccess          string             `json:"remote_write_access,omitempty"`
+	UnprovenAssignments  int                `json:"unproven_assignments,omitempty"`
+	DeferredMeasurements int                `json:"deferred_measurements,omitempty"`
+	Pending              int                `json:"pending_records"`
+	Created              int                `json:"created_records"`
+	Updated              int                `json:"updated_records"`
+	Removed              int                `json:"removed_records"`
+	Files                int                `json:"changed_files"`
+	Requests             *AIRequestProgress `json:"request_progress,omitempty"`
+	PendingKnown         bool               `json:"pending_count_known"`
+	ElapsedMS            int64              `json:"elapsed_ms,omitempty"`
+	Known                map[string]string  `json:"known"`
+	PendingTree          map[string]string  `json:"pending_tree,omitempty"`
+	PendingCommit        string             `json:"pending_commit,omitempty"`
+	LedgerRevision       string             `json:"ledger_revision,omitempty"`
 }
+
+// AIRequestProgress compares verified published identities against the
+// assembled publication target. Updates and removals are separate operations.
+type AIRequestProgress struct {
+	Published int `json:"published"`
+	Eligible  int `json:"eligible"`
+}
+
 type AITree struct {
 	Files   map[string][]byte
 	Records []agentrecord.Record
@@ -156,6 +165,7 @@ func runAI(ctx context.Context, dir, action, ledgerRevision string, plan AIPlan,
 		}()
 	}
 	out.PendingKnown = false
+	out.Requests = nil
 	cfg, ref, err := readConnection(dir)
 	if err != nil {
 		return out, errors.New("Git AI connection unavailable")
@@ -226,6 +236,10 @@ func runAI(ctx context.Context, dir, action, ledgerRevision string, plan AIPlan,
 		out.Created, out.Updated, out.Removed, out.Files = changes.Created, changes.Updated, changes.Removed, len(changes.Files)
 		out.Pending = changes.Created + changes.Updated + changes.Removed
 		out.PendingKnown = true
+		retained := len(published.Records) - changes.Removed
+		if retained >= 0 && changes.Created >= 0 {
+			out.Requests = &AIRequestProgress{Published: retained, Eligible: retained + changes.Created}
+		}
 		out.UnprovenAssignments, out.DeferredMeasurements = changes.UnprovenAssignments, changes.DeferredMeasurements
 		switch action {
 		case "plan", "verify":
@@ -265,6 +279,9 @@ func runAI(ctx context.Context, dir, action, ledgerRevision string, plan AIPlan,
 			}
 			now := time.Now().UTC()
 			out.Known, out.LastCommit, out.LastSuccess, out.WriteAccess = result, commit, &now, "confirmed"
+			if out.Requests != nil {
+				out.Requests.Published = out.Requests.Eligible
+			}
 			out.Pending, out.PendingCommit, out.PendingTree, out.LastError, out.LedgerRevision = 0, "", nil, "", ledgerRevision
 			return out, nil
 		}

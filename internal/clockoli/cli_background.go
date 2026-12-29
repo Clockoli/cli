@@ -36,6 +36,8 @@ type dailyHealth struct {
 	Phase       string `json:"phase"`
 }
 type dailyRun struct {
+	StageStarted       int64           `json:"stage_started_ms,omitempty"`
+	VerifiedRequests   *int            `json:"verified_recent_requests,omitempty"`
 	NativeDeferred     int             `json:"native_deferred,omitempty"`
 	SemanticIntervalMS int64           `json:"semantic_interval_ms,omitempty"`
 	InputSource        string          `json:"input_source,omitempty"`
@@ -192,6 +194,7 @@ func (d *dailyRun) persist() error {
 }
 
 func (d *dailyRun) stage(phase string) {
+	d.StageStarted = time.Now().UnixMilli()
 	d.Phase = phase
 	_ = d.persist()
 }
@@ -279,6 +282,7 @@ func runBackground(args []string, out, diag io.Writer) int {
 		code := runSyncPass(nil, out, diag, &r)
 		if shouldPublishBackgroundAI(code, &r) {
 			r.Publishing = true
+			r.StageStarted = time.Now().UnixMilli()
 			_ = r.persist()
 			if count := flushBackgroundAI(root, diag, r.cycleOperation); count != nil {
 				r.RemoteRecords = count

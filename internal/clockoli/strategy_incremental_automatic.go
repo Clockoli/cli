@@ -77,6 +77,9 @@ func strategyAutomaticPassWithGeneric(ctx context.Context, transport clockolitim
 		}
 		events = append(events, more...)
 	}
+	if progress, ok := runner.(lifecycleProvider); ok {
+		progress.discovered(events, start.UnixMilli(), asOf.UnixMilli())
+	}
 	// A source that changed after preparation does not prevent a fresh
 	// preparation of independent evidence. If anything was already sent,
 	// leave the durable receipts for the next wake instead of retrying.

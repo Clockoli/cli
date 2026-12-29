@@ -73,6 +73,24 @@ type lifecycleProgress struct {
 	PacketStarted int64 `json:"packet_started_ms,omitempty"`
 }
 
+func (p lifecycleProgress) processed() int {
+	return p.Matched + p.Unrelated + p.Unresolved + p.Technical
+}
+
+// This count covers the latest verified recent projection. Older work
+// and sources that have yet to be verified are outside its scope.
+func (p lifecycleProvider) discovered(events []d.Event, start, end int64) {
+	ids := make(map[string]struct{})
+	for _, event := range events {
+		if event.Evidence != "" && event.At >= start && event.At < end && !event.ContextOnly && !event.Excluded && !event.Supplemental {
+			ids[event.Evidence] = struct{}{}
+		}
+	}
+	count := len(ids)
+	p.run.VerifiedRequests = &count
+	_ = p.run.persistLocal()
+}
+
 func (p lifecycleProvider) prepare(packets []d.Packet) {
 	progress := &lifecycleProgress{}
 	for _, packet := range packets {
@@ -142,237 +160,259 @@ func statusTime(ms int64) string {
 }
 
 func renderLifecycleProgress(out io.Writer, connection clockoligit.ConnectionInfo, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
-	ui := terminalui.New(out)
+	renderLifecycleStatus(terminalui.New(out), connection, mode, d, sched, runtimeKnown, git, p, now)
+}
+
+func renderLifecycleStatus(ui terminalui.UI, connection clockoligit.ConnectionInfo, mode string, d dailyRun, sched schedulerRuntime, runtimeKnown bool, git clockoligit.ShadowStatus, p clockoligit.AIOutput, now time.Time) {
 	active := sched.loaded && sched.active
 	if sched.loaded && !runtimeKnown && d.Started > 0 && d.Started <= now.UnixMilli() && now.Sub(time.UnixMilli(d.Started)) < 20*time.Minute {
 		active = d.Finished == 0 || d.Publishing
 	}
-	service, tone := "Stopped", terminalui.Muted
+	collecting := active && !d.Publishing && d.Phase == "collecting"
+	matching := active && !d.Publishing && d.Phase == "matching"
+	publishing := active && d.Publishing
 	lastWake := max(d.Started, d.Finished)
-	stale := sched.loaded && !active && sched.interval > 0 && lastWake > 0 &&
-		now.Sub(time.UnixMilli(lastWake)) > 3*sched.interval
-	limited, advancing := false, false
+	stale := sched.loaded && !active && sched.interval > 0 && lastWake > 0 && now.Sub(time.UnixMilli(lastWake)) > 3*sched.interval
+	limited := false
 	for _, source := range d.Sources {
-		limited = limited || source.ErrorCode == "budget"
-		advancing = advancing || source.ErrorCode == "budget" && source.AdvancedBytes > 0
+		limited = limited || source.State == "partial" || source.Missing > 0
 	}
 	blocked := d.Backlog.Reason == "historical_sources_not_ready" && d.Backlog.Published == 0 ||
-		d.Backlog.Reason == "pending_inventory_failed"
-	reviewedBlocked := d.Interactions != nil && d.Interactions.LocalRejected > 0
-	processingComplete := !limited && !d.Partial && d.Matching > 0 && d.Collection > 0 &&
-		d.Backlog.Recent+d.Backlog.Historical == 0 && p.PendingKnown && p.Pending == 0 && p.LastError == ""
+		d.Backlog.Reason == "pending_inventory_failed" || d.Interactions != nil && d.Interactions.LocalRejected > 0
+	gitBlocked := strings.Contains(p.LastError, "ssh_unavailable") || strings.Contains(p.LastError, "lineage") ||
+		strings.Contains(p.LastError, "unexpected AI changes") || strings.Contains(p.LastError, "push rejected") || strings.Contains(p.LastError, "write access") ||
+		git.Reason == "ssh_unavailable"
+	retry := d.Retry || d.ProviderState == "failed" || p.LastError != "" || git.Reason == "remote_unavailable"
+	complete := !limited && !d.Partial && d.NativeDeferred == 0 && d.Resources.Deferred == 0 &&
+		p.UnprovenAssignments == 0 && p.DeferredMeasurements == 0 && d.Matching > 0 && d.Collection > 0 &&
+		d.Backlog.Recent+d.Backlog.Historical == 0 && p.Enabled && p.PendingKnown && p.Pending == 0 &&
+		d.Interactions != nil && d.Interactions.Awaiting+d.Interactions.Unresolved+d.Interactions.Technical == 0
 
+	state, tone, action := "Stopped", terminalui.Muted, "Run clockoli start to resume."
 	switch {
 	case mode == "stopped" && sched.loaded:
-		service, tone = "Stopping", terminalui.Active
+		state, tone, action = "Stopping", terminalui.Active, "No action needed."
 	case !sched.loaded && mode == "running":
-		service, tone = "Action required", terminalui.Failure
+		state, tone, action = "Scheduler inactive", terminalui.Failure, "Run clockoli start to load the scheduler."
+	case !sched.loaded:
+	case publishing:
+		state, tone, action = "Publishing", terminalui.Active, "No action needed."
+	case collecting:
+		state, tone, action = "Collecting", terminalui.Active, "No action needed."
+	case matching:
+		state, tone, action = "Matching", terminalui.Active, "No action needed."
 	case stale:
-		service, tone = "Scheduler stale", terminalui.Failure
-	case sched.loaded && !active && (d.ProviderState == "unavailable" || sched.failed && !d.Retry):
-		service, tone = "Action required", terminalui.Failure
-	case sched.loaded && d.Started == 0:
-		service, tone = "Starting", terminalui.Active
-	case sched.loaded && !active && (d.Retry || d.ProviderState == "failed" || p.LastError != "" || git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable"):
-		service, tone = "Retry pending", terminalui.Active
-	case sched.loaded && !active && (blocked || reviewedBlocked):
-		service, tone = "Processing blocked", terminalui.Active
-	case sched.loaded && !active && processingComplete:
-		service, tone = "Up to date", terminalui.Success
-	case sched.loaded:
-		service, tone = "Running", terminalui.Success
+		state, tone, action = "Scheduler stale", terminalui.Failure, "Check the background job. A scheduled wake is overdue."
+	case d.ProviderState == "unavailable":
+		state, tone, action = "Attribution blocked", terminalui.Failure, "Make Codex CLI available to the background service."
+	case d.Reason == "git_input_configuration_unavailable" || d.Reason == "git_input_scope_unbound" || d.Reason == "git_input_lineage_unverified":
+		state, tone, action = "Attribution blocked", terminalui.Failure, "Check the verified Git connection and task history."
+	case strings.HasPrefix(d.Reason, "git_input_"):
+		state, tone, action = "Waiting for task data", terminalui.Active, "Clockoli will retry the Git snapshot. No action needed."
+	case gitBlocked:
+		state, tone, action = "Publication blocked", terminalui.Failure, lifecycleGitIssue(p.LastError+git.Reason)
+	case sched.failed && !retry:
+		state, tone, action = "Scheduler error", terminalui.Failure, "Check the last scheduled invocation."
+	case retry:
+		state, tone, action = "Waiting for automatic retry", terminalui.Active, "No action needed. Clockoli will check again."
+	case blocked:
+		state, tone, action = "Processing blocked", terminalui.Active, "Clockoli will recheck available evidence. No action needed."
+	case active:
+		state, tone, action = "Preparing the next cycle", terminalui.Active, "No action needed."
+	case d.Started == 0:
+		state, tone, action = "Starting", terminalui.Active, "No action needed. Waiting for the first scheduled wake."
+	case complete:
+		state, tone, action = "Fully synchronized", terminalui.Success, "No action needed."
+	default:
+		state, tone, action = "Waiting for the next cycle", terminalui.Muted, "No action needed."
 	}
-	ui.Title("Clockoli", tone, service)
-	ui.Blank()
-	ui.Field("Repository", connection.Repository)
-	ui.Field("Account", connection.Account)
+	ui.Title("Clockoli", tone, state)
+	if connection.Repository != "" {
+		ui.Text(connection.Repository + " · " + connection.Account)
+	}
+	ui.Field("Action", action)
 	ui.Blank()
 
-	detailed := active || sched.loaded && (d.Collection == 0 || d.Matching == 0)
-	if detailed {
-		renderActiveLifecycle(ui, d, active, now)
-		ui.Heading("Git synchronization")
+	ui.Heading("Collection")
+	if collecting {
+		ui.Field("Stage", "Reading native histories · "+stageElapsed(now, d, 0))
+	}
+	var committed, unread int64
+	for _, source := range d.Sources {
+		committed += source.CommittedBytes
+		unread += source.UnreadBytes
+	}
+	if committed > 0 {
+		ui.Progress(committed, committed+unread, fmt.Sprintf("%s / %s scanned", nativeSize(committed), nativeSize(committed+unread)))
+	}
+	if unread > 0 {
+		ui.Field("Unread", nativeSize(unread)+" in scanned journals")
+	} else if committed == 0 {
+		ui.Indeterminate("Native total unknown", collecting, now)
+	}
+	if count := d.VerifiedRequests; count != nil {
+		ui.Field("Human requests", fmt.Sprintf("%d verified in the recent projection", *count))
 	} else {
-		ui.Heading("Recent activity")
-		if d.Collection > 0 {
-			ui.Field("Last collection", statusTime(d.Collection))
+		ui.Field("Human requests", "Awaiting native verification")
+	}
+	if sched.loaded && !collecting && !stale {
+		due := time.UnixMilli(d.Started).Add(sched.interval)
+		if sched.interval > 0 && d.Started > 0 && due.After(now) {
+			ui.Field("Next collection", "in "+countdown(due.Sub(now)))
+		} else {
+			ui.Field("Next collection", "waiting for scheduler")
 		}
-		if d.Matching > 0 {
-			ui.Field("Last attribution", statusTime(d.Matching))
-		}
-	}
-	if active && d.Publishing {
-		ui.Note(terminalui.Active, "Publishing to Git")
-	} else if p.LastSuccess != nil {
-		ui.Field("Last publication", statusTime(p.LastSuccess.UnixMilli()))
-	} else if p.PendingKnown && p.Pending == 0 && p.LastError == "" && git.Reason == "" {
-		ui.Field("Git", "Up to date")
-	} else {
-		ui.Field("Git", "Awaiting verified publication")
-	}
-	if p.PendingKnown && p.Pending > 0 {
-		ui.Field("Pending Git", fmt.Sprintf("%d records", p.Pending))
-	}
-	if active && d.RemoteRecords != nil {
-		ui.Field("Published", fmt.Sprintf("%d records on Git", *d.RemoteRecords))
-	}
-	if waiting := d.Backlog.Recent + d.Backlog.Historical; waiting > 0 {
-		ui.Field("Unverified inventory", fmt.Sprintf("%d observation rows, including technical events", waiting))
 	}
 	for _, source := range d.Sources {
-		if source.State == "partial" {
-			why := "collection is incomplete"
-			if source.ErrorCode == "budget" {
-				why = "collection limit reached. More history can be read on a later cycle"
-				if source.AdvancedBytes > 0 {
-					why = fmt.Sprintf("collection limit reached · %.1f MiB advanced", float64(source.AdvancedBytes)/(1<<20))
-					if source.UnreadBytes > 0 {
-						why += fmt.Sprintf(" · %.1f MiB unread in scanned journals", float64(source.UnreadBytes)/(1<<20))
-					}
-				}
-			} else if source.ErrorCode == "record_incomplete" {
-				why = "waiting for the last journal record to finish"
-			} else if source.ErrorCode != "" {
-				why += " (" + strings.ReplaceAll(source.ErrorCode, "_", " ") + ")"
-			}
-			ui.Note(terminalui.Active, source.Harness+": "+why)
-		} else if source.ErrorCode != "" {
-			ui.Note(terminalui.Active, source.Harness+": "+strings.ReplaceAll(source.ErrorCode, "_", " "))
-		}
-	}
-	if sched.loaded && !active {
-		switch {
-		case stale:
-			ui.Note(terminalui.Failure, "No recent scheduler wake. Check the background job before restarting it.")
-		case blocked:
-			ui.Note(terminalui.Active, "Native evidence or task input is unavailable. Clockoli will check again.")
-		case limited && advancing:
-			ui.Field("Collection state", "Reading bounded history · no action needed")
-		case limited:
-			ui.Field("Collection state", "More history remains")
-		}
-		if !stale && sched.interval > 0 && d.Started > 0 {
-			next := time.UnixMilli(d.Started).Add(sched.interval)
-			if next.After(now) {
-				ui.Field("Next collection", "around "+statusTime(next.UnixMilli()))
-			} else {
-				ui.Field("Next collection", "waiting for scheduler")
-			}
-		}
-		if !stale && d.SemanticIntervalMS > 0 && d.matchAnchor() > 0 {
-			due := time.UnixMilli(d.matchAnchor() + d.SemanticIntervalMS)
-			if d.Retry {
-				ui.Field("Next attribution", "automatic retry on a scheduled wake")
-			} else if due.After(now) {
-				ui.Field("Next attribution", "eligible from "+statusTime(due.UnixMilli()))
-			} else {
-				ui.Field("Next attribution", "eligible on the next scheduled wake")
-			}
-		}
-	}
-	if !sched.loaded && mode == "running" {
-		ui.Note(terminalui.Failure, "The background scheduler is not loaded. Run clockoli start.")
-	} else if sched.failed && !active {
-		ui.Note(terminalui.Failure, "The last scheduled invocation failed.")
-	}
-	switch d.ProviderState {
-	case "failed":
-		ui.Note(terminalui.Active, "The last Codex request failed.")
-	case "unavailable":
-		ui.Note(terminalui.Failure, "Codex CLI is unavailable to the background service.")
-	}
-	if p.LastError != "" {
-		ui.Note(terminalui.Active, lifecycleGitIssue(p.LastError))
-	} else if git.Reason == "ssh_unavailable" || git.Reason == "remote_unavailable" {
-		ui.Note(terminalui.Active, "Git connection unavailable. The scheduler will retry.")
-	}
-	if d.Reason != "" && d.Reason != "git_pending" {
-		switch d.Reason {
-		case "semantic_pass_failed":
-			ui.Note(terminalui.Active, "Attribution pass incomplete.")
-		case "semantic_model_unavailable":
-			ui.Note(terminalui.Active, "Attribution is waiting for Codex CLI.")
+		switch source.ErrorCode {
+		case "":
+			continue
+		case "budget":
+			ui.Note(terminalui.Active, source.Harness+" history continues next cycle")
+		case "record_incomplete":
+			ui.Note(terminalui.Active, source.Harness+" is waiting for the last journal record")
 		default:
-			ui.Note(terminalui.Active, "Processing: "+strings.ReplaceAll(d.Reason, "_", " "))
+			ui.Note(terminalui.Active, source.Harness+" collection needs another check ("+strings.ReplaceAll(source.ErrorCode, "_", " ")+")")
 		}
+	}
+
+	ui.Blank()
+	ui.Heading("Attribution")
+	if matching {
+		label := "Preparing or saving decisions"
+		started := int64(0)
+		if d.ProviderState == "active" {
+			label = "Codex processing"
+			if p := d.Progress; p != nil && p.Packet > 0 {
+				label += fmt.Sprintf(" %d requests", p.Packet)
+				started = p.PacketStarted
+			}
+		}
+		ui.Field("Stage", label+" · "+stageElapsed(now, d, started))
+	}
+	if plan := d.Progress; matching && plan != nil && plan.Total > 0 {
+		done := plan.processed()
+		ui.Progress(int64(done), int64(plan.Total), fmt.Sprintf("%d / %d in this plan", done, plan.Total))
+		renderDecisions(ui, plan.Matched, plan.Unrelated, plan.Unresolved, plan.Technical)
+		ui.Field("Remaining", fmt.Sprintf("%d in this plan", max(0, plan.Total-done)))
+	} else {
+		if plan := d.Progress; plan != nil && plan.Total > 0 {
+			ui.Progress(int64(plan.processed()), int64(plan.Total), fmt.Sprintf("%d / %d in the last plan", plan.processed(), plan.Total))
+		} else {
+			ui.Indeterminate("Eligible request total unknown", matching, now)
+		}
+		if c := d.Interactions; c != nil {
+			ui.Field("Processed", fmt.Sprintf("%d saved decisions", c.Matched+c.Unrelated+c.Unresolved+c.Technical+c.LocalRejected))
+			renderDecisions(ui, c.Matched, c.Unrelated, c.Unresolved, c.Technical+c.LocalRejected)
+			if c.Awaiting > 0 {
+				ui.Field("Remaining", fmt.Sprintf("Unknown · %d awaiting a task", c.Awaiting))
+			} else if complete {
+				ui.Field("Remaining", "No verified work pending")
+			} else {
+				ui.Field("Remaining", "Unknown until verified")
+			}
+		}
+	}
+	switch {
+	case !sched.loaded || stale || matching:
+	case d.Retry || d.ProviderState == "failed":
+		ui.Field("Next attribution", "retry on a scheduled wake")
+	case d.SemanticIntervalMS > 0 && d.matchAnchor() > 0:
+		due := time.UnixMilli(d.matchAnchor() + d.SemanticIntervalMS)
+		if due.After(now) {
+			ui.Field("Next attribution", "eligible in "+countdown(due.Sub(now)))
+		} else {
+			ui.Field("Next attribution", "eligible on the next wake")
+		}
+	case d.Matching == 0:
+		ui.Field("Next attribution", "awaiting first eligible work")
+	}
+	if d.ProviderState == "failed" && !matching {
+		ui.Note(terminalui.Active, "Last Codex request failed")
+	}
+	if blocked && !matching && d.NativeDeferred > 0 {
+		ui.Note(terminalui.Active, "Native evidence needs another check")
+	}
+	if d.Interactions != nil && d.Interactions.LocalRejected > 0 {
+		ui.Note(terminalui.Active, fmt.Sprintf("%d requests withheld before inference", d.Interactions.LocalRejected))
+	}
+
+	ui.Blank()
+	ui.Heading("Git synchronization")
+	if publishing {
+		ui.Field("Stage", "Publishing to Git · "+stageElapsed(now, d, 0))
+	}
+	if counts := p.Requests; p.PendingKnown && counts != nil {
+		if counts.Eligible > 0 {
+			ui.Progress(int64(counts.Published), int64(counts.Eligible), fmt.Sprintf("%d / %d published", counts.Published, counts.Eligible))
+		} else {
+			ui.Field("Published", "0 eligible requests")
+		}
+	} else if d.RemoteRecords != nil {
+		ui.Field("Published", fmt.Sprintf("%d at last verification · eligible total unknown", *d.RemoteRecords))
+	} else {
+		ui.Indeterminate("Publication total unknown", publishing, now)
+	}
+	if p.PendingKnown {
+		ui.Field("Pending Git", fmt.Sprintf("%d record changes", p.Pending))
+	} else {
+		ui.Field("Pending Git", "Awaiting verification")
+	}
+	if p.LastSuccess != nil {
+		ui.Field("Last publication", statusTime(p.LastSuccess.UnixMilli()))
+	}
+	if !gitBlocked && p.LastError != "" {
+		ui.Note(terminalui.Active, lifecycleGitIssue(p.LastError))
+	} else if git.Reason == "remote_unavailable" {
+		ui.Note(terminalui.Active, "Git connection unavailable. The scheduler will retry.")
 	}
 	if p.UnprovenAssignments > 0 || p.DeferredMeasurements > 0 {
 		ui.Note(terminalui.Active, fmt.Sprintf("%d requests need current evidence · %d measurements deferred", p.UnprovenAssignments, p.DeferredMeasurements))
 	}
-	if d.NativeDeferred > 0 {
-		ui.Note(terminalui.Active, fmt.Sprintf("%d native source checks deferred in the last attribution pass", d.NativeDeferred))
-	}
-	if d.Resources.Deferred > 0 {
-		ui.Note(terminalui.Active, fmt.Sprintf("%d native measurements deferred (%s)", d.Resources.Deferred, strings.ReplaceAll(d.Resources.Reason, "_", " ")))
-	}
-	if c := d.Interactions; c != nil && c.Awaiting+c.Unresolved+c.Technical > 0 {
-		ui.Field("Saved for review", fmt.Sprintf("%d unresolved · %d awaiting a task · %d technical failures", c.Unresolved, c.Awaiting, c.Technical))
-	}
-	if c := d.Interactions; c != nil && c.LocalRejected > 0 {
-		ui.Field("Local validation", fmt.Sprintf("%d requests withheld before inference", c.LocalRejected))
+}
+
+func renderDecisions(ui terminalui.UI, matched, unrelated, unresolved, failures int) {
+	ui.Text(fmt.Sprintf("Matched %d · Unrelated %d · Unresolved %d · Technical failures %d", matched, unrelated, unresolved, failures))
+}
+
+func nativeSize(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d bytes", n)
 	}
 }
 
-func renderActiveLifecycle(ui terminalui.UI, run dailyRun, active bool, now time.Time) {
-	ui.Heading("Agent sources")
-	if len(run.Sources) == 0 {
-		label := "Awaiting discovery"
-		if active {
-			label = "Discovering agent histories"
-		}
-		ui.Note(terminalui.Active, label)
-	} else {
-		for _, source := range run.Sources {
-			ui.Field(source.Harness, strings.ReplaceAll(source.State, "_", " "))
-		}
+func countdown(delta time.Duration) string {
+	seconds := int64(max(0, delta) / time.Second)
+	if delta%time.Second > 0 {
+		seconds++
 	}
-	ui.Blank()
-	if run.Collection == 0 {
-		ui.Heading("Initial collection")
-	} else {
-		ui.Heading("Collection")
+	if seconds < 60 {
+		return fmt.Sprintf("%ds", seconds)
 	}
-	switch {
-	case active && run.Phase == "collecting" && !run.Publishing:
-		ui.Note(terminalui.Active, "Reading native histories")
-	case run.Collection > 0:
-		ui.Field("Last collection", statusTime(run.Collection))
-	default:
-		ui.Note(terminalui.Active, "Waiting for the first scheduled wake")
+	if seconds < 3600 {
+		return fmt.Sprintf("%dm %02ds", seconds/60, seconds%60)
 	}
-	ui.Blank()
-	ui.Heading("Attribution")
-	progress := run.Progress
-	switch {
-	case active && run.ProviderState == "active":
-		label := "Codex active"
-		if progress != nil && progress.Packet > 0 && progress.PacketStarted > 0 && now.UnixMilli() >= progress.PacketStarted {
-			elapsed := now.Sub(time.UnixMilli(progress.PacketStarted)).Truncate(time.Second)
-			label = fmt.Sprintf("Codex processing %d requests · %s elapsed", progress.Packet, elapsed)
-		}
-		ui.Note(terminalui.Active, label)
-	case active && run.Phase == "matching":
-		ui.Note(terminalui.Active, "Preparing or saving verified decisions")
-	case run.Matching > 0:
-		ui.Field("Last attribution", statusTime(run.Matching))
-	default:
-		ui.Note(terminalui.Active, "Awaiting first pass")
+	return fmt.Sprintf("%dh %02dm", seconds/3600, (seconds%3600)/60)
+}
+
+func stageElapsed(now time.Time, d dailyRun, start int64) string {
+	if start == 0 {
+		start = d.StageStarted
 	}
-	if progress != nil && progress.Total > 0 && active {
-		valid := progress.Matched + progress.Unrelated + progress.Unresolved
-		ui.Text("Verified decisions in this plan")
-		if valid == progress.Total && run.Partial {
-			ui.Text(fmt.Sprintf("%d / %d · collection incomplete", valid, progress.Total))
-		} else {
-			ui.Bar(valid, progress.Total)
-		}
-		ui.Field("Matched", fmt.Sprint(progress.Matched))
-		ui.Field("Unrelated", fmt.Sprint(progress.Unrelated))
-		ui.Field("Unresolved", fmt.Sprint(progress.Unresolved))
-		ui.Field("Technical", fmt.Sprint(progress.Technical))
-		ui.Field("Pending", fmt.Sprint(progress.Total-valid-progress.Technical))
+	if start == 0 {
+		start = d.Started
 	}
-	ui.Blank()
+	if start == 0 || start > now.UnixMilli() {
+		return "elapsed time unavailable"
+	}
+	return countdown(now.Sub(time.UnixMilli(start)).Truncate(time.Second)) + " elapsed"
 }
 
 func lifecycleGitIssue(reason string) string {

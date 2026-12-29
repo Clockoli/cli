@@ -266,8 +266,11 @@ func runLifecycleWithScheduler(ctx context.Context, command string, in io.Reader
 }
 
 func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connectionErr error, schedulerFor func(string) (backgroundScheduler, error)) error {
+	return showLifecycleUI(terminalui.New(out), connection, connectionErr, schedulerFor)
+}
+
+func showLifecycleUI(ui terminalui.UI, connection clockoligit.ConnectionInfo, connectionErr error, schedulerFor func(string) (backgroundScheduler, error)) error {
 	if connectionErr != nil {
-		ui := terminalui.New(out)
 		ui.Title("Clockoli", terminalui.Active, "Connection needed")
 		ui.Text("Run clockoli init to check your connection.")
 		return nil
@@ -301,6 +304,6 @@ func showLifecycle(out io.Writer, connection clockoligit.ConnectionInfo, connect
 	if err != nil {
 		return errors.New("unable to read Git publication status")
 	}
-	renderLifecycleProgress(out, connection, mode, d, runtime, runtimeKnown, git, p, time.Now())
+	renderLifecycleStatus(ui, connection, mode, d, runtime, runtimeKnown, git, p, time.Now())
 	return nil
 }

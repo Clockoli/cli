@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Clockoli/cli/internal/clockoligit"
 	"github.com/Clockoli/cli/internal/terminalui"
 	"github.com/Clockoli/cli/pkg/ai"
 	"github.com/Clockoli/cli/pkg/heartbeat"
@@ -155,9 +156,25 @@ func projectTurn(key []byte, t ai.LocalTurn) turn {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 2 && args[0] == "status" && args[1] == "--watch" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := terminalui.Watch(ctx, stdout, func(ui terminalui.UI) error {
+			connection, err := clockoligit.Connection()
+			return showLifecycleUI(ui, connection, err, localBackgroundScheduler)
+		}); err != nil {
+			terminalui.New(stderr).Note(terminalui.Failure, "Clockoli: "+err.Error())
+			return 1
+		}
+		return 0
+	}
 	if len(args) > 0 && (args[0] == "init" || args[0] == "start" || args[0] == "stop" || args[0] == "status" && (len(args) == 1 || len(args) == 2 && (args[1] == "--help" || args[1] == "-h"))) {
 		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-			fmt.Fprintln(stdout, "Usage: clockoli "+args[0])
+			if args[0] == "status" {
+				fmt.Fprintln(stdout, "Usage: clockoli status [--watch]")
+			} else {
+				fmt.Fprintln(stdout, "Usage: clockoli "+args[0])
+			}
 			return 0
 		}
 		if len(args) != 1 {
@@ -189,7 +206,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli init | start | stop | status")
+		fmt.Fprintln(stdout, "Clockoli CLI "+Version+"\nUsage: clockoli init | start | stop | status [--watch]")
 		return 0
 	}
 	if args[0] == "version" || args[0] == "--version" {

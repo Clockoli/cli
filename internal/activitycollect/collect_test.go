@@ -1091,7 +1091,7 @@ func TestNativeCollectionProgressAcrossBoundedWakes(t *testing.T) {
 	for wake := 0; wake < 3; wake++ {
 		out, err := Collect(ctx, s, src)
 		cursor, found, cursorErr := s.Cursor(ctx, source)
-		if cursorErr != nil || !found || cursor.Offset <= previous || out.AdvancedBytes != cursor.Offset-previous {
+		if cursorErr != nil || !found || cursor.Offset <= previous || out.CommittedBytes != cursor.Offset || out.AdvancedBytes != cursor.Offset-previous {
 			t.Fatalf("wake %d: cursor %+v outcome %+v error %v", wake, cursor, out, cursorErr)
 		}
 		if wake < 2 && (!errors.Is(err, ai.ErrClockoliJSONLBudget) || out.UnreadBytes <= 0 || cursor.Status != "complete") {

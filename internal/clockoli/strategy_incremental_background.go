@@ -138,7 +138,7 @@ func strategyBackgroundMatch(ctx context.Context, d *dailyRun, transport clockol
 	repo := transport.Repository
 	if d.Repo != repo.ID || d.Branch != repo.Branch || d.Login != repo.StorageLogin {
 		d.dailyHealth = dailyHealth{Repo: repo.ID, Branch: repo.Branch, Login: repo.StorageLogin, Collection: d.Collection, Partial: true}
-		d.Interactions, d.RemoteRecords = nil, nil
+		d.Interactions, d.RemoteRecords, d.VerifiedRequests = nil, nil, nil
 	}
 	d.Engine = "strategy-d"
 	switch {

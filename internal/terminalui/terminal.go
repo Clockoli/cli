@@ -22,21 +22,23 @@ const (
 )
 
 type UI struct {
-	out   io.Writer
-	ansi  bool
-	cells int
+	out    io.Writer
+	ansi   bool
+	cells  int
+	rows   int
+	redraw bool
 }
 
 func New(out io.Writer) UI {
 	u := UI{out: out, cells: 80}
 	if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-		if columns, _, err := term.GetSize(int(f.Fd())); err == nil && columns > 0 {
-			u.cells = columns
+		if columns, rows, err := term.GetSize(int(f.Fd())); err == nil && columns > 0 {
+			u.cells, u.rows = columns, rows
 		}
 		family := os.Getenv("TERM")
 		windowsANSI := os.Getenv("WT_SESSION") != "" || os.Getenv("ANSICON") != "" || os.Getenv("ConEmuANSI") == "ON"
-		u.ansi = os.Getenv("NO_COLOR") == "" && family != "dumb" &&
-			(runtime.GOOS != "windows" && family != "" || runtime.GOOS == "windows" && windowsANSI)
+		u.redraw = family != "dumb" && (runtime.GOOS != "windows" && family != "" || runtime.GOOS == "windows" && windowsANSI)
+		u.ansi = u.redraw && os.Getenv("NO_COLOR") == ""
 	}
 	return u
 }
@@ -134,11 +136,19 @@ func (u UI) write(prefix, rendered, indent, value string) {
 }
 
 func (u UI) Bar(completed, total int) {
+	u.progress(int64(completed), int64(total), fmt.Sprintf("%d / %d", completed, total), 24)
+}
+
+// Progress draws a bounded bar with a label in the measurement's own units.
+func (u UI) Progress(completed, total int64, count string) {
+	u.progress(completed, total, count, 32)
+}
+
+func (u UI) progress(completed, total int64, count string, maxWidth int) {
 	if total <= 0 || completed < 0 || completed > total {
 		return
 	}
-	count := fmt.Sprintf("%d / %d", completed, total)
-	cells := min(24, u.cells-size(count)-4)
+	cells := min(maxWidth, u.cells-size(count)-4)
 	if cells < 3 {
 		u.Text(count)
 		return
@@ -149,6 +159,25 @@ func (u UI) Bar(completed, total int) {
 		full, empty = "█", "░"
 	}
 	fmt.Fprintf(u.out, "[%s%s] %s\n", u.tint(strings.Repeat(full, n), Success), u.tint(strings.Repeat(empty, cells-n), Muted), count)
+}
+
+// Indeterminate uses a moving segment only during active work. The
+// accompanying label states that the total is unknown.
+func (u UI) Indeterminate(label string, active bool, now time.Time) {
+	cells := min(24, u.cells-size(label)-4)
+	if cells < 6 {
+		u.Text(label)
+		return
+	}
+	if !active {
+		fmt.Fprintf(u.out, "[%s] %s\n", u.tint(strings.Repeat("·", cells), Muted), label)
+		return
+	}
+	at := int(now.Unix() % int64(cells-2))
+	if at < 0 {
+		at = 0
+	}
+	fmt.Fprintf(u.out, "[%s%s%s] %s\n", strings.Repeat("·", at), u.tint("━━━", Active), strings.Repeat("·", cells-3-at), label)
 }
 
 func (u UI) Stage(label string) func(error) {

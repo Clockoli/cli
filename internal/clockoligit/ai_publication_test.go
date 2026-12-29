@@ -101,6 +101,9 @@ func TestAIPublishPreservesBrowserChangesAndRecoversAmbiguousPush(t *testing.T) 
 	t.Setenv("CLOCKOLI_TEST_SSH_FAILURE", "")
 	t.Setenv("CLOCKOLI_TEST_READ_ONLY", "1")
 	failed, err := runAI(ctx, dir, "flush", "rev1", plan, runCommand)
+	if failed.Requests == nil || *failed.Requests != (AIRequestProgress{Published: 0, Eligible: 1}) {
+		t.Fatalf("staged progress: %+v", failed.Requests)
+	}
 	if err == nil || failed.PendingCommit == "" || !failed.Enabled || refs != f.refs(t) {
 		t.Fatalf("failed push: %+v %v", failed, err)
 	}
@@ -118,6 +121,9 @@ func TestAIPublishPreservesBrowserChangesAndRecoversAmbiguousPush(t *testing.T) 
 		return runCommand(ctx, dir, env, limit, program, args...)
 	}
 	posted, err := runAI(ctx, dir, "flush", "rev1", plan, concurrent)
+	if posted.Requests == nil || *posted.Requests != (AIRequestProgress{Published: 1, Eligible: 1}) {
+		t.Fatalf("verified progress: %+v", posted.Requests)
+	}
 	if err != nil || pushCalls != 2 || posted.WriteAccess != "confirmed" || posted.LastCommit == "" || posted.Pending != 0 {
 		t.Fatalf("publish: %+v %v pushes=%d", posted, err, pushCalls)
 	}

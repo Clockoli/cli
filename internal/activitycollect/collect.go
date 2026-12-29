@@ -18,11 +18,11 @@ import (
 // Outcome is safe to show to users: it contains no source identity or content.
 // Counts are committed row events, not exact deduplicated token or time totals.
 type Outcome struct {
-	AdvancedBytes, UnreadBytes int64  `json:"-"`
-	Status                     string `json:"status"` // complete, partial, unavailable
-	ErrorCode                  string `json:"error_code,omitempty"`
-	Observations               int    `json:"observations"`
-	UsageEvents                int    `json:"usage_events"`
+	AdvancedBytes, CommittedBytes, UnreadBytes int64  `json:"-"`
+	Status                                     string `json:"status"` // complete, partial, unavailable
+	ErrorCode                                  string `json:"error_code,omitempty"`
+	Observations                               int    `json:"observations"`
+	UsageEvents                                int    `json:"usage_events"`
 }
 
 type sourceReader func(context.Context, ai.LocalActivitySource, ai.ClockoliJSONLCursor) (ai.LocalActivityRead, error)
@@ -405,6 +405,7 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		if exists && !replace && status == "partial" && previous.Status == "complete" && previous.Offset == previous.SourceSize && previous.SourceIdentity != "" && previous.SourceIdentity == next.SourceIdentity && previous.Offset == next.Offset && previous.Fingerprint == next.Fingerprint && len(read.Records) == 0 {
 			out, err := deferredJSONLAppend(ctx, store, sourceID, source.Harness, previous, code, readErr)
 			if err == nil {
+				out.CommittedBytes = next.Offset
 				out.UnreadBytes = next.SourceSize - next.Offset
 			}
 			return out, err
@@ -434,6 +435,7 @@ func collectWithReaderPolicy(ctx context.Context, store *activitystore.Store, so
 		out := Outcome{Status: status, ErrorCode: code, Observations: len(batch.Observations), UsageEvents: len(batch.Usage)}
 		if batch.Source.Status == "complete" {
 			out.AdvancedBytes = max(0, next.Offset-previous.Offset)
+			out.CommittedBytes = next.Offset
 			out.UnreadBytes = max(0, next.SourceSize-next.Offset)
 		}
 		return out, readErr
