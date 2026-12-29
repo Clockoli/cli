@@ -15,11 +15,10 @@ import (
 // access. Opt-in use accepts that residual risk; never pass private logs or
 // advertise this command as credential isolation. The empty workspace and
 // prompt prohibition are defense in depth, not security guarantees.
-func sandboxedCommand(ctx context.Context, exe, work, model, schema string) (*exec.Cmd, error) {
+func codexCommand(ctx context.Context, exe string, args ...string) (*exec.Cmd, error) {
 	if runtime.GOOS == "linux" && !filepath.IsAbs(exe) {
 		return nil, ErrUnavailable
 	}
-	args := invocationArgs(work, model, schema)
 	command := exec.CommandContext(ctx, exe, args...)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// CommandContext otherwise kills only the leader; a tool-spawned child

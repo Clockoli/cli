@@ -7,7 +7,7 @@ import (
 	"os/exec"
 )
 
-func sandboxedCommand(ctx context.Context, exe, work, model, schema string) (*exec.Cmd, error) {
+func codexCommand(ctx context.Context, exe string, args ...string) (*exec.Cmd, error) {
 	return nil, ErrUnavailable
 }
 func killSandboxGroup(*exec.Cmd) {}

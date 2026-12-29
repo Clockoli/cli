@@ -2,6 +2,7 @@ package clockoli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -22,6 +23,17 @@ func TestOrdinarySyncUsesSessionMatchingAndRestart(t *testing.T) {
 
 func TestOrdinarySyncResumesAfterCodexLogin(t *testing.T) {
 	testOrdinarySyncWithProviderFailure(t, true)
+}
+
+type loginAwareStrategyRunner struct {
+	*inertStrategyRunner
+	login  ap.LoginStatus
+	probes int
+}
+
+func (r *loginAwareStrategyRunner) LoginStatus(context.Context) ap.LoginStatus {
+	r.probes++
+	return r.login
 }
 
 func testOrdinarySyncWithProviderFailure(t *testing.T, authentication bool) {
@@ -134,7 +146,7 @@ func testOrdinarySyncWithProviderFailure(t *testing.T, authentication bool) {
 	}
 	preserved := filepath.Join(cache, strings.Repeat("b", 32), "port", "batch", "validated-results.json")
 	cacheTestFile(t, preserved, "legacy receipt", old)
-	runner := &inertStrategyRunner{}
+	runner := &loginAwareStrategyRunner{inertStrategyRunner: &inertStrategyRunner{}}
 	provider := func() (string, ap.StructuredRunner, error) { return "synthetic-model", runner, nil }
 	var out, diag bytes.Buffer
 	// Three absent agents make the overall collection partial, while the
@@ -206,33 +218,47 @@ func testOrdinarySyncWithProviderFailure(t *testing.T, authentication bool) {
 		if err := d.persistLocal(); err != nil {
 			t.Fatal(err)
 		}
-		auth := filepath.Join(home, ".codex", "auth.json")
-		if err := os.MkdirAll(filepath.Dir(auth), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(auth, []byte("expired fixture metadata"), 0600); err != nil {
-			t.Fatal(err)
-		}
 		runner.fail = ap.ErrAuthenticationRejected
 		if code := wake(d); code != 1 || runner.calls != 2 || d.ProviderState != providerAuthRequired {
 			t.Fatalf("login rejection: code=%d calls=%d state=%s: %s %s", code, runner.calls, d.ProviderState, &out, &diag)
 		}
+		// Codex can report a cached login even though execution rejected it.
+		runner.login = ap.LoginSignedIn
 		for i := 0; i < 3; i++ {
 			d = nextWake()
-			if code := wake(d); code != 0 || runner.calls != 2 || d.ProviderState != providerAuthRequired || d.Phase != "collected" {
-				t.Fatalf("blocked wake: code=%d calls=%d state=%s phase=%s", code, runner.calls, d.ProviderState, d.Phase)
+			if code := wake(d); code != 0 || runner.calls != 2 || runner.probes != i+1 || d.ProviderState != providerAuthRequired || d.Phase != "collected" {
+				t.Fatalf("blocked wake: code=%d calls=%d probes=%d state=%s phase=%s", code, runner.calls, runner.probes, d.ProviderState, d.Phase)
 			}
 		}
-		if err := os.WriteFile(auth, []byte("replacement fixture metadata"), 0600); err != nil {
+
+		// Simulate the next eligible scheduled retry. A second confirmed
+		// rejection must restart the cooldown, including after a restart.
+		d.AuthRetryAfter = time.Now().Add(-time.Second).UnixMilli()
+		if err := d.persistLocal(); err != nil {
 			t.Fatal(err)
 		}
+		if code := wake(nextWake()); code != 1 || runner.calls != 3 || runner.probes != 4 {
+			t.Fatalf("eligible stale login: code=%d calls=%d probes=%d", code, runner.calls, runner.probes)
+		}
+		d = nextWake()
+		if code := wake(d); code != 0 || runner.calls != 3 || runner.probes != 5 || d.AuthRetryAfter <= time.Now().UnixMilli() {
+			t.Fatalf("cooldown was not restored: code=%d calls=%d probes=%d retry=%d", code, runner.calls, runner.probes, d.AuthRetryAfter)
+		}
+
+		// A signed-out then signed-in transition is sufficient to resume
+		// on the next wake without waiting out the stale-status cooldown.
+		runner.login = ap.LoginSignedOut
+		if code := wake(nextWake()); code != 0 || runner.calls != 3 || runner.probes != 6 {
+			t.Fatalf("signed-out wake: code=%d calls=%d probes=%d", code, runner.calls, runner.probes)
+		}
+		runner.login = ap.LoginSignedIn
 		runner.fail = nil
 		d = nextWake()
-		if code := wake(d); code != 0 || runner.calls != 3 || d.ProviderState != "responded" || d.Published != 1 {
-			t.Fatalf("post-login wake: code=%d calls=%d state=%s published=%d: %s %s", code, runner.calls, d.ProviderState, d.Published, &out, &diag)
+		if code := wake(d); code != 0 || runner.calls != 4 || runner.probes != 7 || d.ProviderState != "responded" || d.Published != 1 {
+			t.Fatalf("post-login wake: code=%d calls=%d probes=%d state=%s published=%d: %s %s", code, runner.calls, runner.probes, d.ProviderState, d.Published, &out, &diag)
 		}
-		if code := wake(nextWake()); code != 0 || runner.calls != 3 {
-			t.Fatalf("settled wake: code=%d calls=%d", code, runner.calls)
+		if code := wake(nextWake()); code != 0 || runner.calls != 4 || runner.probes != 7 {
+			t.Fatalf("settled wake: code=%d calls=%d probes=%d", code, runner.calls, runner.probes)
 		}
 		if calendar, err = os.ReadFile(filepath.Join(bridge, clockolitime.CalendarFile)); err != nil || !bytes.Contains(calendar, []byte(`"tokens":20`)) {
 			t.Fatalf("recovery lost established resources: %v %s", err, calendar)

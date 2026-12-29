@@ -2,12 +2,14 @@ package attributionprovider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"strings"
+	"time"
 )
 
 var ErrAuthenticationRequired = errors.New("attribution provider: Codex login required")
@@ -18,23 +20,63 @@ var ErrAuthenticationRejected = fmt.Errorf("%w: rejected before execution", ErrA
 
 const maxAuthDiagnosticBytes = 16 << 10
 
-// CodexCredentialRevision checks only file metadata. The isolated Codex
-// invocation uses the default file store under HOME, without CODEX_HOME or
-// user-config overrides. Never read or persist credentials.
-func CodexCredentialRevision() string {
-	home, err := os.UserHomeDir()
+type LoginStatus uint8
+
+const (
+	LoginUnknown LoginStatus = iota
+	LoginSignedOut
+	LoginSignedIn
+)
+
+const loginStatusTimeout = 5 * time.Second
+
+// LoginStatus delegates authentication inspection to the configured Codex
+// executable. It sends no prompt and discards the CLI output after parsing.
+func (p Provider) LoginStatus(ctx context.Context) LoginStatus {
+	exe, err := secureExecutable(p.Executable)
 	if err != nil {
-		return ""
+		return LoginUnknown
 	}
-	info, err := os.Stat(filepath.Join(home, ".codex", "auth.json"))
-	switch {
-	case os.IsNotExist(err):
-		return "missing"
-	case err != nil || !info.Mode().IsRegular():
-		return ""
-	default:
-		return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+	work, err := os.MkdirTemp("", "clockoli-codex-status-")
+	if err != nil {
+		return LoginUnknown
 	}
+	defer os.RemoveAll(work)
+	ctx, cancel := context.WithTimeout(ctx, loginStatusTimeout)
+	defer cancel()
+	cmd, err := codexCommand(ctx, exe, "login", "status")
+	if err != nil {
+		return LoginUnknown
+	}
+	cmd.Dir = work
+	cmd.Env, err = commandEnv(work)
+	if err != nil {
+		return LoginUnknown
+	}
+	var output authDiagnostics
+	cmd.Stdout, cmd.Stderr = &output, &output
+	err = runSandbox(cmd)
+	if ctx.Err() != nil {
+		return LoginUnknown
+	}
+	return parseLoginStatus(output.data, err)
+}
+
+func parseLoginStatus(output []byte, err error) LoginStatus {
+	var exit *exec.ExitError
+	for line := range bytes.SplitSeq(output, []byte("\n")) {
+		switch string(bytes.TrimSpace(line)) {
+		case "Logged in using ChatGPT":
+			if err == nil {
+				return LoginSignedIn
+			}
+		case "Not logged in":
+			if err == nil || errors.As(err, &exit) && exit.ExitCode() == 1 {
+				return LoginSignedOut
+			}
+		}
+	}
+	return LoginUnknown
 }
 
 func interactiveAuthDiagnostic(message string) bool {

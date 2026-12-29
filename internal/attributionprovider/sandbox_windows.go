@@ -13,11 +13,11 @@ import (
 
 // As on Unix, the CLI supplies the read-only policy. The job controls
 // process lifetime, not access to credentials or the network.
-func sandboxedCommand(ctx context.Context, exe, work, model, schema string) (*exec.Cmd, error) {
+func codexCommand(ctx context.Context, exe string, args ...string) (*exec.Cmd, error) {
 	if !filepath.IsAbs(exe) || !strings.EqualFold(filepath.Ext(exe), ".exe") {
 		return nil, ErrUnavailable
 	}
-	c := exec.CommandContext(ctx, exe, invocationArgs(work, model, schema)...)
+	c := exec.CommandContext(ctx, exe, args...)
 	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
 	return c, nil
 }

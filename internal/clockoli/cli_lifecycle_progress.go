@@ -125,22 +125,30 @@ func (p lifecycleProvider) verified(results map[string]strategyIncrementalResult
 
 const providerAuthRequired = "authentication_required"
 
-func (d *dailyRun) matchDue(now time.Time) bool {
+func (d *dailyRun) matchDue(now time.Time, status func() ap.LoginStatus) bool {
 	if d.ProviderState != providerAuthRequired {
 		return d.due(now)
 	}
-	revision := ap.CodexCredentialRevision()
-	if revision == "" || revision == "missing" || revision == d.AuthRevision {
+	switch status() {
+	case ap.LoginSignedOut:
+		// A later signed-in result can resume the work on that wake.
+		d.AuthRetryAfter = 0
+		return false
+	case ap.LoginSignedIn:
+		// The local login check cannot prove execution will accept the
+		// credentials. Allow a retry only after the semantic cooldown.
+		if now.UnixMilli() < d.AuthRetryAfter {
+			return false
+		}
+		d.ProviderState, d.AuthRetryAfter = "available", 0
+		d.Retry = true
+		return true
+	default:
 		return false
 	}
-	d.ProviderState, d.AuthRevision = "available", ""
-	// Resume the interrupted semantic pass on this ordinary collection wake.
-	d.Retry = true
-	return true
 }
 
 func (p lifecycleProvider) RunStructured(ctx context.Context, request ap.BatchRequest, schema []byte) (ap.StructuredResult, error) {
-	revision := ap.CodexCredentialRevision()
 	p.run.ProviderState = "active"
 	if progress := p.run.Progress; progress != nil && operation != nil && len(operation.Calls) > 0 {
 		call := operation.Calls[len(operation.Calls)-1]
@@ -148,10 +156,11 @@ func (p lifecycleProvider) RunStructured(ctx context.Context, request ap.BatchRe
 	}
 	_ = p.run.persistLocal()
 	result, err := p.next.RunStructured(ctx, request, schema)
-	p.run.ProviderState, p.run.AuthRevision = "responded", ""
+	p.run.ProviderState, p.run.AuthRetryAfter = "responded", 0
 	switch {
 	case errors.Is(err, ap.ErrAuthenticationRequired):
-		p.run.ProviderState, p.run.AuthRevision = providerAuthRequired, revision
+		p.run.ProviderState = providerAuthRequired
+		p.run.AuthRetryAfter = time.Now().Add(max(p.run.interval, 30*time.Minute)).UnixMilli()
 	case err != nil:
 		p.run.ProviderState = "failed"
 	}

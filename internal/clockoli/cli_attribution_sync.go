@@ -225,7 +225,15 @@ func runSyncPassWithProvider(args []string, out, diag io.Writer, d *dailyRun, pr
 			d.InputSource, d.InputFreshness, d.InputRevision = mode, "", ""
 		}
 		now := time.Now()
-		matchNow = d.matchDue(now)
+		matchNow = d.matchDue(now, func() ap.LoginStatus {
+			_, runner, err := provider()
+			if status, ok := runner.(interface {
+				LoginStatus(context.Context) ap.LoginStatus
+			}); err == nil && ok {
+				return status.LoginStatus(context.Background())
+			}
+			return ap.LoginUnknown
+		})
 		d.Direct = false
 		// A pending nonce survives the timeout. Recheck the same handshake on
 		// each wake without adding another three minutes to collection cadence.

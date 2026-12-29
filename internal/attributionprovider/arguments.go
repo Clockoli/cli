@@ -1,6 +1,7 @@
 package attributionprovider
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"github.com/Clockoli/cli/internal/privatefs"
@@ -10,6 +11,10 @@ import (
 	"runtime"
 	"strings"
 )
+
+func sandboxedCommand(ctx context.Context, exe, work, model, schema string) (*exec.Cmd, error) {
+	return codexCommand(ctx, exe, invocationArgs(work, model, schema)...)
+}
 
 func invocationArgs(work, model, schema string) []string {
 	args := []string{"exec"}

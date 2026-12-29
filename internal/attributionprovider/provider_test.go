@@ -259,23 +259,18 @@ func TestBoundedExecutionAndSafeErrors(t *testing.T) {
 	}
 }
 
-func TestSyntheticAuthFileReadableWithoutCopy(t *testing.T) {
+func TestSyntheticCLIHasAccessToHome(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("requires the Unix shell fixture")
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	authDir := filepath.Join(home, ".codex")
-	if err := os.Mkdir(authDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(authDir, "auth.json"), []byte("synthetic-only\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "synthetic-fixture"), []byte("fixture\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(t.TempDir(), "fake")
 	script := `#!/bin/sh
-IFS= read -r auth < "$HOME/.codex/auth.json"
-[ "$auth" = synthetic-only ] || exit 7
+[ -r "$HOME/synthetic-fixture" ] || exit 0
 exit 8
 `
 	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
@@ -283,6 +278,6 @@ exit 8
 	}
 	_, err := (Provider{Executable: exe, Model: "synthetic-model"}).Run(context.Background(), Request{Consent: true, EvidenceID: "ev-1", Activity: "Inspect synthetic widget", Candidates: []Candidate{{ID: "task-1", Label: "one"}}, Timeout: 2 * time.Second})
 	if !errors.Is(err, ErrFailed) {
-		t.Fatalf("fake CLI should demonstrate readable synthetic auth: %v", err)
+		t.Fatalf("fake CLI should demonstrate readable home fixture: %v", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 const expiredCodexFixture = "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again."
@@ -60,5 +61,50 @@ func TestStructuredCodexAuthenticationFailure(t *testing.T) {
 				t.Fatalf("got %v and usage %+v, want %v", err, r.Usage, tc.want)
 			}
 		})
+	}
+}
+
+func TestCodexLoginStatusInvokesOnlySupportedCommand(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("Unix shell fixture")
+	}
+	for _, tc := range []struct {
+		name, response string
+		want           LoginStatus
+	}{
+		{"signed in", "printf 'Logged in using ChatGPT\\n' >&2", LoginSignedIn},
+		{"signed out", "printf 'Not logged in\\n' >&2; exit 1", LoginSignedOut},
+		{"unrecognized", "printf 'login status unavailable\\n' >&2; exit 1", LoginUnknown},
+		{"error despite signed in output", "printf 'Logged in using ChatGPT\\n' >&2; exit 2", LoginUnknown},
+		{"API key is not a ChatGPT login", "printf 'Logged in using an API key\\n' >&2", LoginUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exe := filepath.Join(t.TempDir(), "codex")
+			script := "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = login ] && [ \"$2\" = status ] || exit 3\n" +
+				"if IFS= read -r prompt; then exit 4; fi\n" + tc.response + "\n"
+			if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if got := (Provider{Executable: exe}).LoginStatus(t.Context()); got != tc.want {
+				t.Fatalf("login status = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCodexLoginStatusHonorsDeadline(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("Unix shell fixture")
+	}
+	exe := filepath.Join(t.TempDir(), "codex")
+	script := "#!/bin/sh\nprintf 'Logged in using ChatGPT\\n' >&2\nsleep 30\n"
+	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if got := (Provider{Executable: exe}).LoginStatus(ctx); got != LoginUnknown || time.Since(start) > 3*time.Second {
+		t.Fatalf("login status did not fail closed on deadline: %v after %v", got, time.Since(start))
 	}
 }
